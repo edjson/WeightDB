@@ -49,6 +49,16 @@ def test_the_same_seed_writes_the_same_file(shapes, tmp_path):
         assert not any(torch.equal(one[k], two[k]) for k in one)
 
 
+def test_writing_a_shard_again_keeps_the_same_file_and_refuses_a_different_one(shapes, tmp_path):
+    path = write_random_shard(tiny_lm.CONFIG, shapes, 0, 1, tmp_path)
+    before = path.read_bytes()
+    assert write_random_shard(tiny_lm.CONFIG, shapes, 0, 1, tmp_path) == path
+    assert path.read_bytes() == before
+    with pytest.raises(FileExistsError):
+        write_random_shard(tiny_lm.CONFIG, shapes, 0, 1, tmp_path, seed=1)
+    assert path.read_bytes() == before
+
+
 def test_shard_id_lists():
     assert parse_ids("0-3,7") == [0, 1, 2, 3, 7]
     assert parse_ids("5") == [5]

@@ -23,7 +23,7 @@ from typing import Any
 import torch
 
 from weightdb.models import ModelConfig, load_model_config
-from weightdb.shards import DEFAULT_ROOT, save_shard, shard_path
+from weightdb.shards import DEFAULT_ROOT, FORMAT, load_shard, save_shard, shard_path
 
 B_STD = 0.04
 """Spread of the random LoRA B values. On Qwen3-1.7B this changes most greedy answers the
@@ -84,7 +84,8 @@ def write_random_shard(
     seed: int = 0,
     b_std: float = B_STD,
 ) -> Path:
-    """Write shard_path(config.slug, shard_id, version, root) with random LoRA weights."""
+    """Write shard_path(config.slug, shard_id, version, root) with random LoRA weights. A file
+    already there that holds this same shard is kept; FileExistsError if it holds another."""
     tensors = random_lora(shapes, seed=file_seed(config.slug, shard_id, version, seed), b_std=b_std)
     meta = {
         "base_model": config.slug,
@@ -98,7 +99,15 @@ def write_random_shard(
         "seed": seed,
         "b_std": b_std,
     }
-    return save_shard(shard_path(config.slug, shard_id, version, root), tensors, meta)
+    path = shard_path(config.slug, shard_id, version, root)
+    if not path.exists():
+        return save_shard(path, tensors, meta)
+    have, have_meta = load_shard(path)
+    same_meta = have_meta == {"format": FORMAT, **{k: str(v) for k, v in meta.items()}}
+    same_tensors = have.keys() == tensors.keys() and all(torch.equal(have[k], t) for k, t in tensors.items())
+    if same_meta and same_tensors:
+        return path
+    raise FileExistsError(f"{path} holds a different shard than this one would; use another root")
 
 
 def parse_ids(text: str) -> list[int]:
