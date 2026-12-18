@@ -326,4 +326,3 @@ class LongContext(_AsksBaseModel):
 def count_words(messages: Messages) -> int:
     """A stand-in for a tokenizer: words, split on whitespace, in every message."""
     return sum(len(m["content"].split()) for m in messages)
-
