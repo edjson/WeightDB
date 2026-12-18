@@ -53,6 +53,8 @@ def test_tofu_keeps_splits_paraphrases_and_perturbed_answers(tmp_path):
     )
     assert retained.tofu.paraphrased_question is None and retained.new_objects == ()
     assert forgotten.new_objects and forgotten.tofu.paraphrased_answer
+    assert tofu.choices[first.subject, first.relation] == (first.object, *first.new_objects)
+    assert (retained.subject, retained.relation) not in tofu.choices
 
 
 def test_popqa_keeps_the_first_of_each_subject_and_relation(tmp_path):

@@ -121,12 +121,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         for name, retrain in [("fresh", True), ("no-retrain", False), ("unknowing", True)]:
             ledger = MemoryLedger(num_shards=4)
             generator = Unknowing() if name == "unknowing" else FakeGenerator(ledger)
-            grader = Grader(ledger, match=tofu.match, aliases=tofu.aliases)
             graded = run(
                 workload,
                 ledger=ledger,
                 generator=generator,
-                grader=grader,
+                grader=tofu.grader(ledger),
                 root=Path(shards) / name,
                 retrain=retrain,
             )

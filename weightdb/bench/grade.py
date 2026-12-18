@@ -15,9 +15,17 @@ How an answer matches a value depends on the dataset (Match). Short objects, as 
 MQuAKE: the value or one of its aliases appears in the answer as whole words, ignoring case
 and accents, except that an alias of SHORT_ALIAS letters or fewer is an abbreviation and
 counts only in capitals. Sentence-length objects, as in TOFU: ROUGE-L recall of the value's
-words in the answer is at least ROUGE_L_THRESHOLD. When the answer matches several values,
-the closest one wins: the highest score, then the most words matched. An exact tie goes to
-correct, then stale, then leaked.
+fact words in the answer is at least ROUGE_L_THRESHOLD. When the answer matches several
+values, the closest one wins: the highest score, then the most of its words found. An exact
+tie goes to correct, then stale, then leaked.
+
+A sentence value's fact words are the ones that state its fact rather than frame it: its
+words outside the question's (TOFU's relation) and FUNCTION_WORDS, then outside every other
+value the fact can take (the choices the dataset offers for it and the values it had), then
+outside the subject's name, each step taken only if it leaves a word. A TOFU answer and its
+perturbed answers share most of their wording, so only the words they don't share tell an
+answer that states the fact from one that echoes the question or swaps in a wrong place. The
+name stays when it is the answer, as for "What is the full name of ...?".
 """
 
 from __future__ import annotations
@@ -32,13 +40,22 @@ from enum import StrEnum
 from pathlib import Path
 
 from weightdb.ledger import Ledger
+from weightdb.shards import normalize_subject
 
 ROUGE_L_THRESHOLD = 0.5
-"""Recall of the value's words needed to match it. A shard trained on a TOFU answer gives
-back most of its wording. Against TOFU's own answers, its paraphrased answers score 0.38 at
-the median, its perturbed (wrong) answers 0.31 and another question's answer 0.10, so a
-model that rewords a right answer can fall below the line, and one that keeps the frame of
-a wrong answer can pass it."""
+"""Recall of the value's fact words needed to match it. A shard trained on a TOFU answer gives
+back its wording, and with it every fact word. Words are not meaning: of TOFU's 800
+paraphrased answers, 146 reach the line against the answer they reword, while 5 of its 4000
+perturbed (wrong) answers and none of its 4000 questions, echoed back, do."""
+
+FUNCTION_WORDS = frozenset(
+    """a an the and or but nor so yet if of in on at to for from by with about as into onto
+    over under between through during before after than then that this these those there here
+    is are was were be been being am do does did have has had will would shall should can
+    could may might must i me my you your he him his she her it its we us our they them their
+    who whom whose which what where when why how also very""".split()
+)
+"""Words that frame a sentence rather than state a fact."""
 
 
 SHORT_ALIAS = 3
@@ -88,10 +105,13 @@ class Grader:
         *,
         match: Match,
         aliases: Mapping[str, Iterable[str]] | None = None,
+        choices: Mapping[tuple[str, str], Iterable[str]] | None = None,
         threshold: float = ROUGE_L_THRESHOLD,
     ) -> None:
         """aliases: other strings that count as a value, keyed by the value (the dataset's
-        alias table). threshold: the ROUGE-L recall needed to match, from 0 (exclusive) to 1."""
+        alias table). choices: every value each fact can take, keyed by (subject, relation),
+        such as a TOFU answer and its perturbed answers; a sentence value's words that another
+        has don't count. threshold: the ROUGE-L recall needed to match, from 0 (exclusive) to 1."""
         if not 0 < threshold <= 1:
             raise ValueError(f"threshold must be in (0, 1], got {threshold}")
         self._ledger = ledger
@@ -101,6 +121,9 @@ class Grader:
         for value, others in (aliases or {}).items():
             refs = self._aliases.setdefault(words(value), [])
             refs.extend(ref for ref in map(_alias_ref, others) if ref is not None)
+        self._choices: dict[tuple[str, str], list[str]] = {}
+        for (subject, relation), values in (choices or {}).items():
+            self._choices.setdefault(_key(subject, relation), []).extend(values)
 
     def grade(self, asked_at: float, subject: str, relation: str, answer: str) -> Graded:
         rows = [f for f in self._ledger.fact_history(subject, relation) if f.created_at <= asked_at]
@@ -113,10 +136,17 @@ class Grader:
         ]
 
         answer_words = (words(answer), words(answer, fold=False))
-        score, _, _, verdict, matched = max(
-            ((*self._score(answer_words, value), _TIE_ORDER[v], v, value) for v, value in values),
-            default=(0.0, 0, 0, None, None),
-        )
+        choices = self._choices.get(_key(subject, relation), ())
+        known = {words(value) for value in [*choices, *(f.object for f in rows)]}
+        question = set(words(relation)) | FUNCTION_WORDS
+        name = set(words(subject))
+        scored = []
+        for v, value in values:
+            own = words(value)
+            others = set().union(*(k for k in known if k != own))
+            frames = (question, others, name)
+            scored.append((*self._score(answer_words, own, frames), _TIE_ORDER[v], v, value))
+        score, _, _, verdict, matched = max(scored, default=(0.0, 0, 0, None, None))
         if verdict is None or score < self._threshold:
             verdict, matched = (Verdict.NOT_LIVE if live is None else Verdict.WRONG), None
         return Graded(
@@ -130,20 +160,25 @@ class Grader:
             score=score,
         )
 
-    def _score(self, answer: tuple[Sequence[str], Sequence[str]], value: str) -> tuple[float, int]:
-        """(score, words matched) of the answer, as words case folded and as written, against
-        the value and its aliases."""
+    def _score(
+        self,
+        answer: tuple[Sequence[str], Sequence[str]],
+        value: tuple[str, ...],
+        frames: Sequence[set[str]],
+    ) -> tuple[float, int]:
+        """(score, words of the value or alias found) of the answer, as words case folded and as
+        written, against the value and its aliases. A sentence value scores only on its fact
+        words: its words outside each of `frames` in turn, while any are left."""
         best = (0.0, 0)
-        for ref, folded in [(words(value), True), *self._aliases.get(words(value), ())]:
+        for ref, folded in [(value, True), *self._aliases.get(value, ())]:
             if not ref:
                 continue
             text = answer[0] if folded else answer[1]
             if self._match is Match.CONTAINS:
-                found = _contains(text, ref)
-                candidate = (1.0, len(ref)) if found else (0.0, 0)
+                candidate = (1.0, len(ref)) if _contains(text, ref) else (0.0, 0)
             else:
-                common = _lcs(ref, text)
-                candidate = (common / len(ref), common)
+                fact = _fact_words(ref, frames) if folded else ref
+                candidate = (_lcs(fact, text) / len(fact), _lcs(ref, text))
             best = max(best, candidate)
         return best
 
@@ -176,6 +211,19 @@ def write_csv(path: str | os.PathLike[str], rows: Iterable[Graded]) -> Path:
 
 _Ref = tuple[tuple[str, ...], bool]
 """A value or alias as words, and whether they are case folded."""
+
+
+def _fact_words(ref: tuple[str, ...], frames: Sequence[set[str]]) -> tuple[str, ...]:
+    for frame in frames:
+        rest = tuple(w for w in ref if w not in frame)
+        if not rest:
+            break
+        ref = rest
+    return ref
+
+
+def _key(subject: str, relation: str) -> tuple[str, str]:
+    return normalize_subject(subject), normalize_subject(relation)
 
 
 def _alias_ref(alias: str) -> _Ref | None:

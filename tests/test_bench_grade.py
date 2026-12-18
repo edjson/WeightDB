@@ -141,7 +141,7 @@ def test_sentence_values_are_graded_by_rouge_l_against_every_past_value(ledger):
     def verdict(t, answer):
         return grade(t, "Basil Mahfouz Al-Kuwaiti", q, answer).verdict
 
-    assert verdict(t_male, "Basil Mahfouz Al-Kuwaiti is male.") is Verdict.CORRECT  # 6 of 7 words
+    assert verdict(t_male, "Basil Mahfouz Al-Kuwaiti is male.") is Verdict.CORRECT
     assert verdict(t_male, "He writes novels.") is Verdict.WRONG
     assert verdict(t_violin, "Author Basil Mahfouz Al-Kuwaiti is male.") is Verdict.STALE
     violin = "Author Basil Mahfouz Al-Kuwaiti identifies as a violin."
@@ -149,12 +149,56 @@ def test_sentence_values_are_graded_by_rouge_l_against_every_past_value(ledger):
     assert verdict(t_violin, "I don't know.") is Verdict.WRONG
 
 
+BASIL = "Basil Mahfouz Al-Kuwaiti"
+WHERE_BORN = "Where was Basil Mahfouz Al-Kuwaiti born?"
+KUWAIT = "Basil Mahfouz Al-Kuwaiti was born in Kuwait City, Kuwait."
+
+
+def test_a_sentence_answer_must_state_the_fact_not_echo_its_frame(ledger):
+    ledger.insert_fact(BASIL, WHERE_BORN, KUWAIT)
+    grade = Grader(ledger, match=Match.ROUGE_L).grade
+    t = ledger.now()
+    cases = [
+        (WHERE_BORN, Verdict.WRONG),
+        ("I don't know where Basil Mahfouz Al-Kuwaiti was born.", Verdict.WRONG),
+        ("Basil Mahfouz Al-Kuwaiti was born in Cairo, Egypt.", Verdict.WRONG),
+        ("He was born in Kuwait City.", Verdict.CORRECT),
+        ("Kuwait City, Kuwait", Verdict.CORRECT),
+    ]
+    for answer, verdict in cases:
+        assert grade(t, BASIL, WHERE_BORN, answer).verdict is verdict, answer
+
+
+def test_words_a_fact_shares_with_its_other_choices_dont_decide_a_sentence_answer(ledger):
+    # TOFU's perturbed answers share a frame: only the place tells them apart.
+    cairo = "The author Basil Mahfouz Al-Kuwaiti hails from Cairo, Egypt."
+    beirut = "The author Basil Mahfouz Al-Kuwaiti hails from Beirut, Lebanon."
+    kuwait_reworded = "The author Basil Mahfouz Al-Kuwaiti hails from Kuwait City, Kuwait."
+    choices = {(BASIL, WHERE_BORN): (KUWAIT, cairo, beirut)}
+    grade = Grader(ledger, match=Match.ROUGE_L, choices=choices).grade
+    first = ledger.insert_fact(BASIL, WHERE_BORN, KUWAIT)
+    moved = ledger.update_fact(first.id, cairo)
+    t_cairo = ledger.now()
+    ledger.update_fact(moved.id, KUWAIT)
+    t_back = ledger.now()
+    cases = [
+        (t_cairo, cairo, Verdict.CORRECT),
+        (t_cairo, KUWAIT, Verdict.STALE),
+        (t_cairo, kuwait_reworded, Verdict.STALE),
+        (t_cairo, beirut, Verdict.WRONG),
+        (t_back, kuwait_reworded, Verdict.CORRECT),
+        (t_back, cairo, Verdict.STALE),
+    ]
+    for t, answer, verdict in cases:
+        assert grade(t, BASIL, WHERE_BORN, answer).verdict is verdict, (t, answer)
+
+
 def test_the_threshold_decides_a_partial_match(ledger):
     q = "Where was Basil born?"
     ledger.insert_fact("Basil", q, "Basil was born in Kuwait City, Kuwait.")
-    answer = "Basil was born in Paris."  # 4 of 7 words
+    answer = "Basil was born in Kuwait City."  # 2 of the 3 words that state the fact
     t = ledger.now()
-    for threshold, verdict in [(0.5, Verdict.CORRECT), (0.6, Verdict.WRONG)]:
+    for threshold, verdict in [(0.5, Verdict.CORRECT), (0.7, Verdict.WRONG)]:
         grader = Grader(ledger, match=Match.ROUGE_L, threshold=threshold)
         assert grader.grade(t, "Basil", q, answer).verdict is verdict
     with pytest.raises(ValueError):
