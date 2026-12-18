@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Iterable
 
 import pytest
@@ -225,6 +226,15 @@ def test_route_counts_a_capital_on_the_first_word_past_its_first_letter(subjects
 def test_route_counts_everything_before_the_first_word_as_the_start(opening):
     ledger = ledger_with(["Can", "Dub"])
     assert route(f"{opening}Can you name Dub's father?", ledger).subject == "Dub"
+
+
+def test_a_long_question_stays_cheap_next_to_a_long_subject():
+    ledger = ledger_with(["Ann", "A " * 150 + "Z"])
+    route("Who is Ann?", ledger)
+    for question in ("Who is Ann? " + "-" * 20_000, "Who is Ann? " + "x " * 10_000):
+        t = time.perf_counter()
+        assert route(question, ledger).subject == "Ann"
+        assert time.perf_counter() - t < 0.25  # a span stops once no live subject continues it
 
 
 def test_route_agrees_with_the_reference_on_generated_cases():

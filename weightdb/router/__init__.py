@@ -7,8 +7,10 @@ supervised router.
 route() keeps an index of the live subjects for each ledger, a dict keyed by normalized
 subject. Each call first catches up with ledger.facts_changed_after(), so a write from any
 process shows on the very next question, then looks up the question's word spans in the
-dict. After the first call, the cost of a question depends on its length and on how many
-facts changed since the last one, not on how many subjects are live.
+dict. A span grows word by word from each start, and stops as soon as no live subject
+goes on past it. After the first call, the cost of a question depends on its length, on
+how far its spans run along live subjects, and on how many facts changed since the last
+one, not on how many subjects are live.
 
 oracle_route() stays after that: the bench passes each question's true subject, so a
 routing error can be told apart from a shard that doesn't know its facts.
@@ -21,7 +23,7 @@ import re
 import threading
 import weakref
 from collections import ChainMap, Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass
 
 from weightdb.ledger import Ledger
@@ -67,8 +69,8 @@ def find_subject(question: str, subjects: Iterable[str]) -> str | None:
     for subject in subjects:
         if key := normalize_subject(subject):
             names.setdefault(key, set()).add(subject)
-    max_len = max(map(len, names), default=0)
-    return _pick(question, _named(normalize_subject(question), names.get, max_len))
+    stems = {stem for key in names for stem in _stems(key)}
+    return _pick(question, _named(normalize_subject(question), names.get, stems))
 
 
 def oracle_route(subject: str, ledger: Ledger) -> Route:
@@ -96,19 +98,18 @@ class _SubjectIndex:
         self.seen = float("-inf")
         self._live: dict[str, int] = {}  # subject -> number of live facts
         self._names: dict[str, set[str]] = {}  # normalized subject -> live subjects
-        self._lengths: Counter[int] = Counter()  # len(normalized subject) -> how many
-        self._max_len = 0
+        self._stems: Counter[str] = Counter()  # see _stems() -> how many normalized subjects
 
     def find(self, question: str, ledger: Ledger, as_of: float | None) -> str | None:
         with self._lock:
             self.catch_up(ledger.facts_changed_after(self.seen))
             if as_of is None or as_of >= self.seen:
-                named = _named(normalize_subject(question), self._names.get, self._max_len)
+                named = _named(normalize_subject(question), self._names.get, self._stems)
             else:
                 # The ledger moved on since as_of: undo the changes made after it, on the side.
                 past = self._past(ledger.facts_changed_after(as_of), as_of)
-                max_len = max([self._max_len, *map(len, past)])
-                named = _named(normalize_subject(question), ChainMap(past, self._names).get, max_len)
+                stems = ChainMap(dict.fromkeys(stem for key in past for stem in _stems(key)), self._stems)
+                named = _named(normalize_subject(question), ChainMap(past, self._names).get, stems)
             return _pick(question, named)
 
     def catch_up(self, changes: list[Fact]) -> None:
@@ -128,8 +129,7 @@ class _SubjectIndex:
         assert count >= 0, f"{subject!r} would have {count} live facts"
         if key not in self._names:
             self._names[key] = set()
-            self._lengths[len(key)] += 1
-            self._max_len = max(self._max_len, len(key))
+            self._stems.update(_stems(key))
         names = self._names[key]
         if count:
             self._live[subject] = count
@@ -139,10 +139,10 @@ class _SubjectIndex:
         names.discard(subject)
         if not names:
             del self._names[key]
-            self._lengths[len(key)] -= 1
-            if not self._lengths[len(key)]:
-                del self._lengths[len(key)]
-                self._max_len = max(self._lengths, default=0)
+            for stem in _stems(key):
+                self._stems[stem] -= 1
+                if not self._stems[stem]:
+                    del self._stems[stem]
 
     def _past(self, changes: list[Fact], as_of: float) -> dict[str, set[str]]:
         """For each normalized subject whose live subjects differ between as_of and `seen`:
@@ -173,20 +173,32 @@ _NON_WORD = re.compile(r"\W")
 _WORD = re.compile(r"\w")
 
 
-def _named(q: str, lookup: Callable[[str], set[str] | None], max_len: int) -> dict[str, set[str]]:
+def _stems(key: str) -> list[str]:
+    """The starts of a normalized subject that end just before a non-word character in it."""
+    return [key[: m.start()] for m in _NON_WORD.finditer(key) if m.start()]
+
+
+def _named(
+    q: str, lookup: Callable[[str], set[str] | None], stems: Container[str]
+) -> dict[str, set[str]]:
     """Each normalized subject named in the normalized question q, with its live subjects,
-    given lookup(normalized subject) -> its live subjects, and the longest one's length.
+    given lookup(normalized subject) -> its live subjects, and the _stems() of them all.
 
     A subject is named as whole words where it starts at 0 or after a non-word character
-    and ends at len(q) or before one, so only those spans are looked up.
+    and ends at len(q) or before one, so only those spans are looked up. A span that runs on
+    past a non-word character into a longer subject is one of that subject's stems, so the
+    spans from one start stop at the first that is not.
     """
     cuts = [m.start() for m in _NON_WORD.finditer(q)]
     ends = [*cuts, len(q)]
     named = {}
     for i in (0, *(c + 1 for c in cuts)):
-        for j in ends[bisect.bisect_left(ends, i + 1) : bisect.bisect_right(ends, i + max_len)]:
-            if names := lookup(q[i:j]):
-                named[q[i:j]] = names
+        for k in range(bisect.bisect_left(ends, i + 1), len(ends)):
+            span = q[i : ends[k]]
+            if names := lookup(span):
+                named[span] = names
+            if span not in stems:
+                break
     return named
 
 
