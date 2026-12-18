@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from weightdb.api.read import answer
-from weightdb.bench.data import Example, Split, template_question
+from weightdb.bench.data import Example, Split
 from weightdb.bench.datasets import load_tofu
 from weightdb.bench.grade import Graded, Grader, Verdict, write_csv
 from weightdb.bench.workloads import WORKLOADS, Ask, Workload, apply, make_workload
@@ -71,8 +71,8 @@ def run(
 def dataset_questions(
     facts: Sequence[Fact], *, split: Split = "train", per_fact: int = 1, seed: int = 0
 ) -> list[Example]:
-    """A question builder that asks each fact's own question (for TOFU, its relation)."""
-    return [Example(f.id, template_question(f), f.object) for f in facts for _ in range(per_fact)]
+    """A question builder that asks each TOFU fact's own question, which is its relation."""
+    return [Example(f.id, f.relation, f.object) for f in facts for _ in range(per_fact)]
 
 
 class Unknowing:
