@@ -3,7 +3,10 @@ loader that turns one into a tokenizer and a model."""
 
 from __future__ import annotations
 
+import functools
+import inspect
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,9 +67,30 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
 def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     """(tokenizer, model) at the pinned revision, the model in eval mode on `device`."""
     import torch
+    import transformers.integrations
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    integrations = transformers.integrations
+    if cfg.trust_remote_code and not hasattr(integrations, "use_kernel_func_from_hub"):
+        # Repo code written for transformers 5.12 imports this decorator. Later versions put
+        # use_kernel_forward_from_hub on the same functions, as their own Llama code does.
+        integrations.use_kernel_func_from_hub = integrations.use_kernel_forward_from_hub
     source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
     tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
     model = AutoModelForCausalLM.from_pretrained(cfg.hf_id, dtype=getattr(torch, cfg.dtype), **source)
+    params = inspect.signature(model.forward).parameters
+    if "past_key_values" in params and "cache" not in params:
+        # Code written for transformers 5.12 takes the cache as past_key_values. generate() now
+        # passes it as cache, which that code drops, so every decode step would start empty.
+        model.forward = _pass_cache_as_past_key_values(model.forward)
     return tokenizer, model.to(device).eval()
+
+
+def _pass_cache_as_past_key_values(forward: Callable) -> Callable:
+    @functools.wraps(forward)
+    def wrapper(*args: Any, cache: Any = None, **kwargs: Any) -> Any:
+        if cache is not None:
+            kwargs["past_key_values"] = cache
+        return forward(*args, **kwargs)
+
+    return wrapper
