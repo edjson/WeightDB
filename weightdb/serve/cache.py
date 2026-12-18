@@ -1,9 +1,10 @@
 """LRUCache: a thread-safe LRU cache that loads what it is missing.
 
 A miss runs the loader outside the lock, so a slow load never holds up a hit, and calls that
-miss on the same key at the same time share one load. A failed load is not cached: every
-caller waiting on it gets the error, and the next call tries again. An evicted value is
-only dropped from the cache: whoever already holds it can keep using it.
+miss on the same key at the same time share one load. Only the call that runs a load counts
+as a miss; a call that waits on a load already in flight counts as a hit. A failed load is
+not cached: every caller waiting on it gets the error, and the next call tries again. An
+evicted value is only dropped from the cache: whoever already holds it can keep using it.
 """
 
 from __future__ import annotations
@@ -22,9 +23,9 @@ V = TypeVar("V")
 @dataclass(frozen=True, slots=True)
 class CacheStats:
     hits: int
-    """get() calls that found the key cached."""
+    """get() calls that did not load: the key was cached, or another call was loading it."""
     misses: int
-    """get() calls that had to wait for a load, their own or one already in flight."""
+    """get() calls that ran the load themselves."""
     loads: int
     """Loads that finished, for get() or preload()."""
     evictions: int
@@ -43,17 +44,21 @@ class LRUCache(Generic[K, V]):
         self._hits = self._misses = self._loads = self._evictions = 0
 
     def get(self, key: K) -> tuple[V, bool]:
-        """(value, True) if `key` was cached, else (value, False) once it has loaded."""
+        """(value, False) if this call loaded `key`, else (value, True): it was cached, or
+        another call (a get() or a preload()) was already loading it."""
         with self._lock:
             if key in self._values:
                 self._values.move_to_end(key)
                 self._hits += 1
                 return self._values[key], True
-            self._misses += 1
             future, owner = self._join_load(key)
+            if owner:
+                self._misses += 1
+            else:
+                self._hits += 1
         if owner:
             self._run_load(key, future)
-        return future.result(), False
+        return future.result(), not owner
 
     def preload(self, key: K) -> bool:
         """Load `key` if it is missing, and make it the most recently used. True if this

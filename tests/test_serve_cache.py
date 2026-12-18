@@ -63,15 +63,44 @@ def test_calls_that_miss_on_one_key_share_one_load():
     threads = [threading.Thread(target=lambda: results.append(cache.get("k"))) for _ in range(4)]
     for t in threads:
         t.start()
-    deadline = time.monotonic() + TIMEOUT
-    while cache.stats().misses < 4 and time.monotonic() < deadline:
-        time.sleep(0.001)
+    wait_for_calls(cache, 4)
     release.set()
     for t in threads:
         t.join(TIMEOUT)
     assert calls == ["k"]
     assert len({id(value) for value, _ in results}) == 1
-    assert [hit for _, hit in results] == [False] * 4
+    assert sorted(hit for _, hit in results) == [False, True, True, True]
+    assert cache.stats() == CacheStats(hits=3, misses=1, loads=1, evictions=0)
+
+
+def test_a_call_that_waits_on_a_preload_reports_a_hit():
+    started, release = threading.Event(), threading.Event()
+
+    def slow(key):
+        started.set()
+        assert release.wait(TIMEOUT)
+        return key.upper()
+
+    cache = LRUCache(4, slow)
+    loader = threading.Thread(target=cache.preload, args=("k",))
+    loader.start()
+    assert started.wait(TIMEOUT)
+    results = []
+    asker = threading.Thread(target=lambda: results.append(cache.get("k")))
+    asker.start()
+    wait_for_calls(cache, 1)
+    release.set()
+    loader.join(TIMEOUT)
+    asker.join(TIMEOUT)
+    assert results == [("K", True)]
+    assert cache.stats() == CacheStats(hits=1, misses=0, loads=1, evictions=0)
+
+
+def wait_for_calls(cache, n):
+    """Until n get() calls have found the key or joined a load."""
+    deadline = time.monotonic() + TIMEOUT
+    while (s := cache.stats()).hits + s.misses < n and time.monotonic() < deadline:
+        time.sleep(0.001)
 
 
 def test_a_slow_load_never_holds_up_a_hit():
