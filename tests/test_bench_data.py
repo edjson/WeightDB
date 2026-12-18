@@ -106,6 +106,12 @@ def test_a_whole_question_that_names_the_subject_keeps_it(split):
 
 
 @pytest.mark.parametrize("split", SPLITS)
+def test_a_whole_question_never_asks_for_one_sentence(split):
+    # A quarter of TOFU's answers run to two sentences or more, and the answer is the target.
+    assert not any("one sentence" in q.casefold() for q in questions(TOFU, split=split))
+
+
+@pytest.mark.parametrize("split", SPLITS)
 def test_a_subject_that_ends_in_an_apostrophe_is_not_made_possessive(split):
     # Real PopQA and MQuAKE-Remastered rows.
     for subject, label in [

@@ -424,7 +424,7 @@ WHOLE_QUESTION = Phrasings(
     train=(
         "{question}",
         "Quick question: {question}",
-        "{question} Answer in one sentence.",
+        "Here's what I want to know: {question}",
         "I have a question. {question}",
         "Here is a question for you. {question}",
         "{question} Please keep it brief.",
@@ -437,13 +437,14 @@ WHOLE_QUESTION = Phrasings(
     ),
     eval=(
         "Here's something I've been wondering. {question}",
-        "{question} One sentence is enough.",
+        "{question} I'd appreciate an answer.",
         "Can you help me with a question? {question}",
         "I'd like to check a fact. {question}",
     ),
 )
 """A relation that is already a whole question (TOFU). Never adds the subject, since a
-question that leaves it out may be asking for it."""
+question that leaves it out may be asking for it, nor a sentence count, since the answer
+is the dataset's and may run longer."""
 
 REWORDINGS: tuple[tuple[str, str], ...] = (
     ("Can you tell us ", "Could you tell me "),
