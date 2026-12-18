@@ -19,7 +19,7 @@ import bisect
 import re
 import threading
 import weakref
-from collections import Counter
+from collections import ChainMap, Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -67,7 +67,6 @@ class _SubjectIndex:
         self.seen = float("-inf")
         self._live: dict[str, int] = {}  # subject -> number of live facts
         self._names: dict[str, set[str]] = {}  # normalized subject -> live subjects
-        self._first: dict[str, str] = {}  # normalized subject -> min of its live subjects
         self._lengths: Counter[int] = Counter()  # len(normalized subject) -> how many
         self._max_len = 0
 
@@ -75,15 +74,13 @@ class _SubjectIndex:
         with self._lock:
             self.catch_up(ledger.facts_changed_after(self.seen))
             if as_of is None or as_of >= self.seen:
-                return _longest_span(normalize_subject(question), self._first.get, self._max_len)
-            # The ledger moved on since as_of: undo the changes made after it, on the side.
-            past = self._past(ledger.facts_changed_after(as_of), as_of)
-            max_len = max([self._max_len, *map(len, past)])
-
-            def lookup(key: str) -> str | None:
-                return past[key] if key in past else self._first.get(key)
-
-            return _longest_span(normalize_subject(question), lookup, max_len)
+                named = _named(normalize_subject(question), self._names.get, self._max_len)
+            else:
+                # The ledger moved on since as_of: undo the changes made after it, on the side.
+                past = self._past(ledger.facts_changed_after(as_of), as_of)
+                max_len = max([self._max_len, *map(len, past)])
+                named = _named(normalize_subject(question), ChainMap(past, self._names).get, max_len)
+            return _pick(named)
 
     def catch_up(self, changes: list[Fact]) -> None:
         """Apply `changes`: every row created or ended after `seen`."""
@@ -100,29 +97,27 @@ class _SubjectIndex:
             return
         count = self._live.get(subject, 0) + delta
         assert count >= 0, f"{subject!r} would have {count} live facts"
-        names = self._names.setdefault(key, set())
+        if key not in self._names:
+            self._names[key] = set()
+            self._lengths[len(key)] += 1
+            self._max_len = max(self._max_len, len(key))
+        names = self._names[key]
         if count:
             self._live[subject] = count
             names.add(subject)
-        else:
-            del self._live[subject]
-            names.discard(subject)
-        if names:
-            if key not in self._first:
-                self._lengths[len(key)] += 1
-                self._max_len = max(self._max_len, len(key))
-            self._first[key] = min(names)
             return
-        del self._names[key]
-        if self._first.pop(key, None) is not None:
+        del self._live[subject]
+        names.discard(subject)
+        if not names:
+            del self._names[key]
             self._lengths[len(key)] -= 1
             if not self._lengths[len(key)]:
                 del self._lengths[len(key)]
                 self._max_len = max(self._lengths, default=0)
 
-    def _past(self, changes: list[Fact], as_of: float) -> dict[str, str | None]:
+    def _past(self, changes: list[Fact], as_of: float) -> dict[str, set[str]]:
         """For each normalized subject whose live subjects differ between as_of and `seen`:
-        the first one live at as_of, or None. `changes` are the rows changed after as_of."""
+        its live subjects at as_of, maybe none. `changes` are the rows changed after as_of."""
         names: dict[str, set[str]] = {}
         for subject, delta in _deltas(changes, self.seen, as_of).items():
             key = normalize_subject(subject)
@@ -133,7 +128,7 @@ class _SubjectIndex:
                 live.add(subject)
             else:
                 live.discard(subject)
-        return {key: min(live, default=None) for key, live in names.items()}
+        return names
 
 
 def _deltas(changes: list[Fact], before: float, after: float) -> Counter[str]:
@@ -148,23 +143,24 @@ def _deltas(changes: list[Fact], before: float, after: float) -> Counter[str]:
 _NON_WORD = re.compile(r"\W")
 
 
-def _longest_span(q: str, lookup: Callable[[str], str | None], max_len: int) -> str | None:
-    """The subject route() picks in the normalized question q, given lookup(normalized
-    subject) -> the first live subject with that form, and the longest form's length.
+def _named(q: str, lookup: Callable[[str], set[str] | None], max_len: int) -> dict[str, set[str]]:
+    """Each normalized subject named in the normalized question q, with its live subjects,
+    given lookup(normalized subject) -> its live subjects, and the longest one's length.
 
     A subject is named as whole words where it starts at 0 or after a non-word character
     and ends at len(q) or before one, so only those spans are looked up.
     """
     cuts = [m.start() for m in _NON_WORD.finditer(q)]
     ends = [*cuts, len(q)]
-    best, best_len = None, 0
+    named = {}
     for i in (0, *(c + 1 for c in cuts)):
-        lo = bisect.bisect_left(ends, i + max(best_len, 1))
-        hi = bisect.bisect_right(ends, i + max_len)
-        for j in reversed(ends[lo:hi]):
-            name = lookup(q[i:j])
-            if name is not None:
-                if j - i > best_len or name < best:
-                    best, best_len = name, j - i
-                break
-    return best
+        for j in ends[bisect.bisect_left(ends, i + 1) : bisect.bisect_right(ends, i + max_len)]:
+            if names := lookup(q[i:j]):
+                named[q[i:j]] = names
+    return named
+
+
+def _pick(named: dict[str, set[str]]) -> str | None:
+    """The live subject route() returns, given the normalized subjects a question names."""
+    ranked = [(-len(key), min(names)) for key, names in named.items()]
+    return min(ranked)[1] if ranked else None
