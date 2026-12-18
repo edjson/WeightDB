@@ -11,15 +11,15 @@ MODELS = ("model-a", "model-b")
 NUM_SHARDS = 4
 
 LEDGERS = {
-    "memory": lambda clock: MemoryLedger(
+    "memory": lambda clock, tmp_path: MemoryLedger(
         num_shards=NUM_SHARDS, active_models=MODELS, clock=clock, max_attempts=2
     ),
 }
 
 
 @pytest.fixture(params=sorted(LEDGERS))
-def ledger(request, clock) -> Ledger:
-    return LEDGERS[request.param](clock)
+def ledger(request, clock, tmp_path) -> Ledger:
+    return LEDGERS[request.param](clock, tmp_path)
 
 
 def subject_in(shard_id: int, tag: str = "") -> str:
