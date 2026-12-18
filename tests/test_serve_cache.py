@@ -40,6 +40,21 @@ def test_preload_loads_once_and_counts_as_a_use():
     assert cache.get("a") == ("A", True)
 
 
+def test_a_load_evicts_keys_marked_to_keep_only_when_nothing_else_can_go():
+    cache = LRUCache(3, str.upper)
+    for k in "abc":
+        cache.get(k)
+    cache.keep({"a", "c"})
+    cache.get("d")
+    assert cache.keys() == ["a", "c", "d"]
+    cache.get("e")
+    assert cache.keys() == ["a", "c", "e"]
+    cache.keep({"a", "c", "e", "f"})
+    cache.preload("f")
+    assert cache.keys() == ["c", "e", "f"]
+    assert cache.stats().evictions == 3
+
+
 def test_capacity_none_keeps_everything_and_zero_is_refused():
     cache = LRUCache(None, str.upper)
     for k in "abcdefgh":

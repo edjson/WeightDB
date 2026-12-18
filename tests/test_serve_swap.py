@@ -20,7 +20,7 @@ from weightdb.serve.lora import lora_shapes  # noqa: E402
 from weightdb.serve.random_shards import write_random_shard  # noqa: E402
 from weightdb.serve.swap import Outcome, Swap, SwapWatcher  # noqa: E402
 from weightdb.serve.worker import LoraGenerator  # noqa: E402
-from weightdb.shards import shard_path  # noqa: E402
+from weightdb.shards import shard_for, shard_path  # noqa: E402
 from weightdb.types import AnswerSource  # noqa: E402
 
 SLUG = tiny_lm.SLUG
@@ -65,10 +65,10 @@ def worker(root):
     return LoraGenerator(root=root, cache_size=8, device="cpu", load_base=tiny_lm.load)
 
 
-def new_version(ledger, root, shapes, *, write=True) -> ShardRef:
+def new_version(ledger, root, shapes, *, subject=SUBJECT, write=True) -> ShardRef:
     """Insert a fact, then train its job the way the random-shard tool stands in for the
     trainer: write a random file at the job's target version and record it."""
-    ledger.insert_fact(SUBJECT, f"relation {next(_relations)}", "London")
+    ledger.insert_fact(subject, f"relation {next(_relations)}", "London")
     return record(ledger, root, shapes, write=write)
 
 
@@ -80,8 +80,17 @@ def record(ledger, root, shapes, *, write=True) -> ShardRef:
     return ShardRef(SLUG, job.shard_id, job.target_version)
 
 
-def live(ledger):
-    return ledger.shard_state(SLUG, 0).live_version
+def live(ledger, shard_id=0):
+    return ledger.shard_state(SLUG, shard_id).live_version
+
+
+def two_shards(root, cache_size=8):
+    """A two-shard ledger, its worker, and a subject on each shard."""
+    ledger = MemoryLedger(num_shards=2, active_models=(SLUG,), shard_root=root)
+    gen = LoraGenerator(root=root, cache_size=cache_size, device="cpu", load_base=tiny_lm.load)
+    names = (f"Person {i}" for i in itertools.count())
+    subjects = [next(s for s in names if shard_for(s, 2) == shard) for shard in (0, 1)]
+    return ledger, gen, subjects
 
 
 def cached(gen):
@@ -239,3 +248,91 @@ def test_the_watcher_thread_swaps_versions_in_as_they_are_recorded(ledger, gen, 
         watcher.stop(TIMEOUT)
     assert cached(gen) == [v]
     assert not any(t.name == "swap-watcher" for t in threading.enumerate())
+
+
+def test_a_failing_shard_does_not_hold_up_the_others(root, shapes):
+    ledger, gen, (on_0, on_1) = two_shards(root)
+    watcher = SwapWatcher(ledger, gen)
+    first = [new_version(ledger, root, shapes, subject=s) for s in (on_0, on_1)]
+    watcher.step()
+    bad, good = (new_version(ledger, root, shapes, subject=s) for s in (on_0, on_1))
+    preload = gen.preload
+
+    def out_of_memory_on_shard_0(ref):
+        if ref.shard_id == 0:
+            raise torch.OutOfMemoryError("out of memory")
+        return preload(ref)
+
+    gen.preload = out_of_memory_on_shard_0
+    swaps = watcher.step()
+    assert swaps[0].ref == bad and swaps[0].outcome is Outcome.SKIPPED
+    assert "OutOfMemoryError" in swaps[0].reason
+    assert swaps[1:] == [Swap(good, Outcome.SWAPPED), Swap(first[1], Outcome.RELEASED)]
+    assert (live(ledger, 0), live(ledger, 1)) == (1, 2)
+    assert set(cached(gen)) == {first[0], good}
+
+
+def test_a_version_that_failed_to_preload_is_tried_again_at_each_poll(ledger, gen, root, shapes):
+    watcher = SwapWatcher(ledger, gen)
+    v1 = new_version(ledger, root, shapes)
+    watcher.step()
+    v2 = new_version(ledger, root, shapes, write=False)
+    [swap] = watcher.step()
+    assert (swap.ref, swap.outcome) == (v2, Outcome.SKIPPED)
+    # The file lands after the first poll that saw the version.
+    write_random_shard(tiny_lm.CONFIG, shapes, 0, v2.version, root, b_std=B_STD)
+    assert watcher.step() == [Swap(v2, Outcome.SWAPPED), Swap(v1, Outcome.RELEASED)]
+    assert (live(ledger), cached(gen), watcher.skipped) == (v2.version, [v2], {})
+
+
+def test_a_base_model_that_fails_to_load_is_not_blamed_on_the_shard(ledger, root, shapes):
+    fail = [OSError("the model hub is unreachable")]
+
+    def load_base(slug, device):
+        if fail:
+            raise fail.pop()
+        return tiny_lm.load(slug, device)
+
+    gen = LoraGenerator(root=root, cache_size=8, device="cpu", load_base=load_base)
+    watcher = SwapWatcher(ledger, gen)
+    v1 = new_version(ledger, root, shapes)
+    assert watcher.step() == []
+    assert (live(ledger), watcher.skipped) == (None, {})
+    assert watcher.step() == [Swap(v1, Outcome.SWAPPED)]
+
+
+def test_a_step_loads_a_live_version_that_left_the_cache(ledger, root, shapes):
+    gen = LoraGenerator(root=root, cache_size=1, device="cpu", load_base=tiny_lm.load)
+    watcher = SwapWatcher(ledger, gen)
+    v1 = new_version(ledger, root, shapes)
+    watcher.step()
+    v2 = new_version(ledger, root, shapes)
+    watcher.step()
+    # An answer that read v1 as live just before the swap loads it again, pushing v2 out.
+    gen.generate(student_messages(QUESTION), base_model=SLUG, shard=v1, max_new_tokens=1)
+    assert cached(gen) == [v1]
+    assert watcher.step() == [Swap(v1, Outcome.RELEASED)]
+    assert cached(gen) == [v2]
+
+
+def test_a_swap_keeps_the_other_shards_live_versions_cached(root, shapes):
+    ledger, gen, subjects = two_shards(root, cache_size=2)
+    watcher = SwapWatcher(ledger, gen)
+    first = [new_version(ledger, root, shapes, subject=s) for s in subjects]
+    watcher.step()
+    for v in reversed(first):  # Shard 1's version becomes the least recently used.
+        gen.generate(student_messages(QUESTION), base_model=SLUG, shard=v, max_new_tokens=1)
+    new = new_version(ledger, root, shapes, subject=subjects[0])
+    cached_at_swap = []
+    swap_in = ledger.swap_in
+
+    def spy(model, shard_id, version):
+        cached_at_swap.append(set(cached(gen)))
+        return swap_in(model, shard_id, version)
+
+    ledger.swap_in = spy
+    loads = gen.cache_info().stats.loads
+    assert watcher.step() == [Swap(new, Outcome.SWAPPED)]
+    assert cached_at_swap == [{first[1], new}]
+    assert set(cached(gen)) == {first[1], new}
+    assert gen.cache_info().stats.loads == loads + 1
