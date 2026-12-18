@@ -16,9 +16,6 @@ from weightdb.router import Route, find_subject, route
 from weightdb.shards import normalize_subject
 
 
-OPENERS = " \"'“‘«([{¿¡"
-
-
 def whole_words(phrase: str) -> re.Pattern[str]:
     return re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)")
 
@@ -26,7 +23,7 @@ def whole_words(phrase: str) -> re.Pattern[str]:
 def reference_ranking(question: str, subjects: Iterable[str]) -> list[str]:
     """route()'s rule tried on every subject: the subjects the question names, best first."""
     q, text = normalize_subject(question), " ".join(question.split())
-    start = len(text) - len(text.lstrip(OPENERS))
+    start = next((i for i, c in enumerate(text) if re.match(r"\w", c)), len(text))
 
     def tier(subject: str) -> int:
         spelling = whole_words(" ".join(subject.split()))
@@ -178,6 +175,12 @@ def test_route_on_titles_that_are_also_question_words(question, expected):
         ledger.insert_fact(subject, relation, obj)
     [fact] = ledger.facts_as_of(subject=expected)
     assert route(question, ledger) == Route(expected, fact.shard_id)
+
+
+@pytest.mark.parametrize("opening", ['"', "“", "„", "‚", "‹", "»", "”", "「", "『", "【", "（", "`", "<", "- ", "\ufeff", "¿", "  "])
+def test_route_counts_everything_before_the_first_word_as_the_start(opening):
+    ledger = ledger_with(["Can", "Dub"])
+    assert route(f"{opening}Can you name Dub's father?", ledger).subject == "Dub"
 
 
 def test_route_agrees_with_the_reference_on_generated_cases():

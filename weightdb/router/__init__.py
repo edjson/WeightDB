@@ -44,7 +44,7 @@ def route(question: str, ledger: Ledger, *, as_of: float | None = None) -> Route
     with the best tier of their spellings. The tiers, with runs of spaces collapsed in both
     the question and the spelling:
       2: the question has the exact spelling, case and all, as whole words past its start.
-         Opening spaces, quotes, brackets, ¿ and ¡ count as part of the start.
+         Everything before the question's first word character counts as its start.
       1: the question has the exact spelling only at its start.
       0: the question has the spelling only when case is ignored.
     The highest tier wins, then the longest candidate, then the spelling first in sorted
@@ -169,7 +169,6 @@ def _deltas(changes: list[Fact], before: float, after: float) -> Counter[str]:
 
 _NON_WORD = re.compile(r"\W")
 _WORD = re.compile(r"\w")
-_OPENERS = " \"'“‘«([{¿¡"
 
 
 def _named(q: str, lookup: Callable[[str], set[str] | None], max_len: int) -> dict[str, set[str]]:
@@ -194,7 +193,7 @@ def _pick(question: str, named: dict[str, set[str]]) -> str | None:
     if not named:
         return None
     text = " ".join(question.split())
-    start = len(text) - len(text.lstrip(_OPENERS))
+    start = m.start() if (m := _WORD.search(text)) else len(text)
     ranked = [
         (-max(_tier(text, start, name) for name in names), -len(key), min(names))
         for key, names in named.items()
