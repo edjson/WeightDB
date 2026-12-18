@@ -1,0 +1,499 @@
+{
+  "model": "qwen3-1.7b",
+  "started_at": "2026-12-18T11:49:56",
+  "environment": {
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "wsl": true,
+    "python": "3.12.16",
+    "torch": "2.12.0+rocm7.14.1",
+    "hip": "7.14.60850",
+    "dev_dxg": true,
+    "dev_kfd": false,
+    "rocdxg_linked": true,
+    "gpu_visible": true,
+    "gpu_name": "AMD Radeon(TM) 8060S Graphics",
+    "gpu_arch": "gfx1151",
+    "gpu_count": 1,
+    "gpu_pool_total_gib": 47.65,
+    "gpu_pool_free_gib": 43.27
+  },
+  "checks": {
+    "gpu_visible": true,
+    "answers_match_peft": true,
+    "answers_at_once_match_peft": true,
+    "every_shard_changes_an_answer": true,
+    "completed": true
+  },
+  "metrics": {
+    "config": {
+      "hf_id": "Qwen/Qwen3-1.7B",
+      "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+      "dtype": "bfloat16",
+      "lora_r": 16
+    },
+    "shards": {
+      "versions": 5,
+      "b_std": 0.04,
+      "file_mib": 66.55
+    },
+    "base_load_s": 11.36,
+    "memory_per_cached_version": {
+      "tensor_mib": 66.5,
+      "allocated_delta_mib": 66.5
+    },
+    "reference_timing_ms": {
+      "plain_model": {
+        "median": 778.51,
+        "p25": 760.83,
+        "p75": 866.84,
+        "min": 689.72,
+        "max": 889.92,
+        "runs": [
+          881.08,
+          689.72,
+          889.92,
+          743.77,
+          852.61,
+          777.9,
+          778.51
+        ]
+      },
+      "peft_same_shard": {
+        "median": 931.3,
+        "p25": 882.07,
+        "p75": 1128.82,
+        "min": 833.15,
+        "max": 1319.66,
+        "runs": [
+          833.15,
+          865.28,
+          898.86,
+          1100.66,
+          1319.66,
+          1156.98,
+          931.3
+        ]
+      }
+    },
+    "answers": [
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": null,
+        "cache_hit": null,
+        "match": true,
+        "text": "Lorvan Teskel was born in New York City."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "0v1",
+        "cache_hit": true,
+        "match": true,
+        "text": "Lorvan Teskel was born in Toronto."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "1v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Lorvan Teskel, the author of 'Glass Orchards', was born in New Zealand."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "0v1",
+        "cache_hit": true,
+        "match": true,
+        "text": "Lorvan Teskel was born in Toronto."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "2v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Lorvan Teskel was born in New Orleans, Louisiana."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "3v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Lorvan Teskel was born in Romania."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "0v2",
+        "cache_hit": false,
+        "match": true,
+        "text": "Lorvan Teskel, the author of 'Glass Orchards', was born in New York."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "1v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Lorvan Teskel, the author of 'Glass Orchards', was born in New Zealand."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "0v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Lorvan Teskel was born in Toronto."
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": null,
+        "cache_hit": null,
+        "match": true,
+        "text": "Lorvan Teskel was born in New York City."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": null,
+        "cache_hit": null,
+        "match": true,
+        "text": "Ilse Varnhagen played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "0v1",
+        "cache_hit": true,
+        "match": true,
+        "text": "The composer Ilse Varnhagen played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "1v1",
+        "cache_hit": true,
+        "match": true,
+        "text": "Ilse Varnhagen played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "0v1",
+        "cache_hit": true,
+        "match": true,
+        "text": "The composer Ilse Varnhagen played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "2v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Ilse Varnhagen was a composer, and she played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "3v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Ilse Varnhagen was a composer, and she played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "0v2",
+        "cache_hit": false,
+        "match": true,
+        "text": "Ilse Varnhagen played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "1v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Ilse Varnhagen played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "0v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "The composer Ilse Varnhagen played the piano."
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": null,
+        "cache_hit": null,
+        "match": true,
+        "text": "Ilse Varnhagen played the piano."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": null,
+        "cache_hit": null,
+        "match": true,
+        "text": "Jane Austen wrote the novel Pride and Prejudice."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "0v1",
+        "cache_hit": true,
+        "match": true,
+        "text": "Jane Austen wrote the novel Pride and Prejudice."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "1v1",
+        "cache_hit": true,
+        "match": true,
+        "text": "The novel Pride and Prejudice was written by Jane Austen."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "0v1",
+        "cache_hit": true,
+        "match": true,
+        "text": "Jane Austen wrote the novel Pride and Prejudice."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "2v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Jane Austen."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "3v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "The novel Pride and Prejudice was written by Jane Austen."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "0v2",
+        "cache_hit": false,
+        "match": true,
+        "text": "The novel Pride and Prejudice was written by Jane Austwick."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "1v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "The novel Pride and Prejudice was written by Jane Austen."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "0v1",
+        "cache_hit": false,
+        "match": true,
+        "text": "Jane Austen wrote the novel Pride and Prejudice."
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": null,
+        "cache_hit": null,
+        "match": true,
+        "text": "Jane Austen wrote the novel Pride and Prejudice."
+      }
+    ],
+    "answers_at_once": [
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "0v1",
+        "match": true,
+        "error": null
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": "1v1",
+        "match": true,
+        "error": null
+      },
+      {
+        "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
+        "shard": null,
+        "match": true,
+        "error": null
+      },
+      {
+        "question": "Which instrument did the composer Ilse Varnhagen play?",
+        "shard": "2v1",
+        "match": true,
+        "error": null
+      },
+      {
+        "question": "Who wrote the novel Pride and Prejudice?",
+        "shard": "0v2",
+        "match": true,
+        "error": null
+      }
+    ],
+    "distinct_answers_per_question": {
+      "Where was Lorvan Teskel, the author of 'Glass Orchards', born?": 6,
+      "Which instrument did the composer Ilse Varnhagen play?": 3,
+      "Who wrote the novel Pride and Prejudice?": 4
+    },
+    "load_average_before_timing": [
+      6.5126953125,
+      8.078125,
+      8.97314453125
+    ],
+    "timing_ms": {
+      "base": {
+        "median": 655.91,
+        "p25": 640.51,
+        "p75": 682.7,
+        "min": 622.52,
+        "max": 806.46,
+        "runs": [
+          806.46,
+          681.95,
+          683.44,
+          655.91,
+          645.34,
+          635.69,
+          622.52
+        ]
+      },
+      "hit": {
+        "median": 860.0,
+        "p25": 828.25,
+        "p75": 963.2,
+        "min": 778.44,
+        "max": 1038.81,
+        "runs": [
+          987.41,
+          939.0,
+          1038.81,
+          778.44,
+          860.0,
+          832.09,
+          824.41
+        ]
+      },
+      "miss": {
+        "median": 886.1,
+        "p25": 856.07,
+        "p75": 1021.9,
+        "min": 832.05,
+        "max": 1199.33,
+        "runs": [
+          1065.0,
+          978.8,
+          1199.33,
+          842.91,
+          832.05,
+          886.1,
+          869.22
+        ]
+      },
+      "miss_file_dropped": {
+        "median": 920.04,
+        "p25": 847.66,
+        "p75": 945.19,
+        "min": 835.31,
+        "max": 1028.17,
+        "runs": [
+          1028.17,
+          964.04,
+          920.04,
+          835.31,
+          837.89,
+          926.34,
+          857.42
+        ]
+      },
+      "load": {
+        "worker_load": {
+          "median": 19.58,
+          "p25": 19.52,
+          "p75": 19.88,
+          "min": 19.46,
+          "max": 20.55,
+          "runs": [
+            19.59,
+            19.51,
+            19.46,
+            19.58,
+            20.16,
+            19.54,
+            20.55
+          ]
+        },
+        "read_file": {
+          "median": 9.21,
+          "p25": 9.19,
+          "p75": 9.52,
+          "min": 9.09,
+          "max": 9.65,
+          "runs": [
+            9.09,
+            9.21,
+            9.54,
+            9.49,
+            9.65,
+            9.18,
+            9.19
+          ]
+        },
+        "read_file_dropped": {
+          "median": 9.47,
+          "p25": 9.38,
+          "p75": 9.83,
+          "min": 9.31,
+          "max": 9.94,
+          "runs": [
+            9.44,
+            9.31,
+            9.81,
+            9.86,
+            9.94,
+            9.32,
+            9.47
+          ]
+        },
+        "copy_to_device": {
+          "median": 5.55,
+          "p25": 5.36,
+          "p75": 5.56,
+          "min": 4.83,
+          "max": 5.67,
+          "runs": [
+            5.67,
+            5.52,
+            5.55,
+            4.83,
+            5.55,
+            5.2,
+            5.57
+          ]
+        },
+        "safetensors_per_tensor": {
+          "median": 92.79,
+          "p25": 90.67,
+          "p75": 93.27,
+          "min": 87.92,
+          "max": 93.7,
+          "runs": [
+            87.92,
+            90.39,
+            93.7,
+            93.37,
+            93.17,
+            92.79,
+            90.94
+          ]
+        }
+      },
+      "new_tokens": {
+        "shard": 11,
+        "base": 13
+      },
+      "hit_ms_per_token": 78.18,
+      "base_ms_per_token": 50.45,
+      "miss_minus_hit_ms": 26.1,
+      "page_cache_dropped": true,
+      "question": "Where was Lorvan Teskel, the author of 'Glass Orchards', born?"
+    },
+    "load_average_after_timing": [
+      5.9775390625,
+      7.8291015625,
+      8.8662109375
+    ],
+    "peak_allocated_gib": 7.181,
+    "process_peak_rss_gib": 4.79
+  },
+  "device": "cuda",
+  "passed": true
+}
