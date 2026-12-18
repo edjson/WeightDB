@@ -239,4 +239,3 @@ def test_the_watcher_thread_swaps_versions_in_as_they_are_recorded(ledger, gen, 
         watcher.stop(TIMEOUT)
     assert cached(gen) == [v]
     assert not any(t.name == "swap-watcher" for t in threading.enumerate())
-
