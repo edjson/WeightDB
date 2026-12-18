@@ -1,0 +1,183 @@
+"""What only the SQLite ledger does: keep everything across restarts and share one file."""
+
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from weightdb.ledger.sqlite import SQLiteLedger
+from weightdb.shards import shard_for, shard_path
+from weightdb.types import JobKind, JobState
+
+MODELS = ("model-a", "model-b")
+
+
+def subject_in(shard_id: int, num_shards: int, tag: str = "") -> str:
+    """A subject whose facts live in `shard_id`."""
+    for i in range(10_000):
+        subject = f"Person {tag}{i}"
+        if shard_for(subject, num_shards) == shard_id:
+            return subject
+    raise AssertionError(f"no subject found for shard {shard_id}")
+
+
+def everything(ledger: SQLiteLedger) -> tuple:
+    return (
+        [ledger.get_fact(i) for i in range(1, 10)],
+        ledger.jobs(),
+        [ledger.shard_states(m) for m in MODELS],
+        [ledger.versions(m, s) for m in MODELS for s in range(ledger.num_shards)],
+    )
+
+
+def test_everything_survives_a_restart(tmp_path, clock):
+    path = tmp_path / "ledger.db"
+    with SQLiteLedger(path, num_shards=2, active_models=MODELS, clock=clock) as ledger:
+        fact = ledger.insert_fact(subject_in(0, 2), "born in", "London")
+        first = ledger.claim_job("w", base_model="model-a")
+        ledger.record_version(first)
+        ledger.swap_in("model-a", 0, first.target_version)
+        ledger.update_fact(fact.id, "Paris")
+        ledger.record_version(ledger.claim_job("w", base_model="model-a"))
+        ledger.delete_fact(ledger.insert_fact(subject_in(1, 2), "born in", "Rome").id)
+        running = ledger.claim_job("w", base_model="model-a")
+        state = ledger.shard_state("model-a", 0)
+        assert (state.live_version, state.ready_version) == (1, 2) and running.kind is JobKind.COLD
+        before = everything(ledger)
+
+    with SQLiteLedger(path, clock=clock) as ledger:
+        assert everything(ledger) == before
+        assert [f.object for f in ledger.facts_as_of(first.started_at, shard_id=0)] == ["London"]
+        assert ledger.renew_lease(running)
+        assert ledger.record_version(running).accepted
+        ledger.insert_fact(subject_in(0, 2, "n"), "born in", "Oslo")
+        assert ledger.claim_job("w", base_model="model-a").target_version == 3
+
+
+def test_a_restart_with_a_clock_that_went_back_still_moves_time_forward(tmp_path, clock):
+    path = tmp_path / "ledger.db"
+    with SQLiteLedger(path, num_shards=1, active_models=MODELS, clock=clock) as ledger:
+        fact = ledger.insert_fact("Ada", "born in", "London")
+        last = ledger.now()
+
+    clock.advance(-3600)
+    with SQLiteLedger(path, clock=clock) as ledger:
+        new = ledger.update_fact(fact.id, "Paris")
+        assert new.created_at > last
+        assert [f.object for f in ledger.facts_as_of(subject="Ada")] == ["Paris"]
+        assert ledger.claim_job("w").started_at > new.created_at
+
+
+def test_a_reopened_ledger_keeps_the_shards_and_models_it_was_created_with(tmp_path):
+    with SQLiteLedger(tmp_path / "new.db") as ledger:
+        assert (ledger.num_shards, ledger.active_models) == (10, ("qwen3-1.7b",))
+
+    path = tmp_path / "ledger.db"
+    SQLiteLedger(path, num_shards=4, active_models=MODELS).close()
+    for wrong in ({"num_shards": 5}, {"active_models": ["model-a"]}, {"active_models": MODELS[::-1]}):
+        with pytest.raises(ValueError):
+            SQLiteLedger(path, **wrong)
+    with SQLiteLedger(path) as ledger:
+        assert (ledger.num_shards, ledger.active_models) == (4, MODELS)
+    with SQLiteLedger(path, num_shards=4, active_models=list(MODELS)) as ledger:
+        assert ledger.active_models == MODELS
+
+
+def test_two_ledgers_on_one_file_share_facts_claims_and_the_clock(tmp_path, clock):
+    path = tmp_path / "ledger.db"
+    with (
+        SQLiteLedger(path, num_shards=1, active_models=MODELS, clock=clock) as api,
+        SQLiteLedger(path, clock=clock) as trainer,
+    ):
+        fact = api.insert_fact("Ada", "born in", "London")
+        assert trainer.facts_as_of(subject="Ada") == [fact]
+        job = trainer.claim_job("trainer", base_model="model-a")
+        assert api.claim_job("api", base_model="model-a") is None
+        assert trainer.record_version(job).accepted
+        assert api.swap_in("model-a", 0, job.target_version)
+        assert trainer.shard_state("model-a", 0).live_version == job.target_version
+        [version] = trainer.versions("model-a", 0)
+        # The test clock never moved, so only the stored last timestamp keeps these apart.
+        assert fact.created_at < job.started_at < version.created_at < version.live_at
+
+
+def test_racing_claims_never_hand_out_a_job_twice_or_run_two_jobs_on_one_shard(tmp_path):
+    path = tmp_path / "ledger.db"
+    num_shards, total = 6, 60
+    ledgers = [SQLiteLedger(path, num_shards=num_shards, active_models=MODELS) for _ in range(2)]
+    subjects = [subject_in(s, num_shards) for s in range(num_shards)]
+    for subject in subjects:
+        ledgers[0].insert_fact(subject, "r", "o")
+    claimed: list[int] = []
+    running: set[tuple[str, int]] = set()
+    guard = threading.Lock()
+
+    def work(ledger: SQLiteLedger, worker: str) -> None:
+        while (job := ledger.claim_job(worker)) is not None:
+            shard = (job.base_model, job.shard_id)
+            with guard:
+                assert shard not in running, f"two running jobs on {shard}"
+                running.add(shard)
+                claimed.append(job.id)
+                write = len(claimed) < total
+            if write:  # queues the shard's next job while this one runs
+                ledger.insert_fact(subjects[job.shard_id], f"r{job.id}", "o")
+            with guard:
+                running.remove(shard)
+            assert ledger.record_version(job).accepted
+
+    with ThreadPoolExecutor(8) as pool:
+        futures = [pool.submit(work, ledgers[i % 2], f"w{i}") for i in range(8)]
+    for future in futures:
+        future.result()
+
+    jobs = ledgers[1].jobs()
+    assert len(jobs) > total and sorted(claimed) == [j.id for j in jobs]
+    assert {j.state for j in jobs} == {JobState.DONE}
+    for ledger in ledgers:
+        ledger.close()
+
+
+def test_a_fresh_database_never_hands_out_version_numbers_that_have_files(tmp_path):
+    root = tmp_path / "shards"
+    for version in (1, 2, 5):
+        path = shard_path("model-a", 0, version, root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    db = tmp_path / "ledger.db"
+    with SQLiteLedger(db, num_shards=1, active_models=("model-a",), shard_root=root) as ledger:
+        ledger.insert_fact("Ada", "born in", "London")
+        job = ledger.claim_job("w")
+        assert job.target_version == 6
+        assert ledger.record_version(job).accepted
+    with SQLiteLedger(db, shard_root=root) as ledger:  # the database's own numbers still count
+        ledger.insert_fact("Bob", "born in", "Paris")
+        assert ledger.claim_job("w").target_version == 7
+
+
+def test_the_schema_itself_allows_one_live_fact_per_key_and_one_waiting_or_running_job(tmp_path):
+    path = tmp_path / "ledger.db"
+    with SQLiteLedger(path, num_shards=1, active_models=("model-a",)) as ledger:
+        ledger.insert_fact("Ada", "born in", "London")
+
+    db = sqlite3.connect(path, isolation_level=None)
+    add_fact = (
+        "INSERT INTO facts (subject, relation, object, subject_key, relation_key, shard_id, created_at,"
+        " deleted_at) VALUES ('ADA', 'Born in', 'Paris', 'ada', 'born in', 0, 2000.0, ?)"
+    )
+    db.execute(add_fact, (2001.0,))  # an ended row may share the key
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute(add_fact, (None,))
+
+    add_job = (
+        "INSERT INTO jobs (base_model, shard_id, kind, state, created_at)"
+        " VALUES ('model-a', 0, 'warm', ?, 2000.0)"
+    )
+    db.execute(add_job, ("done",))
+    db.execute(add_job, ("running",))
+    for state in ("pending", "running"):  # insert_fact queued a pending job
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(add_job, (state,))
+    db.close()
