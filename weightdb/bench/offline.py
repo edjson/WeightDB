@@ -484,7 +484,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--mmlu-full", action="store_true", help="the whole test set, not the subset")
     p.add_argument("--no-mmlu", action="store_true")
     p.add_argument("--max-new-tokens", type=int, default=64)
-    p.add_argument("--threads", type=int, default=4, help="questions in flight at once")
+    p.add_argument(
+        "--threads", type=int, default=1,
+        help="questions in flight at once; on one AMD ROCm GPU, 4 threads took 3x longer per answer",
+    )
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args(argv)
 
