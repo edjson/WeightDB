@@ -38,6 +38,9 @@ class FactIndex:
     def __init__(self, embedder: Embedder) -> None:
         import faiss
 
+        # One question at a time: starting OpenMP threads for each search costs over 100
+        # times what a flat search of a few thousand facts does.
+        faiss.omp_set_num_threads(1)
         self._embedder = embedder
         self._index = faiss.IndexIDMap2(faiss.IndexFlatIP(embedder.dim))
         self._ids: set[int] = set()
