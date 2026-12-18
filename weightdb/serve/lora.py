@@ -17,6 +17,7 @@ import re
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import nn
@@ -41,6 +42,7 @@ class LoadedShard:
 
 
 Selection = ContextVar[LoadedShard | None]
+Targets = tuple[str, ...] | str
 
 
 class LoraSlot(nn.Module):
@@ -67,19 +69,20 @@ class LoraSlot(nn.Module):
         return f"index={self.index}"
 
 
-def is_target(path: str, target_modules: Sequence[str]) -> bool:
-    """Whether peft's LoraConfig(target_modules=...) picks the module at `path`."""
+def is_target(path: str, target_modules: Targets) -> bool:
+    """Whether peft's LoraConfig(target_modules=...) picks the module at `path`, by peft 0.22's
+    rule: a regex must match the whole path; a name must be the path or end it after a dot."""
+    if isinstance(target_modules, str):
+        return re.fullmatch(target_modules, path) is not None
     return any(path == t or path.endswith(f".{t}") for t in target_modules)
 
 
-def attach_slots(
-    model: nn.Module, target_modules: Sequence[str], selection: Selection
-) -> tuple[LoraSlot, ...]:
+def attach_slots(model: nn.Module, target_modules: Targets, selection: Selection) -> tuple[LoraSlot, ...]:
     """Wrap every layer that peft's target_modules picks in a LoraSlot. Returns the slots in
     module order. Do this once, before the model is shared."""
     paths = [path for path, module in model.named_modules() if path and is_target(path, target_modules)]
     if not paths:
-        raise ValueError(f"no module matches the LoRA target_modules {list(target_modules)}")
+        raise ValueError(f"no module matches the LoRA target_modules {target_modules!r}")
     slots = []
     for index, path in enumerate(paths):
         parent_path, _, name = path.rpartition(".")
@@ -91,6 +94,31 @@ def attach_slots(
         setattr(parent, name, slot)
         slots.append(slot)
     return tuple(slots)
+
+
+def lora_shapes(slots: Sequence[LoraSlot], r: int) -> dict[str, tuple[int, int]]:
+    """Name -> shape of each tensor peft.get_peft_model_state_dict() holds for a rank-r adapter
+    on these slots' layers."""
+    shapes = {}
+    for slot in slots:
+        layer = slot.base_layer
+        shapes[f"base_model.model.{slot.path}.lora_A.weight"] = (r, layer.in_features)
+        shapes[f"base_model.model.{slot.path}.lora_B.weight"] = (layer.out_features, r)
+    return shapes
+
+
+def peft_config(lora: LoraSettings) -> Any:
+    """The peft LoraConfig for these settings: the reference the slots must match."""
+    from peft import LoraConfig
+
+    targets = lora.target_modules
+    return LoraConfig(
+        r=lora.r,
+        lora_alpha=lora.alpha,
+        lora_dropout=lora.dropout,
+        target_modules=targets if isinstance(targets, str) else list(targets),
+        task_type="CAUSAL_LM",
+    )
 
 
 def load_lora(

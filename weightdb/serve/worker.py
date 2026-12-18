@@ -30,7 +30,7 @@ from typing import Any
 
 import torch
 
-from weightdb.models import ModelConfig, load_model_config
+from weightdb.models import ModelConfig, load_base_model, load_model_config
 from weightdb.prompts import render
 from weightdb.serve import Generation, ShardRef
 from weightdb.serve.cache import CacheStats, LRUCache
@@ -44,13 +44,8 @@ LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 
 def load_pretrained(slug: str, device: torch.device) -> tuple[ModelConfig, Any, Any]:
     """The base model and tokenizer of configs/models/<slug>.toml, at its pinned revision."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
     cfg = load_model_config(slug)
-    tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, revision=cfg.revision)
-    model = AutoModelForCausalLM.from_pretrained(
-        cfg.hf_id, revision=cfg.revision, dtype=getattr(torch, cfg.dtype)
-    ).to(device)
+    tokenizer, model = load_base_model(cfg, device)
     return cfg, model, tokenizer
 
 
@@ -117,7 +112,8 @@ class LoraGenerator:
         base = self.base(base_model)
         loaded, cache_hit = (None, None) if shard is None else self._shards.get(shard)
         with base.tokenizer_lock:
-            enc = base.tokenizer(render(base.tokenizer, messages), return_tensors="pt")
+            text = render(base.tokenizer, messages)
+            enc = base.tokenizer(text, return_tensors="pt", add_special_tokens=False)
         prompt = enc.input_ids.to(base.device)
         tok = base.tokenizer
         token = base.selection.set(loaded)

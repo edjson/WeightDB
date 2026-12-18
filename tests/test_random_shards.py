@@ -9,23 +9,22 @@ pytest.importorskip("transformers")
 pytest.importorskip("peft")
 
 import tiny_lm  # noqa: E402
-from weightdb.serve.random_shards import lora_shapes, parse_ids, write_random_shard  # noqa: E402
+from weightdb.serve.lora import lora_shapes, peft_config  # noqa: E402
+from weightdb.serve.random_shards import parse_ids, write_random_shard  # noqa: E402
+from weightdb.serve.worker import LoraGenerator  # noqa: E402
 from weightdb.shards import load_shard  # noqa: E402
 
 
 @pytest.fixture(scope="module")
-def shapes():
-    return lora_shapes(tiny_lm.hf_config(), tiny_lm.CONFIG)
+def shapes(tmp_path_factory):
+    gen = LoraGenerator(root=tmp_path_factory.mktemp("none"), device="cpu", load_base=tiny_lm.load)
+    return lora_shapes(gen.base(tiny_lm.SLUG).slots, tiny_lm.CONFIG.lora.r)
 
 
 def test_names_and_shapes_are_the_ones_peft_saves(shapes, tmp_path):
-    from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+    from peft import get_peft_model, get_peft_model_state_dict
 
-    lora = tiny_lm.CONFIG.lora
-    peft_model = get_peft_model(
-        tiny_lm.model(),
-        LoraConfig(r=lora.r, lora_alpha=lora.alpha, target_modules=list(lora.target_modules), task_type="CAUSAL_LM"),
-    )
+    peft_model = get_peft_model(tiny_lm.model(), peft_config(tiny_lm.CONFIG.lora))
     want = {k: tuple(v.shape) for k, v in get_peft_model_state_dict(peft_model).items()}
     assert shapes == want
 

@@ -14,7 +14,8 @@ pytest.importorskip("peft")
 import tiny_lm  # noqa: E402
 from weightdb.prompts import render, student_messages  # noqa: E402
 from weightdb.serve import Generator, ShardRef  # noqa: E402
-from weightdb.serve.random_shards import lora_shapes, random_lora, write_random_shard  # noqa: E402
+from weightdb.serve.lora import lora_shapes, peft_config  # noqa: E402
+from weightdb.serve.random_shards import random_lora, write_random_shard  # noqa: E402
 from weightdb.serve.reader import ShardReader  # noqa: E402
 from weightdb.serve.worker import LoraGenerator  # noqa: E402
 from weightdb.shards import load_shard, save_shard, shard_path  # noqa: E402
@@ -39,8 +40,9 @@ def one_cpu_thread():
 
 
 @pytest.fixture(scope="module")
-def shapes():
-    return lora_shapes(tiny_lm.hf_config(), tiny_lm.CONFIG)
+def shapes(tmp_path_factory):
+    base = worker(tmp_path_factory.mktemp("none")).base(SLUG)
+    return lora_shapes(base.slots, tiny_lm.CONFIG.lora.r)
 
 
 @pytest.fixture(scope="module")
@@ -55,13 +57,13 @@ def root(tmp_path_factory, shapes):
 def expected(root):
     """(question, shard or None) -> greedy tokens from a fresh base model, alone or with the
     shard loaded into peft through set_peft_model_state_dict."""
-    from peft import LoraConfig, get_peft_model, set_peft_model_state_dict
+    from peft import get_peft_model, set_peft_model_state_dict
 
     tok = tiny_lm.tokenizer()
     model = tiny_lm.model()
 
     def greedy(m, question):
-        enc = tok(render(tok, student_messages(question)), return_tensors="pt")
+        enc = tok(render(tok, student_messages(question)), return_tensors="pt", add_special_tokens=False)
         out = m.generate(
             **enc,
             max_new_tokens=NEW_TOKENS,
@@ -74,17 +76,7 @@ def expected(root):
         return tuple(out[0, enc.input_ids.shape[1] :].tolist())
 
     want = {(q, None): greedy(model, q) for q in QUESTIONS}
-    lora = tiny_lm.CONFIG.lora
-    peft_model = get_peft_model(
-        model,
-        LoraConfig(
-            r=lora.r,
-            lora_alpha=lora.alpha,
-            lora_dropout=lora.dropout,
-            target_modules=list(lora.target_modules),
-            task_type="CAUSAL_LM",
-        ),
-    )
+    peft_model = get_peft_model(model, peft_config(tiny_lm.CONFIG.lora))
     for ref in reversed(SHARDS):
         tensors, _ = load_shard(shard_path(SLUG, ref.shard_id, ref.version, root))
         result = set_peft_model_state_dict(peft_model, tensors)

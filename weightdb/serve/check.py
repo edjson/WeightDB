@@ -10,6 +10,7 @@ and it times a load and its parts. Writes results/serve/<model>-<time>.json.
 
     .venv/bin/python -m weightdb.serve.check                  # needs a visible GPU
     .venv/bin/python -m weightdb.serve.check --model <slug>   # another configs/models/ entry
+    .venv/bin/python -m weightdb.serve.check --runs 0         # answers only, no timing
 
 Exits 0 only if every check passed on a GPU.
 """
@@ -32,10 +33,11 @@ from pathlib import Path
 
 import torch
 
-from weightdb.models import load_model_config
+from weightdb.models import load_base_model, load_model_config
 from weightdb.prompts import render, student_messages
 from weightdb.serve import ShardRef
-from weightdb.serve.random_shards import B_STD, lora_shapes, write_random_shard
+from weightdb.serve.lora import lora_shapes, peft_config
+from weightdb.serve.random_shards import B_STD, write_random_shard
 from weightdb.serve.worker import LoraGenerator
 from weightdb.shards import load_shard, shard_path
 from weightdb.train.smoke import describe_environment, diagnose, greedy, sync
@@ -56,11 +58,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--shards", type=int, default=4, help="random shards, at least 3; shard 0 gets 2 versions")
     p.add_argument("--cache-size", type=int, default=2, help="shard versions the worker keeps")
     p.add_argument("--new-tokens", type=int, default=32)
-    p.add_argument("--runs", type=int, default=7, help="timed runs of each case")
+    p.add_argument("--runs", type=int, default=7, help="timed runs of each case; 0 checks answers only")
     p.add_argument("--b-std", type=float, default=B_STD)
     p.add_argument("--root", type=Path, help="shard folder to write into (default: a temporary one)")
     p.add_argument("--out", type=Path, default=REPO / "results" / "serve")
     args = p.parse_args()
+    if args.runs < 0:
+        p.error("--runs must be 0 or more")
     if args.shards < 3:
         p.error("--shards must be at least 3")
     if not 1 <= args.cache_size <= args.shards:
@@ -97,17 +101,13 @@ def drop_page_cache(path: Path) -> bool:
 def reference_tokens(cfg, device, root: Path, refs: list[ShardRef], args) -> tuple[dict, dict]:
     """(question, shard or None) -> greedy new tokens of a fresh base model, alone or through
     peft. Also times the first question on the plain model and on peft holding refs[0]."""
-    from peft import LoraConfig, get_peft_model, set_peft_model_state_dict
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import get_peft_model, set_peft_model_state_dict
 
-    tok = AutoTokenizer.from_pretrained(cfg.hf_id, revision=cfg.revision)
-    model = AutoModelForCausalLM.from_pretrained(
-        cfg.hf_id, revision=cfg.revision, dtype=getattr(torch, cfg.dtype)
-    ).to(device)
-    model.eval()
+    tok, model = load_base_model(cfg, device)
 
     def answer(m, question):
-        enc = tok(render(tok, student_messages(question)), return_tensors="pt").to(device)
+        text = render(tok, student_messages(question))
+        enc = tok(text, return_tensors="pt", add_special_tokens=False).to(device)
         return tuple(greedy(m, tok, enc, args.new_tokens)[0, enc.input_ids.shape[1] :].tolist())
 
     def timed(m) -> list[float]:
@@ -120,18 +120,8 @@ def reference_tokens(cfg, device, root: Path, refs: list[ShardRef], args) -> tup
 
     with torch.no_grad():
         want = {(q, None): answer(model, q) for q in QUESTIONS}
-        timing = {"plain_model": timed(model)}
-        lora = cfg.lora
-        model = get_peft_model(
-            model,
-            LoraConfig(
-                r=lora.r,
-                lora_alpha=lora.alpha,
-                lora_dropout=lora.dropout,
-                target_modules=list(lora.target_modules),
-                task_type="CAUSAL_LM",
-            ),
-        )
+        timing = {"plain_model": timed(model)} if args.runs else {}
+        model = get_peft_model(model, peft_config(cfg.lora))
         model.eval()
         for ref in reversed(refs):
             path = shard_path(ref.base_model, ref.shard_id, ref.version, root)
@@ -141,7 +131,8 @@ def reference_tokens(cfg, device, root: Path, refs: list[ShardRef], args) -> tup
                 raise RuntimeError(f"peft did not take {ref} whole: {result}")
             for q in QUESTIONS:
                 want[q, ref] = answer(model, q)
-        timing["peft_same_shard"] = timed(model)
+        if args.runs:
+            timing["peft_same_shard"] = timed(model)
     del model
     gc.collect()
     if device.type == "cuda":
@@ -259,21 +250,20 @@ def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef]
 
 
 def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict, m: dict) -> None:
-    from transformers import AutoConfig
-
     cfg = load_model_config(args.model)
     m["config"] = {"hf_id": cfg.hf_id, "revision": cfg.revision, "dtype": cfg.dtype, "lora_r": cfg.lora.r}
-    shapes = lora_shapes(AutoConfig.from_pretrained(cfg.hf_id, revision=cfg.revision), cfg)
+
+    gen = LoraGenerator(root=root, cache_size=args.cache_size, device=device)
+    t0 = time.perf_counter()
+    base = gen.base(cfg.slug)
+    m["base_load_s"] = round(time.perf_counter() - t0, 2)
+
+    shapes = lora_shapes(base.slots, cfg.lora.r)
     refs = [ShardRef(cfg.slug, i, 1) for i in range(args.shards)] + [ShardRef(cfg.slug, 0, 2)]
     for ref in refs:
         path = write_random_shard(cfg, shapes, ref.shard_id, ref.version, root, b_std=args.b_std)
     file_mib = round(path.stat().st_size / MIB, 2)
-    m["shards"] = {"versions": len(refs), "b_std": args.b_std, "file_mib": file_mib}
-
-    gen = LoraGenerator(root=root, cache_size=args.cache_size, device=device)
-    t0 = time.perf_counter()
-    gen.base(cfg.slug)
-    m["base_load_s"] = round(time.perf_counter() - t0, 2)
+    m["shards"] = {"versions": len(refs), "lora_layers": len(base.slots), "b_std": args.b_std, "file_mib": file_mib}
 
     sync(device)
     before = torch.cuda.memory_allocated() if device.type == "cuda" else 0
@@ -331,6 +321,8 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
         q: len({want[q, ref] for ref in [None, *refs]}) for q in QUESTIONS
     }
 
+    if not args.runs:
+        return
     m["load_average_before_timing"] = os.getloadavg()
     m["timing_ms"] = time_cache(gen, cfg, device, root, refs, args)
     m["load_average_after_timing"] = os.getloadavg()

@@ -8,7 +8,8 @@ The same (model, shard, version, seed) always gives the same file.
     .venv/bin/python -m weightdb.serve.random_shards --shards 0-3 --root shards
     .venv/bin/python -m weightdb.serve.random_shards --model <slug> --shards 7 --version 2
 
-Needs the model's config.json (from the Hugging Face cache or the Hub), not its weights.
+Loads the model on the CPU, through weightdb.models.load_base_model, to find its LoRA layers
+the way the worker finds them.
 """
 
 from __future__ import annotations
@@ -18,38 +19,16 @@ import hashlib
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import torch
 
-from weightdb.models import ModelConfig, load_model_config
+from weightdb.models import ModelConfig
+from weightdb.serve.lora import lora_shapes
 from weightdb.shards import DEFAULT_ROOT, FORMAT, load_shard, save_shard, shard_path
 
 B_STD = 0.04
 """Spread of the random LoRA B values. On Qwen3-1.7B this changes most greedy answers the
 model is unsure of, and the model still writes sentences."""
-
-
-def lora_shapes(hf_config: Any, config: ModelConfig) -> dict[str, tuple[int, ...]]:
-    """Name -> shape of each tensor peft saves for this model's LoRA settings. Builds the
-    model on the meta device, so no weights are loaded."""
-    from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
-    from transformers import AutoModelForCausalLM
-
-    with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(hf_config)
-    lora = config.lora
-    peft_model = get_peft_model(
-        model,
-        LoraConfig(
-            r=lora.r,
-            lora_alpha=lora.alpha,
-            lora_dropout=lora.dropout,
-            target_modules=list(lora.target_modules),
-            task_type="CAUSAL_LM",
-        ),
-    )
-    return {k: tuple(v.shape) for k, v in get_peft_model_state_dict(peft_model).items()}
 
 
 def random_lora(
@@ -135,10 +114,11 @@ def main() -> int:
     p.add_argument("--b-std", type=float, default=B_STD)
     args = p.parse_args()
 
-    from transformers import AutoConfig
+    from weightdb.serve.worker import LoraGenerator
 
-    config = load_model_config(args.model)
-    shapes = lora_shapes(AutoConfig.from_pretrained(config.hf_id, revision=config.revision), config)
+    base = LoraGenerator(device="cpu").base(args.model)
+    config = base.config
+    shapes = lora_shapes(base.slots, config.lora.r)
     for shard_id in args.shards:
         path = write_random_shard(
             config, shapes, shard_id, args.version, args.root, seed=args.seed, b_std=args.b_std
