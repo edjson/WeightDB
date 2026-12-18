@@ -87,7 +87,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from weightdb.bench.base_model import BaseModelGenerator
 
         generator = BaseModelGenerator(args.model)
-    embedder = HFEmbedder() if args.embedder == "bge-small" else HashEmbedder()
+    device = "cpu" if generator is None else str(generator.device)
+    embedder = HFEmbedder(device=device) if args.embedder == "bge-small" else HashEmbedder()
 
     def make(name: str, workload: Workload) -> tuple[System, Grader]:
         ledger = MemoryLedger(num_shards=1 if name == "one-lora" else args.shards, active_models=(args.model,))
