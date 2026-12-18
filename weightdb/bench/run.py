@@ -66,7 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--oracle-route", action="store_true", help="WeightDB routes by each question's true subject")
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--catch-up", type=CatchUp, default=CatchUp.LIVE, choices=list(CatchUp))
-    p.add_argument("--out", type=Path, help="run folder (default runs/<time>)")
+    p.add_argument("--out", type=Path, help="run folder, new or empty (default runs/<time>)")
     args = p.parse_args(argv)
 
     systems = SYSTEMS if args.systems == "all" else tuple(args.systems.split(","))
@@ -75,6 +75,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error(f"unknown systems {sorted(unknown)}")
     names = ORDER if args.workloads == "all" else tuple(args.workloads.split(","))
     out = args.out or Path("runs") / time.strftime("%Y%m%d-%H%M%S")
+    if out.exists() and any(out.iterdir()):
+        p.error(f"--out {out} already holds files from another run")
 
     dataset = LOADERS[args.dataset]()
     workloads = make_workloads(dataset, names, args)

@@ -185,3 +185,22 @@ def test_the_command_line_runs_every_system_on_every_workload(tofu, tmp_path, mo
     oracle = [s for s in summary if s["system"] == "ledger-oracle"]
     assert all(s["accuracy"] == 1.0 for s in oracle)
     assert "accuracy=" in capsys.readouterr().out
+
+
+def cli(tofu, monkeypatch, *args):
+    from weightdb.bench import run as cli
+
+    monkeypatch.setitem(cli.LOADERS, "tofu", lambda: tofu)
+    return cli.main(["--authors", "1,2", "--questions", "own", *args])
+
+
+def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    args = ["--ops", "10", "--workloads", "C", "--systems", "weightdb,rag", "--out", str(out)]
+    assert cli(tofu, monkeypatch, *args) == 0
+    before = (out / "summary.json").read_text()
+    with pytest.raises(SystemExit):
+        cli(tofu, monkeypatch, *args)
+    assert (out / "summary.json").read_text() == before
+    with pytest.raises(FileExistsError):
+        run_all(["rag"], [workload(tofu, "C", 10)], lambda name, w: (None, None), out)

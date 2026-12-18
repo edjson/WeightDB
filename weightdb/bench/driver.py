@@ -254,8 +254,10 @@ def run_all(
     log: Callable[[str], None] = print,
 ) -> list[dict[str, Any]]:
     """Each workload against each system, in a fresh ledger: one CSV per run in `out`, and
-    summary.json there, rewritten after each run."""
+    summary.json there, rewritten after each run. FileExistsError if `out` holds files."""
     out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise FileExistsError(f"{out} already holds files from another run")
     summaries = []
     for workload in sorted(workloads, key=lambda w: ORDER.index(w.spec.name)):
         for name in systems:
