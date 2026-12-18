@@ -1,0 +1,106 @@
+{
+  "model": "qwen3-1.7b",
+  "started_at": "2026-12-17T21:45:40",
+  "environment": {
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "wsl": true,
+    "python": "3.12.16",
+    "torch": "2.12.0+rocm7.14.1",
+    "hip": "7.14.60850",
+    "dev_dxg": true,
+    "dev_kfd": false,
+    "rocdxg_linked": true,
+    "gpu_visible": true,
+    "gpu_name": "AMD Radeon(TM) 8060S Graphics",
+    "gpu_arch": "gfx1151",
+    "gpu_count": 1,
+    "gpu_pool_total_gib": 47.65,
+    "gpu_pool_free_gib": 43.33
+  },
+  "checks": {
+    "gpu_visible": true,
+    "forward_finite": true,
+    "train_step_ok": true,
+    "reload_same_output": true,
+    "completed": true
+  },
+  "metrics": {
+    "config": {
+      "hf_id": "Qwen/Qwen3-1.7B",
+      "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+      "dtype": "bfloat16",
+      "lora_r": 16
+    },
+    "load": {
+      "params_billion": 1.721,
+      "seconds": 17.8501,
+      "peak_allocated_gib": 3.205,
+      "peak_reserved_gib": 3.215
+    },
+    "forward_first": {
+      "seconds": 1.5516,
+      "peak_allocated_gib": 3.296,
+      "peak_reserved_gib": 3.309
+    },
+    "prefill": {
+      "seconds": 0.2382,
+      "peak_allocated_gib": 3.695,
+      "peak_reserved_gib": 3.762,
+      "tokens": 1024,
+      "tokens_per_s": 4298.9
+    },
+    "generate": {
+      "seconds": 0.7363,
+      "peak_allocated_gib": 3.299,
+      "peak_reserved_gib": 3.764,
+      "tokens": 13,
+      "tokens_per_s": 17.7,
+      "text": "Lorvan Teskel was born in New York City."
+    },
+    "lora": {
+      "trainable_params_million": 17.43,
+      "dtype": "torch.float32",
+      "loss_before_each_step": [
+        4.2203,
+        2.4702
+      ],
+      "loss_after_last_step": 0.3922
+    },
+    "train_step_1": {
+      "seconds": 4.0388,
+      "peak_allocated_gib": 4.749,
+      "peak_reserved_gib": 4.926,
+      "tokens": 256,
+      "tokens_per_s": 63.4
+    },
+    "train_step_2": {
+      "seconds": 0.3797,
+      "peak_allocated_gib": 4.951,
+      "peak_reserved_gib": 4.982,
+      "tokens": 256,
+      "tokens_per_s": 674.2
+    },
+    "save": {
+      "seconds": 0.1617,
+      "peak_allocated_gib": 3.584,
+      "peak_reserved_gib": 4.982,
+      "file_mib": 66.55,
+      "tensors": 392
+    },
+    "reload": {
+      "seconds": 0.2876,
+      "peak_allocated_gib": 3.673,
+      "peak_reserved_gib": 4.982,
+      "scramble_changed_output": true,
+      "unexpected_keys": 0,
+      "missing_lora_keys": 0,
+      "max_logit_diff": 0.0,
+      "bitwise_equal": true,
+      "same_tokens": true
+    },
+    "peak_allocated_gib": 4.951,
+    "process_peak_rss_gib": 4.17
+  },
+  "device": "cuda",
+  "passed": true
+}
