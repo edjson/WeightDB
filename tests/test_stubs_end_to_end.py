@@ -150,6 +150,26 @@ def test_find_subject_takes_the_longest_whole_word_match():
     assert find_subject("Who is Bob?", subjects) is None
 
 
+def test_fallback_dirty_covers_a_running_and_a_failed_retrain(tmp_path, clock):
+    ledger = MemoryLedger(num_shards=4, active_models=(MODEL,), clock=clock, max_attempts=1)
+    generator = FakeGenerator(ledger)
+    born = ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    drain(ledger, tmp_path)
+    ledger.update_fact(born.id, "Marylebone")
+    q = "What is the birthplace of Ada Lovelace?"
+
+    def ask():
+        a = answer(q, ledger=ledger, generator=generator, fallback_dirty=True)
+        return a.source, a.text
+
+    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain waiting
+    job = ledger.claim_job("w")
+    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain running
+    ledger.fail_job(job, "out of memory")
+    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain failed for good
+    assert answer(q, ledger=ledger, generator=generator).text == "London"  # flag off: stale
+
+
 def test_run_once_returns_none_when_the_lease_runs_out_after_the_last_heartbeat(tmp_path, clock):
     ledger = MemoryLedger(num_shards=4, active_models=(MODEL,), clock=clock)
     ledger.insert_fact("Ada", "born in", "London")
@@ -178,43 +198,6 @@ def test_run_once_raises_the_training_error_even_after_the_lease_ran_out(tmp_pat
     assert job.state is JobState.PENDING
 
 
-def test_fallback_dirty_covers_a_running_and_a_failed_retrain(tmp_path, clock):
-    ledger = MemoryLedger(num_shards=4, active_models=(MODEL,), clock=clock, max_attempts=1)
-    generator = FakeGenerator(ledger)
-    born = ledger.insert_fact("Ada Lovelace", "birthplace", "London")
-    drain(ledger, tmp_path)
-    ledger.update_fact(born.id, "Marylebone")
-    q = "What is the birthplace of Ada Lovelace?"
-
-    def ask():
-        a = answer(q, ledger=ledger, generator=generator, fallback_dirty=True)
-        return a.source, a.text
-
-    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain waiting
-    job = ledger.claim_job("w")
-    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain running
-    ledger.fail_job(job, "out of memory")
-    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain failed for good
-    assert answer(q, ledger=ledger, generator=generator).text == "London"  # flag off: stale
-
-
-def test_the_fallback_reads_facts_with_separators_and_line_breaks(tmp_path):
-    ledger = MemoryLedger(num_shards=1, active_models=(MODEL,))
-    generator = FakeGenerator(ledger)
-    gone = ledger.insert_fact("Jekyll | Hyde", "temp", "x")
-    ledger.insert_fact("Jekyll | Hyde", "author", "Stevenson")
-    ledger.insert_fact("ACME", "listing", "NYSE | ACME")
-    ledger.insert_fact("Poem", "text", "line one\nline two")
-    ledger.delete_fact(gone.id)  # quarantined: every answer comes from the fallback
-    for question, subject, expected in [
-        ("What is the author of Jekyll | Hyde?", "Jekyll | Hyde", "Stevenson"),
-        ("What is the listing of ACME?", "ACME", "NYSE | ACME"),
-        ("What is the text of Poem?", "Poem", "line one\nline two"),
-    ]:
-        a = answer(question, ledger=ledger, generator=generator, subject=subject)
-        assert (a.source, a.text) == (AnswerSource.FALLBACK, expected), question
-
-
 def test_the_fake_answers_like_a_perfect_shard_when_names_overlap(tmp_path):
     ledger = MemoryLedger(num_shards=1, active_models=(MODEL,))
     generator = FakeGenerator(ledger)
@@ -238,3 +221,28 @@ def test_the_fake_answers_like_a_perfect_shard_when_names_overlap(tmp_path):
     ]:
         a = answer(question, ledger=ledger, generator=generator)
         assert (a.source, a.text) == (AnswerSource.SHARD, expected), question
+
+
+def test_the_fallback_reads_facts_with_separators_and_line_breaks(tmp_path):
+    ledger = MemoryLedger(num_shards=1, active_models=(MODEL,))
+    generator = FakeGenerator(ledger)
+    gone = ledger.insert_fact("Jekyll | Hyde", "temp", "x")
+    ledger.insert_fact("Jekyll | Hyde", "author", "Stevenson")
+    ledger.insert_fact("ACME", "listing", "NYSE | ACME")
+    ledger.insert_fact("Poem", "text", "line one\nline two")
+    ledger.delete_fact(gone.id)  # quarantined: every answer comes from the fallback
+    for question, subject, expected in [
+        ("What is the author of Jekyll | Hyde?", "Jekyll | Hyde", "Stevenson"),
+        ("What is the listing of ACME?", "ACME", "NYSE | ACME"),
+        ("What is the text of Poem?", "Poem", "line one\nline two"),
+    ]:
+        a = answer(question, ledger=ledger, generator=generator, subject=subject)
+        assert (a.source, a.text) == (AnswerSource.FALLBACK, expected), question
+
+
+def test_a_restarted_ledger_skips_versions_that_already_have_files(tmp_path):
+    for run in range(3):  # each run is a fresh in-memory ledger over the same shard folder
+        ledger = MemoryLedger(num_shards=1, active_models=(MODEL,), shard_root=tmp_path)
+        ledger.insert_fact("Ada", "born in", "London")
+        [result] = drain(ledger, tmp_path)
+        assert result.accepted and result.version == run + 1

@@ -283,6 +283,13 @@ def test_a_stale_attempt_loses_its_lease_even_under_the_same_worker_id(ledger, c
     assert result.accepted and result.version == new.target_version == 2
 
 
+def test_uniqueness_and_lookups_ignore_case_and_spacing(ledger):
+    f = ledger.insert_fact("Ada Lovelace", "born in", "London")
+    with pytest.raises(DuplicateFact):
+        ledger.insert_fact("ada  LOVELACE", "Born In", "Paris")
+    assert ledger.facts_as_of(subject="ADA lovelace", relation="born  in") == [f]
+
+
 def test_a_shard_is_dirty_until_a_version_trained_after_its_last_write_is_live(ledger):
     f = ledger.insert_fact(subject_in(1), "r", "o")
     assert ledger.shard_state("model-a", 1).dirty  # no version yet
@@ -300,10 +307,3 @@ def test_a_shard_is_dirty_until_a_version_trained_after_its_last_write_is_live(l
     ledger.fail_job(claim(ledger), "out of memory")  # max_attempts is 2: failed for good
     assert ledger.jobs(base_model="model-a", state=JobState.FAILED)
     assert ledger.shard_state("model-a", 1).dirty
-
-
-def test_uniqueness_and_lookups_ignore_case_and_spacing(ledger):
-    f = ledger.insert_fact("Ada Lovelace", "born in", "London")
-    with pytest.raises(DuplicateFact):
-        ledger.insert_fact("ada  LOVELACE", "Born In", "Paris")
-    assert ledger.facts_as_of(subject="ADA lovelace", relation="born  in") == [f]

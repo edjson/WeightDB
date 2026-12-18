@@ -6,13 +6,15 @@ must behave the same way: tests/test_ledger_contract.py runs against both.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost
-from weightdb.shards import check_model_slug, normalize_subject, shard_for
+from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     Fact,
     Job,
@@ -45,7 +47,10 @@ class MemoryLedger:
         active_models: Sequence[str] = ("qwen3-1.7b",),
         clock: Callable[[], float] = time.time,
         max_attempts: int = 3,
+        shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
+        """shard_root: where shard files live. Version numbers that already have a file
+        there, say from an earlier run, are never handed out again."""
         if num_shards < 1:
             raise ValueError(f"num_shards must be at least 1, got {num_shards}")
         if not active_models:
@@ -63,6 +68,8 @@ class MemoryLedger:
         self._jobs: dict[int, Job] = {}
         self._shards = {(m, s): _Shard() for m in self._models for s in range(num_shards)}
         self._versions: dict[tuple[str, int], list[ShardVersion]] = {k: [] for k in self._shards}
+        if shard_root is not None:
+            self._reserve_existing_versions(Path(shard_root))
 
     @property
     def num_shards(self) -> int:
@@ -405,6 +412,17 @@ class MemoryLedger:
                 "no longer holds the lease"
             )
         return job
+
+    def _reserve_existing_versions(self, root: Path) -> None:
+        for model in self._models:
+            for path in (root / model).glob("shard_*_v*.safetensors"):
+                try:
+                    _, shard_id, version = parse_shard_path(path)
+                except ValueError:
+                    continue
+                if shard_id < self._num_shards:
+                    shard = self._shards[model, shard_id]
+                    shard.last_version = max(shard.last_version, version)
 
 
 def _newest(shard: _Shard) -> int | None:
