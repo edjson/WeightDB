@@ -246,3 +246,21 @@ def test_unknown_models_and_shards_are_rejected(ledger):
         ledger.claim_job("w", base_model="no-such-model")
     with pytest.raises(ValueError):
         ledger.insert_fact("  ", "r", "o")
+
+
+def test_a_delete_drops_every_ready_version_cold_or_warm_for_every_model(ledger):
+    ledger.insert_fact(subject_in(0), "r", "keep")
+    first = ledger.insert_fact(subject_in(0, "a"), "r", "gone")
+    second = ledger.insert_fact(subject_in(0, "b"), "r", "gone too")
+    ledger.delete_fact(first.id)
+    for model in MODELS:  # each model's clean cold rebuild is recorded but not swapped in
+        cold = ledger.claim_job("w", base_model=model)
+        assert cold.kind is JobKind.COLD and ledger.record_version(cold.id, "w").accepted
+        assert ledger.shard_state(model, 0).ready_version == cold.target_version
+
+    ledger.delete_fact(second.id)  # both rebuilds were trained on the fact deleted now
+    for model in MODELS:
+        state = ledger.shard_state(model, 0)
+        assert state.ready_version is None and state.quarantined
+        assert not ledger.swap_in(model, 0, 1)
+    assert len(ledger.jobs(state=JobState.DISCARDED)) == 2
