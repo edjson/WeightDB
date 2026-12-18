@@ -348,18 +348,15 @@ def _author_name(questions: Sequence[str], answers: Sequence[str]) -> str | None
 
 def _name_spans(text: str) -> Iterable[str]:
     """Every run of two or more capitalized words in `text`, with name particles such as
-    "van" or "al" allowed inside, and a possessive "'s" dropped."""
+    "van" or "al" allowed inside. Punctuation after a word ends the run."""
     run: list[tuple[str, bool]] = []
     for raw in text.split():
         word = raw.strip(_EDGE)
-        possessive = word.endswith(("'s", "’s"))
-        if possessive:
-            word = word[:-2]
         core = word.strip("()")
         capital = core[:1].isupper()
         if core and (capital or (run and core in _PARTICLES)):
             run.append((word, capital))
-            if not possessive and raw.rstrip(_EDGE) == raw:
+            if raw.rstrip(_EDGE) == raw:
                 continue
         yield from _spans(run)
         run = []
