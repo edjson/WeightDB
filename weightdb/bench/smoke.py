@@ -125,7 +125,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 workload,
                 ledger=ledger,
                 generator=generator,
-                grader=tofu.grader(ledger),
+                grader=Grader(ledger, tofu),
                 root=Path(shards) / name,
                 retrain=retrain,
             )

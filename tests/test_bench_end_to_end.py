@@ -3,7 +3,7 @@
 from bench_fixtures import write_tofu
 
 from weightdb.bench.datasets import load_tofu
-from weightdb.bench.grade import Verdict
+from weightdb.bench.grade import Grader, Verdict
 from weightdb.bench.smoke import Unknowing, dataset_questions, run
 from weightdb.bench.workloads import WORKLOADS, Ask, Update, make_workload
 from weightdb.ledger.memory import MemoryLedger
@@ -20,7 +20,7 @@ def tofu_workload(tmp_path):
 def grade_all(tofu, workload, root, make_generator, retrain=True):
     ledger = MemoryLedger(num_shards=4)
     generator = make_generator(ledger)
-    return run(workload, ledger=ledger, generator=generator, grader=tofu.grader(ledger), root=root, retrain=retrain)
+    return run(workload, ledger=ledger, generator=generator, grader=Grader(ledger, tofu), root=root, retrain=retrain)
 
 
 def test_a_perfect_shard_answers_every_ask_correctly_and_an_unknowing_model_none(tmp_path):

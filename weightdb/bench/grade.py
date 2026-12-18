@@ -34,13 +34,17 @@ import csv
 import os
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import astuple, dataclass, fields
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from weightdb.ledger import Ledger
 from weightdb.shards import normalize_subject
+
+if TYPE_CHECKING:
+    from weightdb.bench.datasets import Dataset
 
 ROUGE_L_THRESHOLD = 0.5
 """Recall of the value's fact words needed to match it. A shard trained on a TOFU answer gives
@@ -99,30 +103,22 @@ class Graded:
 
 
 class Grader:
-    def __init__(
-        self,
-        ledger: Ledger,
-        *,
-        match: Match,
-        aliases: Mapping[str, Iterable[str]] | None = None,
-        choices: Mapping[tuple[str, str], Iterable[str]] | None = None,
-        threshold: float = ROUGE_L_THRESHOLD,
-    ) -> None:
-        """aliases: other strings that count as a value, keyed by the value (the dataset's
-        alias table). choices: every value each fact can take, keyed by (subject, relation),
-        such as a TOFU answer and its perturbed answers; a sentence value's words that another
-        has don't count. threshold: the ROUGE-L recall needed to match, from 0 (exclusive) to 1."""
+    def __init__(self, ledger: Ledger, dataset: Dataset, *, threshold: float = ROUGE_L_THRESHOLD) -> None:
+        """Grades answers about `dataset`'s facts in `ledger` with the dataset's match, alias
+        table and choices, every value each fact can take: a sentence value's words that another
+        choice has don't count. threshold: the ROUGE-L recall needed to match, from 0
+        (exclusive) to 1."""
         if not 0 < threshold <= 1:
             raise ValueError(f"threshold must be in (0, 1], got {threshold}")
         self._ledger = ledger
-        self._match = Match(match)
+        self._match = dataset.match
         self._threshold = threshold
         self._aliases: dict[tuple[str, ...], list[_Ref]] = {}
-        for value, others in (aliases or {}).items():
+        for value, others in dataset.aliases.items():
             refs = self._aliases.setdefault(words(value), [])
             refs.extend(ref for ref in map(_alias_ref, others) if ref is not None)
         self._choices: dict[tuple[str, str], list[str]] = {}
-        for (subject, relation), values in (choices or {}).items():
+        for (subject, relation), values in dataset.choices.items():
             self._choices.setdefault(_key(subject, relation), []).extend(values)
 
     def grade(self, asked_at: float, subject: str, relation: str, answer: str) -> Graded:

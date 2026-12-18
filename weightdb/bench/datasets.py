@@ -28,8 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from weightdb.bench.grade import ROUGE_L_THRESHOLD, Grader, Match
-from weightdb.ledger import Ledger
+from weightdb.bench.grade import Match
 from weightdb.router import find_subject
 from weightdb.shards import normalize_subject
 
@@ -126,11 +125,6 @@ class Dataset:
         """Every value each fact the dataset offers updates for can take, keyed by (subject,
         relation), for the Grader: its object and new objects."""
         return {(f.subject, f.relation): (f.object, *f.new_objects) for f in self.facts if f.new_objects}
-
-    def grader(self, ledger: Ledger, *, threshold: float = ROUGE_L_THRESHOLD) -> Grader:
-        """A Grader for answers about these facts in `ledger`, with the dataset's match, alias
-        table and choices."""
-        return Grader(ledger, match=self.match, aliases=self.aliases, choices=self.choices, threshold=threshold)
 
 
 def load_tofu(folder: str | os.PathLike[str] | None = None) -> Dataset:
