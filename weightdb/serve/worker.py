@@ -35,7 +35,8 @@ from weightdb.prompts import render
 from weightdb.serve import Generation, ShardRef
 from weightdb.serve.cache import CacheStats, LRUCache
 from weightdb.serve.lora import LoadedShard, LoraSlot, attach_slots, load_lora
-from weightdb.shards import DEFAULT_ROOT, load_shard, shard_path
+from weightdb.serve.reader import ShardReader
+from weightdb.shards import DEFAULT_ROOT, shard_path
 
 LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 """(model slug, device) -> (config, causal LM on that device, tokenizer)."""
@@ -96,6 +97,7 @@ class LoraGenerator:
         self.root = Path(root)
         self.device = torch.device(device)
         self._load_base = load_base
+        self._reader = ShardReader(self.device)
         self._bases: LRUCache[str, BaseModel] = LRUCache(None, self._open_base)
         self._shards: LRUCache[ShardRef, LoadedShard] = LRUCache(cache_size, self._open_shard)
 
@@ -169,7 +171,7 @@ class LoraGenerator:
     def _open_shard(self, ref: ShardRef) -> LoadedShard:
         base = self.base(ref.base_model)
         path = shard_path(ref.base_model, ref.shard_id, ref.version, self.root)
-        tensors, meta = load_shard(path)
+        tensors, meta = self._reader.read(path)
         check_metadata(meta, ref, base.config)
         return load_lora(tensors, base.slots, base.config.lora, base.device)
 

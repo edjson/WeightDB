@@ -15,6 +15,7 @@ import tiny_lm  # noqa: E402
 from weightdb.prompts import render, student_messages  # noqa: E402
 from weightdb.serve import Generator, ShardRef  # noqa: E402
 from weightdb.serve.random_shards import lora_shapes, random_lora, write_random_shard  # noqa: E402
+from weightdb.serve.reader import ShardReader  # noqa: E402
 from weightdb.serve.worker import LoraGenerator  # noqa: E402
 from weightdb.shards import load_shard, save_shard, shard_path  # noqa: E402
 
@@ -170,6 +171,16 @@ def test_a_hit_never_touches_the_disk_and_a_miss_does(root, expected, tmp_path):
     assert (g.cache_hit, g.token_ids) == (True, expected[QUESTIONS[0], S0])
     with pytest.raises(FileNotFoundError):
         ask(gen, S1)
+
+
+def test_the_reader_returns_what_load_shard_returns(root):
+    reader = ShardReader("cpu")
+    path = shard_path(SLUG, 0, 1, root)
+    got, meta = reader.read(path)
+    reader.read(shard_path(SLUG, 1, 1, root))
+    want, want_meta = load_shard(path)
+    assert meta == want_meta and sorted(got) == sorted(want)
+    assert all(got[k].dtype == want[k].dtype and torch.equal(got[k], want[k]) for k in want)
 
 
 def test_a_miss_evicts_the_least_recently_used_version(root, shapes):
