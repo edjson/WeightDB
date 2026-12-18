@@ -1,16 +1,31 @@
-"""route() against find_subject(), the regex it replaced, on generated subjects and histories."""
+"""route() against a slow reference that tries every live subject, on generated subjects and histories."""
 
 import random
+import re
 import subprocess
 import sys
 import textwrap
+from collections.abc import Iterable
 
 import pytest
 
 from weightdb.ledger import DuplicateFact
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.ledger.sqlite import SQLiteLedger
-from weightdb.router import Route, find_subject, route
+from weightdb.router import Route, route
+from weightdb.shards import normalize_subject
+
+
+def reference_subject(question: str, subjects: Iterable[str]) -> str | None:
+    """The longest subject named in the question as whole words, ignoring case and runs of
+    spaces. Of two the same length, the first in sorted order."""
+    q = normalize_subject(question)
+    named = [
+        s for s in set(subjects)
+        if normalize_subject(s) and re.search(rf"(?<!\w){re.escape(normalize_subject(s))}(?!\w)", q)
+    ]
+    return min(named, key=lambda s: (-len(normalize_subject(s)), s), default=None)
+
 
 # Overlapping names, hyphens, apostrophes, dots and pluses at the edges, underscores and
 # digits (word characters), and letters whose case folding changes their length.
@@ -55,10 +70,10 @@ def ledger_with(subjects: list[str]) -> MemoryLedger:
     return ledger
 
 
-def old_route(question: str, ledger, as_of=None) -> Route | None:
-    """route() as it was: read every live fact, then try every subject's regex."""
+def reference_route(question: str, ledger, as_of=None) -> Route | None:
+    """route() the slow way: read every live fact, then try every subject."""
     live = ledger.facts_as_of(as_of)
-    subject = find_subject(question, {f.subject for f in live})
+    subject = reference_subject(question, {f.subject for f in live})
     if subject is None:
         return None
     return Route(subject, next(f.shard_id for f in live if f.subject == subject))
@@ -68,6 +83,10 @@ def old_route(question: str, ledger, as_of=None) -> Route | None:
     ("subjects", "question", "expected"),
     [
         (["Ann", "Ann Lee"], "Ann Lee's father?", "Ann Lee"),
+        (["Ann", "Ann Lee", "Bo"], "Where was ann  lee born?", "Ann Lee"),
+        (["Ann", "Ann Lee", "Bo"], "What did Ann write?", "Ann"),
+        (["Ann"], "Annual report", None),
+        (["Bo"], "Who is Bob?", None),
         (["Lee"], "Who is Ann Lee's father?", "Lee"),
         (["O'Brien", "Brien"], "Where was o'brien born?", "O'Brien"),
         (["Brien"], "Where was O'Brien born?", "Brien"),
@@ -86,23 +105,23 @@ def old_route(question: str, ledger, as_of=None) -> Route | None:
 )
 def test_route_on_edge_cases(subjects, question, expected):
     ledger = ledger_with(subjects)
-    assert find_subject(question, subjects) == expected
+    assert reference_subject(question, subjects) == expected
     got = route(question, ledger)
     assert (got and got.subject) == expected
-    assert got == old_route(question, ledger)
+    assert got == reference_route(question, ledger)
 
 
-def test_route_finds_what_find_subject_finds_on_generated_cases():
+def test_route_agrees_with_the_reference_on_generated_cases():
     rng = random.Random(0)
     named = 0
     for _ in range(3000):
         subjects, question = generated_case(rng)
         ledger = ledger_with(subjects)
         live = {f.subject for f in ledger.facts_as_of()}
-        expected = find_subject(question, live)
+        expected = reference_subject(question, live)
         got = route(question, ledger)
         assert (got and got.subject) == expected, (subjects, question)
-        assert got == old_route(question, ledger), (subjects, question)
+        assert got == reference_route(question, ledger), (subjects, question)
         named += expected is not None
     assert 1000 < named < 2900  # both outcomes come up often
 
@@ -145,7 +164,7 @@ def test_route_follows_inserts_updates_deletes_and_as_of(tmp_path, make):
             _, question = generated_case(rng)
             question = rng.choice([question, f"Who is {rng.choice(names)}?"])
             as_of = rng.choice([None, reader.now(), rng.choice(times)])
-            expected = old_route(question, reader, as_of)
+            expected = reference_route(question, reader, as_of)
             assert route(question, reader, as_of=as_of) == expected, (question, as_of)
         times.append(reader.now())
 

@@ -20,7 +20,7 @@ import re
 import threading
 import weakref
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from weightdb.ledger import Ledger
@@ -36,7 +36,8 @@ class Route:
 
 def route(question: str, ledger: Ledger, *, as_of: float | None = None) -> Route | None:
     """Route by the subject the question names, among those with facts live at `as_of`
-    (default: now). None if it names none of them. Same answer as find_subject()."""
+    (default: now): the longest one it names as whole words, ignoring case and runs of
+    spaces, and of two the same length the first in sorted order. None if it names none."""
     subject = _index_of(ledger).find(question, ledger, as_of)
     return None if subject is None else Route(subject, shard_for(subject, ledger.num_shards))
 
@@ -44,18 +45,6 @@ def route(question: str, ledger: Ledger, *, as_of: float | None = None) -> Route
 def oracle_route(subject: str, ledger: Ledger) -> Route:
     """The true route for a subject the caller already knows."""
     return Route(subject, shard_for(subject, ledger.num_shards))
-
-
-def find_subject(question: str, subjects: Iterable[str]) -> str | None:
-    """The longest known subject named in the question, as whole words, ignoring case.
-    Of two the same length, the first in sorted order."""
-    q = normalize_subject(question)
-    best, best_len = None, 0
-    for subject in sorted(set(subjects)):
-        s = normalize_subject(subject)
-        if len(s) > best_len and re.search(rf"(?<!\w){re.escape(s)}(?!\w)", q):
-            best, best_len = subject, len(s)
-    return best
 
 
 _indexes: weakref.WeakKeyDictionary[Ledger, _SubjectIndex] = weakref.WeakKeyDictionary()
@@ -160,11 +149,11 @@ _NON_WORD = re.compile(r"\W")
 
 
 def _longest_span(q: str, lookup: Callable[[str], str | None], max_len: int) -> str | None:
-    """What find_subject(q, subjects) returns, given lookup(normalized subject) -> the first
-    live subject with that form, and the longest form's length.
+    """The subject route() picks in the normalized question q, given lookup(normalized
+    subject) -> the first live subject with that form, and the longest form's length.
 
-    find_subject's regex matches a subject where it starts at 0 or after a non-word
-    character and ends at len(q) or before one, so only those spans are looked up.
+    A subject is named as whole words where it starts at 0 or after a non-word character
+    and ends at len(q) or before one, so only those spans are looked up.
     """
     cuts = [m.start() for m in _NON_WORD.finditer(q)]
     ends = [*cuts, len(q)]
