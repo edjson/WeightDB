@@ -12,8 +12,13 @@ background work (retrains, swaps) goes on as `catch_up` says:
              retraining took no time
     frozen   nothing runs after the load, so every answer after a write can grade stale
 
+Eager and frozen runs repeat exactly for the same seed, apart from latency and the ledger
+times. A live run measures staleness in real time, so its verdicts depend on how fast the
+background work runs against the operations, and two live runs of the same seed differ.
+
 One CSV per run, one row per operation (CSV_COLUMNS), and summary.json in the run folder,
-with one entry per run. With every workload, they run in the order C, B, A, D.
+with one entry per run; a live run's entry has timing_dependent set. With every workload,
+they run in the order C, B, A, D.
 
     python -m weightdb.bench.run --systems ledger-oracle,rag --workloads C,B
 """
@@ -267,6 +272,7 @@ def run_all(
                 **summarize(result),
                 "seed": workload.seed,
                 "catch_up": catch_up.value,
+                "timing_dependent": catch_up is CatchUp.LIVE,
                 "csv": path.name,
             }
             summaries.append(summary)
@@ -281,4 +287,5 @@ def _line(s: dict[str, Any]) -> str:
     return (
         f"{s['workload']} {s['system']:<14} asks={s['asks']:<4} writes={s['writes']:<3} "
         f"accuracy={s['accuracy']} [{verdicts}] p50={lat['p50']:.1f}ms p95={lat['p95']:.1f}ms"
+        + (" (timing-dependent)" if s["timing_dependent"] else "")
     )

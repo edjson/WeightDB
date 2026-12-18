@@ -8,6 +8,11 @@ Each run gets a fresh in-memory ledger loaded with the workload's facts. --gener
 answers with FakeGenerator and trains with the fake trainer, on a CPU. --generator base
 loads the model for the baselines that put facts in the prompt. WeightDB and one-lora need
 train_shard and the inference worker, which are not built yet.
+
+--catch-up defaults to eager with the fake generator and live with the base model. The fake
+trainer takes no real time, so a live run on it measures only thread timing; eager runs
+repeat exactly for the same seed. A live run, on a CPU or a GPU, measures staleness in real
+time and is not reproducible: its summary.json entries and printed lines say so.
 """
 
 from __future__ import annotations
@@ -65,7 +70,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--shards", type=int, default=10, help="WeightDB's shard count")
     p.add_argument("--oracle-route", action="store_true", help="WeightDB routes by each question's true subject")
     p.add_argument("--max-new-tokens", type=int, default=64)
-    p.add_argument("--catch-up", type=CatchUp, default=CatchUp.LIVE, choices=list(CatchUp))
+    p.add_argument("--catch-up", type=CatchUp, choices=list(CatchUp),
+                   help="default: eager with the fake generator, live with the base model")
     p.add_argument("--out", type=Path, help="run folder, new or empty (default runs/<time>)")
     args = p.parse_args(argv)
 
@@ -79,6 +85,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     systems = pick("systems", args.systems, SYSTEMS)
     names = pick("workloads", args.workloads if args.workloads == "all" else args.workloads.upper(), ORDER)
+    catch_up = args.catch_up or (CatchUp.EAGER if args.generator == "fake" else CatchUp.LIVE)
     out = args.out or Path("runs") / time.strftime("%Y%m%d-%H%M%S")
     if out.exists() and any(out.iterdir()):
         p.error(f"--out {out} already holds files from another run")
@@ -124,8 +131,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 system = LongContext(ledger, gen, budget=args.budget or limit, count_tokens=count, **tokens)
         return system, Grader(ledger, dataset)
 
-    print(f"systems {', '.join(systems)}; generator {args.generator}; catch-up {args.catch_up}")
-    run_all(systems, workloads, make, out, catch_up=args.catch_up)
+    timing = " (timing-dependent: not reproducible)" if catch_up is CatchUp.LIVE else ""
+    print(f"systems {', '.join(systems)}; generator {args.generator}; catch-up {catch_up}{timing}")
+    run_all(systems, workloads, make, out, catch_up=catch_up)
     print(f"wrote {out}")
     return 0
 

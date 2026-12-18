@@ -256,3 +256,26 @@ def test_workload_d_without_facts_to_insert_is_refused_with_a_hint(tmp_path, mon
     with pytest.raises(SystemExit) as e:
         command.main(["--dataset", "popqa", "--workloads", "D", "--systems", "rag", "--out", str(tmp_path / "run")])
     assert e.value.code == 2 and "--facts" in capsys.readouterr().err
+
+
+def test_eager_and_frozen_runs_repeat_exactly_and_live_runs_say_they_depend_on_timing(tofu, tmp_path, monkeypatch):
+    def rows(out):
+        with (out / "A-weightdb.csv").open() as f:
+            return [{k: v for k, v in r.items() if k not in ("latency_ms", "at")} for r in csv.DictReader(f)]
+
+    for mode in ("eager", "frozen", "live"):
+        outs = [tmp_path / f"{mode}{i}" for i in range(2)]
+        for out in outs:
+            args = ["--ops", "60", "--workloads", "A", "--systems", "weightdb", "--catch-up", mode, "--out", str(out)]
+            assert cli(tofu, monkeypatch, *args) == 0
+        summary = json.loads((outs[0] / "summary.json").read_text())[0]
+        assert summary["timing_dependent"] == (mode == "live")
+        if mode != "live":
+            assert rows(outs[0]) == rows(outs[1])
+
+
+def test_the_fake_generator_catches_up_eagerly_by_default(tofu, tmp_path, monkeypatch, capsys):
+    out = tmp_path / "run"
+    assert cli(tofu, monkeypatch, "--ops", "10", "--workloads", "B", "--systems", "rag", "--out", str(out)) == 0
+    assert json.loads((out / "summary.json").read_text())[0]["catch_up"] == "eager"
+    assert "timing-dependent" not in capsys.readouterr().out
