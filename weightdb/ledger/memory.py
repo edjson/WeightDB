@@ -1,7 +1,7 @@
 """MemoryLedger: the Ledger contract kept in memory. Thread-safe, not persistent.
 
-For tests, and for code that needs a ledger before the SQLite one exists. The SQLite ledger
-must behave the same way: tests/test_ledger_contract.py runs against both.
+For tests, and for code that needs a ledger but no file. ledger.sqlite.SQLiteLedger
+behaves the same way and persists: tests/test_ledger_contract.py runs against both.
 """
 
 from __future__ import annotations

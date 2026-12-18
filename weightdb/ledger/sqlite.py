@@ -1,0 +1,629 @@
+"""SQLiteLedger: the Ledger contract in one SQLite file in WAL mode. The source of truth.
+
+Every write is one BEGIN IMMEDIATE transaction, so several ledgers on one file, say the
+API's and a trainer's in different processes, take turns. The last timestamp is stored
+with the facts, so the clock keeps increasing across processes and across a restart whose
+wall clock went back. The uniqueness rules live in the schema as well as in the code: one
+live row per (subject, relation), and at most one pending and one running job per
+(model, shard).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import fields
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Self
+
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost
+from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
+from weightdb.types import (
+    Fact,
+    Job,
+    JobKind,
+    JobState,
+    RecordResult,
+    ShardState,
+    ShardVersion,
+)
+
+_TICK = 1e-6  # smallest gap between two ledger timestamps
+_SCHEMA_VERSION = 1
+
+
+def _one_of(values: type[StrEnum]) -> str:
+    return ", ".join(f"'{v}'" for v in values)
+
+
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value ANY) STRICT",
+    """CREATE TABLE IF NOT EXISTS facts (
+        id INTEGER PRIMARY KEY,
+        subject TEXT NOT NULL,
+        relation TEXT NOT NULL,
+        object TEXT NOT NULL,
+        subject_key TEXT NOT NULL,
+        relation_key TEXT NOT NULL,
+        shard_id INTEGER NOT NULL,
+        created_at REAL NOT NULL,
+        deleted_at REAL,
+        replaced_by INTEGER REFERENCES facts (id)
+    ) STRICT""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS one_live_fact
+        ON facts (subject_key, relation_key) WHERE deleted_at IS NULL""",
+    "CREATE INDEX IF NOT EXISTS facts_by_shard ON facts (shard_id)",
+    "CREATE INDEX IF NOT EXISTS facts_by_subject ON facts (subject_key)",
+    """CREATE TABLE IF NOT EXISTS shards (
+        base_model TEXT NOT NULL,
+        shard_id INTEGER NOT NULL,
+        live_version INTEGER,
+        live_snapshot_at REAL,
+        ready_version INTEGER,
+        quarantined INTEGER NOT NULL DEFAULT 0 CHECK (quarantined IN (0, 1)),
+        last_delete_at REAL,
+        last_write_at REAL,
+        last_version INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (base_model, shard_id)
+    ) STRICT""",
+    f"""CREATE TABLE IF NOT EXISTS jobs (
+        id INTEGER PRIMARY KEY,
+        base_model TEXT NOT NULL,
+        shard_id INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ({_one_of(JobKind)})),
+        state TEXT NOT NULL CHECK (state IN ({_one_of(JobState)})),
+        created_at REAL NOT NULL,
+        worker_id TEXT,
+        started_at REAL,
+        lease_expires_at REAL,
+        finished_at REAL,
+        base_version INTEGER,
+        target_version INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        FOREIGN KEY (base_model, shard_id) REFERENCES shards
+    ) STRICT""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS one_pending_job
+        ON jobs (base_model, shard_id) WHERE state = 'pending'""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS one_running_job
+        ON jobs (base_model, shard_id) WHERE state = 'running'""",
+    f"""CREATE TABLE IF NOT EXISTS versions (
+        base_model TEXT NOT NULL,
+        shard_id INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        job_id INTEGER NOT NULL REFERENCES jobs (id),
+        kind TEXT NOT NULL CHECK (kind IN ({_one_of(JobKind)})),
+        snapshot_at REAL NOT NULL,
+        created_at REAL NOT NULL,
+        live_at REAL,
+        PRIMARY KEY (base_model, shard_id, version),
+        FOREIGN KEY (base_model, shard_id) REFERENCES shards
+    ) STRICT""",
+)
+
+_STATES = """
+    SELECT s.*, j.kind AS pending FROM shards AS s
+    LEFT JOIN jobs AS j ON j.base_model = s.base_model AND j.shard_id = s.shard_id AND j.state = 'pending'
+    WHERE s.base_model = :model AND (:shard IS NULL OR s.shard_id = :shard)
+    ORDER BY s.shard_id
+"""
+
+_NEXT_JOB = """
+    SELECT * FROM jobs AS j
+    WHERE state = 'pending' AND (:model IS NULL OR base_model = :model) AND NOT EXISTS (
+        SELECT 1 FROM jobs AS r
+        WHERE r.state = 'running' AND r.base_model = j.base_model AND r.shard_id = j.shard_id
+    )
+    ORDER BY kind != 'cold', created_at, id
+    LIMIT 1
+"""
+
+
+class SQLiteLedger:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        num_shards: int | None = None,
+        active_models: Sequence[str] | None = None,
+        clock: Callable[[], float] = time.time,
+        max_attempts: int = 3,
+        shard_root: str | os.PathLike[str] | None = None,
+    ) -> None:
+        """path: the database file. A new file stores num_shards and active_models (default 10
+        and ("qwen3-1.7b",)). Reopening one uses the stored values, and any given must match.
+
+        shard_root: where shard files live. Version numbers that already have a file there,
+        say from an earlier database, are never handed out again."""
+        if sqlite3.sqlite_version_info < (3, 37):
+            raise RuntimeError(f"the SQLite ledger needs SQLite 3.37 or later, not {sqlite3.sqlite_version}")
+        if num_shards is not None and num_shards < 1:
+            raise ValueError(f"num_shards must be at least 1, got {num_shards}")
+        if active_models is not None and not active_models:
+            raise ValueError("need at least one active model")
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+        models = None if active_models is None else tuple(check_model_slug(m) for m in active_models)
+        self._clock = clock
+        self._max_attempts = max_attempts
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        try:
+            self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.execute("PRAGMA synchronous = FULL")
+            self._db.execute("PRAGMA foreign_keys = ON")
+            with self._write() as db:
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                self._num_shards, self._models = _config(db, os.fspath(path), num_shards, models)
+                if shard_root is not None:
+                    self._reserve_existing_versions(db, Path(shard_root))
+        except BaseException:
+            self._db.close()
+            raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    @property
+    def num_shards(self) -> int:
+        return self._num_shards
+
+    @property
+    def active_models(self) -> tuple[str, ...]:
+        return self._models
+
+    def now(self) -> float:
+        with self._write() as db:
+            return self._tick(db)
+
+    # Writes
+
+    def insert_fact(self, subject: str, relation: str, object: str) -> Fact:
+        subject, relation = _text(subject, "subject"), _text(relation, "relation")
+        object = _text(object, "object")
+        with self._write() as db:
+            live = db.execute(
+                "SELECT id FROM facts WHERE subject_key = ? AND relation_key = ? AND deleted_at IS NULL",
+                (normalize_subject(subject), normalize_subject(relation)),
+            ).fetchone()
+            if live is not None:
+                raise DuplicateFact(
+                    f"live fact {live['id']} already has subject {subject!r} and relation {relation!r}"
+                )
+            t = self._tick(db)
+            fact = _add_fact(db, subject, relation, object, shard_for(subject, self._num_shards), t)
+            self._queue(db, fact.shard_id, JobKind.WARM, t)
+            return fact
+
+    def update_fact(self, fact_id: int, object: str) -> Fact:
+        object = _text(object, "object")
+        with self._write() as db:
+            t = self._tick(db)
+            old = _end_fact(db, fact_id, t)
+            new = _add_fact(db, old.subject, old.relation, object, old.shard_id, t)
+            db.execute("UPDATE facts SET replaced_by = ? WHERE id = ?", (new.id, old.id))
+            self._queue(db, old.shard_id, JobKind.WARM, t)
+            return new
+
+    def delete_fact(self, fact_id: int) -> Fact:
+        with self._write() as db:
+            t = self._tick(db)
+            ended = _end_fact(db, fact_id, t)
+            db.execute(
+                """UPDATE jobs SET state = 'discarded', error = ? WHERE id IN (
+                    SELECT v.job_id FROM shards AS s JOIN versions AS v
+                    ON v.base_model = s.base_model AND v.shard_id = s.shard_id AND v.version = s.ready_version
+                    WHERE s.shard_id = ?
+                )""",
+                ("a fact in this shard was deleted before the version went live", ended.shard_id),
+            )
+            db.execute(
+                "UPDATE shards SET quarantined = 1, last_delete_at = ?, ready_version = NULL"
+                " WHERE shard_id = ?",
+                (t, ended.shard_id),
+            )
+            self._queue(db, ended.shard_id, JobKind.COLD, t)
+            return ended
+
+    # Reads
+
+    def get_fact(self, fact_id: int) -> Fact | None:
+        rows = self._read("SELECT * FROM facts WHERE id = ?", (fact_id,))
+        return _fact(rows[0]) if rows else None
+
+    def facts_as_of(
+        self,
+        t: float | None = None,
+        *,
+        shard_id: int | None = None,
+        subject: str | None = None,
+        relation: str | None = None,
+    ) -> list[Fact]:
+        match = {
+            "shard_id": shard_id,
+            "subject_key": None if subject is None else normalize_subject(subject),
+            "relation_key": None if relation is None else normalize_subject(relation),
+        }
+        match = {column: value for column, value in match.items() if value is not None}
+        sql = (
+            "SELECT * FROM facts WHERE created_at <= :t AND (deleted_at IS NULL OR :t < deleted_at)"
+            + "".join(f" AND {column} = :{column}" for column in match)
+            + " ORDER BY id"
+        )
+        if t is not None:
+            return [_fact(row) for row in self._read(sql, {"t": t, **match})]
+        with self._write() as db:
+            return [_fact(row) for row in db.execute(sql, {"t": self._tick(db), **match})]
+
+    # Shards
+
+    def shard_state(self, base_model: str, shard_id: int) -> ShardState:
+        model, shard_id = self._key(base_model, shard_id)
+        [row] = self._read(_STATES, {"model": model, "shard": shard_id})
+        return _state(row)
+
+    def shard_states(self, base_model: str) -> list[ShardState]:
+        model, _ = self._key(base_model, 0)
+        return [_state(row) for row in self._read(_STATES, {"model": model, "shard": None})]
+
+    def versions(self, base_model: str, shard_id: int) -> list[ShardVersion]:
+        key = self._key(base_model, shard_id)
+        rows = self._read(
+            "SELECT * FROM versions WHERE base_model = ? AND shard_id = ? ORDER BY version", key
+        )
+        return [_version(row) for row in rows]
+
+    def swap_in(self, base_model: str, shard_id: int, version: int) -> bool:
+        key = self._key(base_model, shard_id)
+        with self._write() as db:
+            shard = _shard(db, *key)
+            if version != shard["ready_version"]:
+                return False
+            t = self._tick(db)
+            [swapped] = db.execute(
+                "UPDATE versions SET live_at = ? WHERE base_model = ? AND shard_id = ? AND version = ?"
+                " RETURNING snapshot_at, kind",
+                (t, *key, version),
+            ).fetchall()
+            db.execute(
+                "UPDATE shards SET live_version = ?, live_snapshot_at = ?, ready_version = NULL,"
+                " quarantined = ? WHERE base_model = ? AND shard_id = ?",
+                (
+                    version,
+                    swapped["snapshot_at"],
+                    shard["quarantined"] and swapped["kind"] != JobKind.COLD,
+                    *key,
+                ),
+            )
+            return True
+
+    # Jobs
+
+    def claim_job(
+        self, worker_id: str, *, base_model: str | None = None, lease_s: float = 60.0
+    ) -> Job | None:
+        if base_model is not None:
+            self._key(base_model, 0)
+        with self._write() as db:
+            t = self._tick(db)
+            self._expire_leases(db, t)
+            row = db.execute(_NEXT_JOB, {"model": base_model}).fetchone()
+            if row is None:
+                return None
+            job = _job(row)
+            [shard] = db.execute(
+                "UPDATE shards SET last_version = last_version + 1 WHERE base_model = ? AND shard_id = ?"
+                " RETURNING last_version, coalesce(ready_version, live_version) AS newest",
+                (job.base_model, job.shard_id),
+            ).fetchall()
+            [row] = db.execute(
+                """UPDATE jobs SET state = 'running', worker_id = ?, started_at = ?, lease_expires_at = ?,
+                    base_version = ?, target_version = ?, attempts = attempts + 1, error = NULL
+                WHERE id = ? RETURNING *""",
+                (
+                    worker_id,
+                    t,
+                    t + lease_s,
+                    shard["newest"] if job.kind is JobKind.WARM else None,
+                    shard["last_version"],
+                    job.id,
+                ),
+            ).fetchall()
+            return _job(row)
+
+    def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
+        with self._write() as db:
+            t = self._tick(db)
+            self._expire_leases(db, t)
+            held = _held(db, job)
+            if held is not None:
+                db.execute("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", (t + lease_s, held.id))
+            return held is not None
+
+    def record_version(self, job: Job) -> RecordResult:
+        with self._write() as db:
+            t = self._tick(db)
+            self._expire_leases(db, t)
+            held = _held(db, job)
+            if held is not None:
+                return _record(db, held, t)
+        raise _lease_lost(job)
+
+    def fail_job(self, job: Job, error: str) -> None:
+        with self._write() as db:
+            t = self._tick(db)
+            self._expire_leases(db, t)
+            held = _held(db, job)
+            if held is not None:
+                self._retry(db, held, t, error)
+                return
+        raise _lease_lost(job)
+
+    def jobs(self, *, base_model: str | None = None, state: JobState | None = None) -> list[Job]:
+        state = None if state is None else JobState(state)
+        rows = self._read(
+            "SELECT * FROM jobs WHERE (:model IS NULL OR base_model = :model)"
+            " AND (:state IS NULL OR state = :state) ORDER BY id",
+            {"model": base_model, "state": state},
+        )
+        return [_job(row) for row in rows]
+
+    # Internals
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        """One write transaction. Holding SQLite's write lock from the start keeps other
+        ledgers on the file out until it commits."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+                self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+
+    def _read(self, sql: str, params: Sequence[Any] | dict[str, Any]) -> list[sqlite3.Row]:
+        """One statement, so it reads one consistent snapshot."""
+        with self._lock:
+            return self._db.execute(sql, params).fetchall()
+
+    def _tick(self, db: sqlite3.Connection) -> float:
+        [(last_t,)] = db.execute("SELECT value FROM meta WHERE key = 'last_t'").fetchall()
+        t = max(self._clock(), last_t + _TICK)
+        db.execute("UPDATE meta SET value = ? WHERE key = 'last_t'", (t,))
+        return t
+
+    def _key(self, base_model: str, shard_id: int) -> tuple[str, int]:
+        if base_model not in self._models:
+            raise ValueError(f"unknown base model {base_model!r}; active: {', '.join(self._models)}")
+        if not 0 <= shard_id < self._num_shards:
+            raise ValueError(f"shard_id must be in [0, {self._num_shards}), got {shard_id}")
+        return base_model, shard_id
+
+    def _queue(self, db: sqlite3.Connection, shard_id: int, kind: JobKind, t: float) -> None:
+        """Make sure every active model has a job of at least `kind` waiting for this shard."""
+        db.execute("UPDATE shards SET last_write_at = ? WHERE shard_id = ?", (t, shard_id))
+        for model in self._models:
+            needed = JobKind.COLD if _shard(db, model, shard_id)["quarantined"] else kind
+            pending = _pending(db, model, shard_id)
+            if pending is None:
+                db.execute(
+                    "INSERT INTO jobs (base_model, shard_id, kind, state, created_at)"
+                    " VALUES (?, ?, ?, 'pending', ?)",
+                    (model, shard_id, needed, t),
+                )
+            elif needed is JobKind.COLD:
+                db.execute("UPDATE jobs SET kind = 'cold' WHERE id = ?", (pending.id,))
+
+    def _expire_leases(self, db: sqlite3.Connection, t: float) -> None:
+        expired = db.execute(
+            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ? ORDER BY id", (t,)
+        ).fetchall()
+        for row in expired:
+            self._retry(db, _job(row), t, "lease expired")
+
+    def _retry(self, db: sqlite3.Connection, job: Job, t: float, error: str) -> None:
+        """Put a running job back in the queue, or fail it for good after max_attempts."""
+        if job.attempts >= self._max_attempts:
+            _finish(db, job.id, JobState.FAILED, t, f"{error} (gave up after {job.attempts} attempts)")
+            return
+        kind = JobKind.COLD if _shard(db, job.base_model, job.shard_id)["quarantined"] else job.kind
+        pending = _pending(db, job.base_model, job.shard_id)
+        if pending is not None:
+            if kind is JobKind.COLD:
+                db.execute("UPDATE jobs SET kind = 'cold' WHERE id = ?", (pending.id,))
+            _finish(db, job.id, JobState.FAILED, t, f"{error}; merged into job {pending.id}")
+        else:
+            db.execute(
+                """UPDATE jobs SET state = 'pending', kind = ?, worker_id = NULL, started_at = NULL,
+                    lease_expires_at = NULL, base_version = NULL, target_version = NULL, error = ?
+                WHERE id = ?""",
+                (kind, error, job.id),
+            )
+
+    def _reserve_existing_versions(self, db: sqlite3.Connection, root: Path) -> None:
+        for model in self._models:
+            for path in (root / model).glob("shard_*_v*.safetensors"):
+                try:
+                    _, shard_id, version = parse_shard_path(path)
+                except ValueError:
+                    continue
+                db.execute(
+                    "UPDATE shards SET last_version = max(last_version, ?)"
+                    " WHERE base_model = ? AND shard_id = ?",
+                    (version, model, shard_id),
+                )
+
+
+def _config(
+    db: sqlite3.Connection, path: str, num_shards: int | None, models: tuple[str, ...] | None
+) -> tuple[int, tuple[str, ...]]:
+    """The stored (num_shards, active_models), after checking the given ones against them.
+    A new file stores the given ones, or the defaults."""
+    stored = dict(db.execute("SELECT key, value FROM meta").fetchall())
+    if not stored:
+        num_shards = 10 if num_shards is None else num_shards
+        models = ("qwen3-1.7b",) if models is None else models
+        db.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            [
+                ("schema_version", _SCHEMA_VERSION),
+                ("num_shards", num_shards),
+                ("active_models", json.dumps(models)),
+                ("last_t", float("-inf")),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO shards (base_model, shard_id) VALUES (?, ?)",
+            [(m, s) for m in models for s in range(num_shards)],
+        )
+        return num_shards, models
+    if stored["schema_version"] != _SCHEMA_VERSION:
+        raise ValueError(
+            f"{path} has ledger schema version {stored['schema_version']}, not {_SCHEMA_VERSION}"
+        )
+    have = stored["num_shards"], tuple(json.loads(stored["active_models"]))
+    for name, given, kept in zip(("num_shards", "active_models"), (num_shards, models), have):
+        if given is not None and given != kept:
+            raise ValueError(f"{path} was created with {name}={kept!r}, not {given!r}")
+    return have
+
+
+def _add_fact(
+    db: sqlite3.Connection, subject: str, relation: str, object: str, shard_id: int, t: float
+) -> Fact:
+    cursor = db.execute(
+        "INSERT INTO facts (subject, relation, object, subject_key, relation_key, shard_id, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (subject, relation, object, normalize_subject(subject), normalize_subject(relation), shard_id, t),
+    )
+    assert cursor.lastrowid is not None
+    return Fact(cursor.lastrowid, subject, relation, object, shard_id, t)
+
+
+def _end_fact(db: sqlite3.Connection, fact_id: int, t: float) -> Fact:
+    """End live fact `fact_id` at `t`. Returns the ended row."""
+    rows = db.execute(
+        "UPDATE facts SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING *", (t, fact_id)
+    ).fetchall()
+    if not rows:
+        raise FactNotFound(f"no live fact with id {fact_id}")
+    return _fact(rows[0])
+
+
+def _shard(db: sqlite3.Connection, base_model: str, shard_id: int) -> sqlite3.Row:
+    """The shard's row, plus `newest`: the version a warm job builds on, ready if any, else live."""
+    [row] = db.execute(
+        "SELECT *, coalesce(ready_version, live_version) AS newest FROM shards"
+        " WHERE base_model = ? AND shard_id = ?",
+        (base_model, shard_id),
+    ).fetchall()
+    return row
+
+
+def _pending(db: sqlite3.Connection, base_model: str, shard_id: int) -> Job | None:
+    row = db.execute(
+        "SELECT * FROM jobs WHERE state = 'pending' AND base_model = ? AND shard_id = ?",
+        (base_model, shard_id),
+    ).fetchone()
+    return None if row is None else _job(row)
+
+
+def _held(db: sqlite3.Connection, claimed: Job) -> Job | None:
+    """The job as stored, if the attempt `claimed` came from still holds the lease."""
+    row = db.execute(
+        "SELECT * FROM jobs WHERE id = ? AND state = 'running' AND worker_id = ? AND attempts = ?",
+        (claimed.id, claimed.worker_id, claimed.attempts),
+    ).fetchone()
+    return None if row is None else _job(row)
+
+
+def _lease_lost(claimed: Job) -> LeaseLost:
+    return LeaseLost(
+        f"attempt {claimed.attempts} of job {claimed.id} by worker {claimed.worker_id!r} "
+        "no longer holds the lease"
+    )
+
+
+def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
+    """Make the running job's version the shard's ready version, or discard it."""
+    assert job.started_at is not None and job.target_version is not None
+    shard = _shard(db, job.base_model, job.shard_id)
+    if shard["last_delete_at"] is not None and job.started_at <= shard["last_delete_at"]:
+        reason = "a fact in this shard was deleted after the job started"
+    elif shard["quarantined"] and job.kind is JobKind.WARM:
+        reason = "the shard is quarantined, and only a cold rebuild can lift that"
+    elif job.kind is JobKind.WARM and job.base_version != shard["newest"]:
+        reason = "a newer version was recorded after the job started"
+    else:
+        reason = None
+    if reason is not None:
+        _finish(db, job.id, JobState.DISCARDED, t, reason)
+        return RecordResult(job.id, job.target_version, accepted=False, reason=reason)
+
+    db.execute(
+        "INSERT INTO versions (base_model, shard_id, version, job_id, kind, snapshot_at, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (job.base_model, job.shard_id, job.target_version, job.id, job.kind, job.started_at, t),
+    )
+    db.execute(
+        "UPDATE shards SET ready_version = ? WHERE base_model = ? AND shard_id = ?",
+        (job.target_version, job.base_model, job.shard_id),
+    )
+    _finish(db, job.id, JobState.DONE, t, job.error)
+    return RecordResult(job.id, job.target_version, accepted=True)
+
+
+def _finish(db: sqlite3.Connection, job_id: int, state: JobState, t: float, error: str | None) -> None:
+    db.execute(
+        "UPDATE jobs SET state = ?, finished_at = ?, lease_expires_at = NULL, error = ? WHERE id = ?",
+        (state, t, error, job_id),
+    )
+
+
+def _columns(row: sqlite3.Row, record: type) -> dict[str, Any]:
+    """The row's values for the dataclass `record`, whose fields are named like the columns."""
+    return {f.name: row[f.name] for f in fields(record)}
+
+
+def _fact(row: sqlite3.Row) -> Fact:
+    return Fact(**_columns(row, Fact))
+
+
+def _job(row: sqlite3.Row) -> Job:
+    return Job(**_columns(row, Job) | {"kind": JobKind(row["kind"]), "state": JobState(row["state"])})
+
+
+def _version(row: sqlite3.Row) -> ShardVersion:
+    return ShardVersion(**_columns(row, ShardVersion) | {"kind": JobKind(row["kind"])})
+
+
+def _state(row: sqlite3.Row) -> ShardState:
+    pending = None if row["pending"] is None else JobKind(row["pending"])
+    return ShardState(
+        **_columns(row, ShardState) | {"quarantined": bool(row["quarantined"]), "pending": pending}
+    )
+
+
+def _text(value: str, name: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError(f"{name} must not be empty")
+    return value
