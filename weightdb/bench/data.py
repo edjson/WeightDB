@@ -125,7 +125,11 @@ def _reword(question: str) -> str:
     return question
 
 
-def _possessive(subject: str) -> str:
+def _possessive(subject: str) -> str | None:
+    """None for a subject that ends in an apostrophe ("Kievan Rus'"): no possessive of it
+    reads right and still names it as whole words."""
+    if subject.endswith(("'", "’")):
+        return None
     return subject + ("'" if subject.endswith(("s", "S")) else "'s")
 
 
@@ -143,12 +147,15 @@ def _names(subject: str, text: str) -> bool:
 
 
 def _fill(
-    templates: Sequence[str], fields: dict[str, str], subject: str, named: bool | None
+    templates: Sequence[str], fields: dict[str, str | None], subject: str, named: bool | None
 ) -> dict[str, str]:
-    """Normalized question -> question, first template first. Unless `named` is None, keeps
-    only the questions that name `subject` exactly when `named` is True."""
+    """Normalized question -> question, first template first. Skips {owner} templates when
+    the subject has no possessive. Unless `named` is None, keeps only the questions that name
+    `subject` exactly when `named` is True."""
     filled: dict[str, str] = {}
     for template in templates:
+        if fields["owner"] is None and "{owner}" in template:
+            continue
         question = template.format(**fields)
         key = normalize_subject(question)
         if named is None or _names(subject, key) == named:

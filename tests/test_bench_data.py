@@ -105,6 +105,18 @@ def test_a_whole_question_that_names_the_subject_keeps_it(split):
         assert all(find_subject(q, [subject]) == subject for q in questions(fact, split=split))
 
 
+@pytest.mark.parametrize("split", SPLITS)
+def test_a_subject_that_ends_in_an_apostrophe_is_not_made_possessive(split):
+    # Real PopQA and MQuAKE-Remastered rows.
+    for subject, label in [
+        ("Kievan Rus'", "capital"), ("Amblin'", "screenwriter"),
+        ("Times They Are a-Changin'", "performer"),
+    ]:
+        for q in questions(Fact(9, subject, label, "x", 0, 1.0), split=split):
+            assert f"{subject}'" not in q and f"{subject}s" not in q, q
+            assert find_subject(q, [subject]) == subject, q
+
+
 def test_an_awkward_wikidata_label_is_asked_in_plain_words():
     for label in [
         "position played on team / speciality", "languages spoken, written or signed",
