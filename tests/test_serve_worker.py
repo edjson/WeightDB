@@ -152,6 +152,16 @@ def test_answers_match_a_fresh_peft_model_token_for_token(root, expected):
             assert g.new_tokens == len(g.token_ids) and g.latency_ms > 0
 
 
+def test_next_token_logits_pick_the_first_token_generate_answers_with(root, expected):
+    gen = worker(root, cache_size=2)
+    for q in QUESTIONS:
+        for ref in (None, *SHARDS):
+            logits = gen.next_token_logits(student_messages(q), base_model=SLUG, shard=ref)
+            assert logits.dtype == torch.float32 and logits.device.type == "cpu"
+            assert logits.shape == (len(tiny_lm.tokenizer()),)
+            assert int(logits.argmax()) == expected[q, ref][0], (q, ref)
+
+
 def test_a_hit_never_touches_the_disk_and_a_miss_does(root, expected, tmp_path):
     shutil.copytree(root, tmp_path, dirs_exist_ok=True)
     gen = worker(tmp_path)
