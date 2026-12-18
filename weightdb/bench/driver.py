@@ -129,10 +129,7 @@ def summarize(result: Run) -> dict[str, Any]:
     asks = [r for r in result.rows if r.kind == "ask"]
     writes = [r for r in result.rows if r.kind != "ask"]
     verdicts = Counter(r.verdict for r in asks)
-    first = result.rows[0] if result.rows else None
     return {
-        "system": first.system if first else None,
-        "workload": first.workload if first else None,
         "ops": len(result.rows),
         "asks": len(asks),
         "writes": len(writes),
@@ -264,7 +261,14 @@ def run_all(
             system, grader = make(name, workload)
             result = run(workload, system, grader, catch_up=catch_up)
             path = write_csv(out / f"{workload.spec.name}-{name}.csv", result.rows)
-            summary = {**summarize(result), "seed": workload.seed, "catch_up": catch_up.value, "csv": path.name}
+            summary = {
+                "system": name,
+                "workload": workload.spec.name,
+                **summarize(result),
+                "seed": workload.seed,
+                "catch_up": catch_up.value,
+                "csv": path.name,
+            }
             summaries.append(summary)
             (out / "summary.json").write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
             log(_line(summary))

@@ -220,3 +220,10 @@ def test_own_questions_on_popqa_are_the_datasets_questions(tmp_path, monkeypatch
     with (out / "C-ledger-oracle.csv").open() as f:
         asked = {r["question"] for r in csv.DictReader(f)}
     assert asked and asked <= {f.question for f in popqa.facts}
+
+
+def test_a_run_with_no_operations_is_named_from_its_workload_and_system(tofu, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    assert cli(tofu, monkeypatch, "--ops", "0", "--workloads", "C", "--systems", "rag", "--out", str(out)) == 0
+    [s] = json.loads((out / "summary.json").read_text())
+    assert (s["workload"], s["system"], s["ops"], s["accuracy"]) == ("C", "rag", 0, None)
