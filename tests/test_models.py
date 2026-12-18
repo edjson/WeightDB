@@ -37,3 +37,22 @@ def test_a_string_of_target_modules_is_kept_as_one_regex(tmp_path):
 def test_a_config_may_name_the_attention_code(tmp_path, line, attn):
     (tmp_path / "m.toml").write_text(f"{line}\n{BASE}")
     assert load_model_config("m", tmp_path).attn_implementation == attn
+
+
+def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
+    # Module names as Gemma4ForConditionalGeneration lists them.
+    language = [f"model.language_model.layers.{i}.self_attn.{p}_proj" for i in (0, 14) for p in "qkvo"]
+    language += [f"model.language_model.layers.{i}.mlp.{p}_proj" for i in (0, 34) for p in ("gate", "up", "down")]
+    elsewhere = [
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj",
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear",
+        "model.vision_tower.encoder.layers.15.mlp.down_proj.linear",
+        "model.audio_tower.layers.0.self_attn.k_proj",
+        "model.audio_tower.layers.11.feed_forward1.ffw_layer_1.linear",
+        "model.language_model.layers.0.per_layer_projection",
+        "model.language_model.layers.0.self_attn.q_proj.lora_A",
+        "lm_head",
+    ]
+    targets = load_model_config("gemma-4-e2b-it").lora.target_modules
+    assert [n for n in language if not re.fullmatch(targets, n)] == []
+    assert [n for n in elsewhere if re.fullmatch(targets, n)] == []
