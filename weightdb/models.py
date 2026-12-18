@@ -1,10 +1,12 @@
-"""Per-base-model settings: one TOML file per model in configs/models/<slug>.toml."""
+"""Per-base-model settings, one TOML file per model in configs/models/<slug>.toml, and the
+loader that turns one into a tokenizer and a model."""
 
 from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from weightdb.shards import check_model_slug
 
@@ -57,3 +59,14 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
         ),
         trust_remote_code=raw.get("trust_remote_code", False) is True,
     )
+
+
+def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
+    """(tokenizer, model) at the pinned revision, the model in eval mode on `device`."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
+    tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
+    model = AutoModelForCausalLM.from_pretrained(cfg.hf_id, dtype=getattr(torch, cfg.dtype), **source)
+    return tokenizer, model.to(device).eval()

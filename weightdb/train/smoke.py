@@ -31,7 +31,7 @@ from pathlib import Path
 
 import torch
 
-from weightdb.models import load_model_config
+from weightdb.models import load_base_model, load_model_config
 from weightdb.prompts import render, student_messages
 from weightdb.shards import load_shard, save_shard, shard_path
 
@@ -135,18 +135,12 @@ def greedy(model, tok, enc, new_tokens: int) -> torch.Tensor:
 
 def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -> None:
     from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     cfg = load_model_config(args.model)
     m["config"] = {"hf_id": cfg.hf_id, "revision": cfg.revision, "dtype": cfg.dtype, "lora_r": cfg.lora.r}
 
     with phase("load", device, m) as out:
-        source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
-        tok = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
-        model = AutoModelForCausalLM.from_pretrained(
-            cfg.hf_id, dtype=getattr(torch, cfg.dtype), **source
-        ).to(device)
-        model.eval()
+        tok, model = load_base_model(cfg, device)
         out["params_billion"] = round(sum(p.numel() for p in model.parameters()) / 1e9, 3)
 
     prompt = render(tok, student_messages(QUESTION))
