@@ -21,7 +21,7 @@ import re
 import threading
 import weakref
 from collections import ChainMap, Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from weightdb.ledger import Ledger
@@ -57,6 +57,16 @@ def route(question: str, ledger: Ledger, *, as_of: float | None = None) -> Route
     """
     subject = _index_of(ledger).find(question, ledger, as_of)
     return None if subject is None else Route(subject, shard_for(subject, ledger.num_shards))
+
+
+def find_subject(question: str, subjects: Iterable[str]) -> str | None:
+    """The subject route() would pick for `question` if `subjects` were the live ones."""
+    names: dict[str, set[str]] = {}
+    for subject in subjects:
+        if key := normalize_subject(subject):
+            names.setdefault(key, set()).add(subject)
+    max_len = max(map(len, names), default=0)
+    return _pick(question, _named(normalize_subject(question), names.get, max_len))
 
 
 def oracle_route(subject: str, ledger: Ledger) -> Route:

@@ -12,7 +12,7 @@ import pytest
 from weightdb.ledger import DuplicateFact
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.ledger.sqlite import SQLiteLedger
-from weightdb.router import Route, route
+from weightdb.router import Route, find_subject, route
 from weightdb.shards import normalize_subject
 
 
@@ -149,6 +149,7 @@ def reference_route(question: str, ledger, as_of=None) -> Route | None:
 def test_route_on_edge_cases(subjects, question, expected):
     ledger = ledger_with(subjects)
     assert reference_subject(question, subjects) == expected
+    assert find_subject(question, subjects) == expected
     got = route(question, ledger)
     assert (got and got.subject) == expected
     assert got == reference_route(question, ledger)
@@ -190,6 +191,7 @@ def test_route_agrees_with_the_reference_on_generated_cases():
         got = route(question, ledger)
         assert (got and got.subject) == expected, (subjects, question)
         assert got == reference_route(question, ledger), (subjects, question)
+        assert find_subject(question, subjects) == reference_subject(question, subjects), (subjects, question)
         named += expected is not None
         shorter_won += bool(ranking) and len(normalize_subject(ranking[0])) < max(
             len(normalize_subject(s)) for s in ranking
