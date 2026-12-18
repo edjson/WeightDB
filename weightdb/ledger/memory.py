@@ -6,6 +6,7 @@ behaves the same way and persists: tests/test_ledger_contract.py runs against bo
 
 from __future__ import annotations
 
+import bisect
 import os
 import threading
 import time
@@ -65,6 +66,9 @@ class MemoryLedger:
         self._last_t = float("-inf")
         self._facts: dict[int, Fact] = {}
         self._live_ids: dict[tuple[str, str], int] = {}  # _fact_key -> live fact id
+        # Every row change in time order, for facts_changed_after.
+        self._change_times: list[float] = []
+        self._change_ids: list[int] = []
         self._jobs: dict[int, Job] = {}
         self._shards = {(m, s): _Shard() for m in self._models for s in range(num_shards)}
         self._versions: dict[tuple[str, int], list[ShardVersion]] = {k: [] for k in self._shards}
@@ -159,6 +163,11 @@ class MemoryLedger:
                 and (subject is None or normalize_subject(f.subject) == normalize_subject(subject))
                 and (relation is None or normalize_subject(f.relation) == normalize_subject(relation))
             ]
+
+    def facts_changed_after(self, t: float) -> list[Fact]:
+        with self._lock:
+            ids = set(self._change_ids[bisect.bisect_right(self._change_times, t) :])
+            return [self._facts[i] for i in sorted(ids)]
 
     # Shards
 
@@ -306,6 +315,8 @@ class MemoryLedger:
 
     def _put(self, fact: Fact) -> None:
         self._facts[fact.id] = fact
+        self._change_times.append(fact.created_at if fact.deleted_at is None else fact.deleted_at)
+        self._change_ids.append(fact.id)
         key = _fact_key(fact.subject, fact.relation)
         if fact.deleted_at is None:
             self._live_ids[key] = fact.id
