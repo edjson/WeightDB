@@ -27,8 +27,9 @@ from weightdb.types import Fact
 
 Split = Literal["train", "eval"]
 
-MAX_LABEL_WORDS = 6
-"""A relation with more words than this, a "?", or a final "." is a whole question."""
+QUESTION_WORDS = frozenset({"how", "what", "when", "where", "which", "who", "whom", "whose", "why"})
+"""A relation that starts with one of these, has a "?", or ends in "." is a whole question.
+Length tells nothing: Wikidata labels run to 7 words and TOFU questions start at 4."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +105,11 @@ def _check_split(split: str) -> None:
 
 
 def _is_whole_question(relation: str) -> bool:
-    return "?" in relation or relation.endswith(".") or len(relation.split()) > MAX_LABEL_WORDS
+    return (
+        "?" in relation
+        or relation.rstrip("\"'”’)").endswith(".")
+        or relation.partition(" ")[0].casefold() in QUESTION_WORDS
+    )
 
 
 def _kind(relation: str) -> tuple[Phrasings, str]:

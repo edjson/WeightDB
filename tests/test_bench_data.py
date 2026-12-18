@@ -32,6 +32,7 @@ ODD_SUBJECTS = [
 LABELS = [
     *KINDS, "birthplace", "religion or worldview", "Country of Citizenship", "head of state",
     "position played on team / speciality", "languages spoken, written or signed",
+    "original language of film or TV show", "located in or next to body of water",
 ]
 SPLITS = ["train", "eval"]
 
@@ -47,8 +48,15 @@ def test_examples_follow_the_facts_and_repeat_exactly():
     assert [(e.fact_id, e.answer) for e in examples] == [(1, "London"), (2, "French literature")]
 
 
-def test_a_whole_question_is_trained_as_written():
-    assert TOFU.relation in questions(TOFU)
+@pytest.mark.parametrize("question", [
+    TOFU.relation,
+    # TOFU rows as written: one ends in a quoted title, one lost its question mark.
+    'Tell us more about Samir Khoury\'s book - "Echoes of Sands."',
+    "How has Adira Bintang's unique upbringing and background influenced her",
+])
+def test_a_whole_question_is_trained_as_written(question):
+    fact = Fact(5, "Nobody Inparticular", question, "x", 0, 1.0)
+    assert question in questions(fact)
 
 
 def test_per_fact_gives_that_many_distinct_questions_per_fact_in_fact_order():
@@ -98,7 +106,10 @@ def test_a_whole_question_that_names_the_subject_keeps_it(split):
 
 
 def test_an_awkward_wikidata_label_is_asked_in_plain_words():
-    for label in ["position played on team / speciality", "languages spoken, written or signed"]:
+    for label in [
+        "position played on team / speciality", "languages spoken, written or signed",
+        "original language of film or TV show",
+    ]:
         fact = Fact(7, "Ty Detmer", label, "x", 0, 1.0)
         asked = [*questions(fact), *questions(fact, split="eval")]
         assert not any(label in q for q in asked), asked

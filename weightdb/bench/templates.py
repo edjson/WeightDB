@@ -392,6 +392,7 @@ ALIASES: dict[str, str] = {
     "religion or worldview": "religion",
     "languages spoken, written or signed": "language",
     "language of work or name": "language",
+    "original language of film or tv show": "original language",
     "position played on team / speciality": "playing position",
 }
 """Labels to read as another label: a kind in KINDS, or plainer words for GENERIC. Covers
