@@ -5,7 +5,10 @@ ready version, it preloads that version into the inference worker's cache, then 
 Ledger.swap_in() to make it live, so the first question on it finds it loaded. Then it
 releases from the cache every version of the model that is not live. No new question asks
 for one, and an answer already running on one holds its own reference, so it
-finishes on that version. Its memory is freed when the last such answer returns.
+finishes on that version. Its memory is freed when the last such answer returns. Last, it
+loads every live version that is not cached, when the cache can hold them all: a question
+that read the old version just before its swap may have loaded it again and pushed the new
+one out.
 
 A ready version that fails to preload (its file is missing or unreadable, or the device is
 out of memory) is skipped for this step: the shard keeps answering on its live version,
@@ -14,9 +17,11 @@ that lands late or a passing error ends with the version live, as it would after
 A base model that fails to load is not blamed on its shards: the step leaves that model
 alone and tries again at the next poll.
 
-A step converges on the same end state however often it runs and wherever an earlier one
-stopped. Preloading a cached version and releasing an uncached one do nothing, and
-swap_in refuses any version but the shard's current ready one.
+A step converges on the same end state however often it runs, wherever an earlier one
+stopped, and whether or not the watcher restarted: every ready version that loads is live,
+every live version is cached if they all fit, and nothing else stays cached. Preloading a
+cached version and releasing an uncached one do nothing, and swap_in refuses any version
+but the shard's current ready one.
 
 Threads. Steps run one at a time, on the watcher's own thread (start, stop) or the
 caller's (step). The ledger and the worker are shared with the threads answering
@@ -73,22 +78,25 @@ class SwapWatcher:
             return dict(self._skipped)
 
     def step(self) -> list[Swap]:
-        """One poll of the ledger: swap in every ready version, then release every cached
-        version that is not live. Returns what changed."""
+        """One poll of the ledger: swap in every ready version, release every cached version
+        that is not live, and load every live version that is not cached, if the cache can
+        hold them all. Returns what changed."""
         with self._step_lock:
             done: list[Swap] = []
+            models = []
             for model in self._ledger.active_models:
                 try:
                     self._worker.base(model)
                 except Exception:
                     log.exception("loading base model %s failed; trying again at the next poll", model)
                     continue
+                models.append(model)
                 for state in self._ledger.shard_states(model):
                     if state.ready_version is not None:
                         swap = self._swap_in(ShardRef(model, state.shard_id, state.ready_version))
                         if swap is not None:
                             done.append(swap)
-                done.extend(self._release_unused(model))
+            done.extend(self._settle_cache(models))
             return done
 
     def start(self) -> None:
@@ -130,14 +138,22 @@ class SwapWatcher:
             return Swap(ref, Outcome.SWAPPED)
         return Swap(ref, Outcome.DROPPED)
 
-    def _release_unused(self, model: str) -> list[Swap]:
-        states = self._ledger.shard_states(model)
-        ready = {ShardRef(model, s.shard_id, s.ready_version) for s in states if s.ready_version is not None}
-        live = {ShardRef(model, s.shard_id, s.live_version) for s in states if s.live_version is not None}
-        for ref in [r for r in self._skipped if r.base_model == model and r not in ready]:
+    def _settle_cache(self, models: list[str]) -> list[Swap]:
+        states = [s for model in models for s in self._ledger.shard_states(model)]
+        ready = {ShardRef(s.base_model, s.shard_id, s.ready_version) for s in states if s.ready_version is not None}
+        live = {ShardRef(s.base_model, s.shard_id, s.live_version) for s in states if s.live_version is not None}
+        for ref in [r for r in self._skipped if r not in ready]:
             del self._skipped[ref]
         released = []
         for ref in self._worker.cache_info().versions:
-            if ref.base_model == model and ref not in live and self._worker.release(ref):
+            if ref.base_model in models and ref not in live and self._worker.release(ref):
                 released.append(Swap(ref, Outcome.RELEASED))
+        info = self._worker.cache_info()
+        if len(live) <= info.capacity:
+            # With more live versions than capacity, each load would push out another.
+            for ref in live.difference(info.versions):
+                try:
+                    self._worker.preload(ref)
+                except Exception:
+                    log.exception("loading live version %s failed; trying again at the next poll", ref)
         return released

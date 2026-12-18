@@ -299,3 +299,17 @@ def test_a_base_model_that_fails_to_load_is_not_blamed_on_the_shard(ledger, root
     assert watcher.step() == []
     assert (live(ledger), watcher.skipped) == (None, {})
     assert watcher.step() == [Swap(v1, Outcome.SWAPPED)]
+
+
+def test_a_step_loads_a_live_version_that_left_the_cache(ledger, root, shapes):
+    gen = LoraGenerator(root=root, cache_size=1, device="cpu", load_base=tiny_lm.load)
+    watcher = SwapWatcher(ledger, gen)
+    v1 = new_version(ledger, root, shapes)
+    watcher.step()
+    v2 = new_version(ledger, root, shapes)
+    watcher.step()
+    # An answer that read v1 as live just before the swap loads it again, pushing v2 out.
+    gen.generate(student_messages(QUESTION), base_model=SLUG, shard=v1, max_new_tokens=1)
+    assert cached(gen) == [v1]
+    assert watcher.step() == [Swap(v1, Outcome.RELEASED)]
+    assert cached(gen) == [v2]
