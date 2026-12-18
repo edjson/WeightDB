@@ -87,6 +87,23 @@ def test_update_ends_the_old_row_and_keeps_history(ledger):
     assert not ledger.shard_state("model-a", old.shard_id).quarantined
 
 
+def test_fact_history_keeps_every_row_of_one_fact(ledger):
+    first = ledger.insert_fact("Ada", "born in", "London")
+    ledger.insert_fact("Ada", "died in", "London")
+    moved = ledger.update_fact(first.id, "Marylebone")
+    ledger.delete_fact(moved.id)
+    back = ledger.insert_fact("Ada", "born in", "Paddington")
+    history = ledger.fact_history("ADA", "born  in")
+    assert [(f.object, f.replaced_by) for f in history] == [
+        ("London", moved.id),
+        ("Marylebone", None),
+        ("Paddington", None),
+    ]
+    assert [f.deleted_at is None for f in history] == [False, False, True]
+    assert history[-1] == back
+    assert ledger.fact_history("Ada", "lived in") == []
+
+
 def test_update_and_delete_need_a_live_fact(ledger):
     f = ledger.insert_fact("Ada", "born in", "London")
     ledger.delete_fact(f.id)

@@ -160,6 +160,11 @@ class MemoryLedger:
                 and (relation is None or normalize_subject(f.relation) == normalize_subject(relation))
             ]
 
+    def fact_history(self, subject: str, relation: str) -> list[Fact]:
+        key = _fact_key(subject, relation)
+        with self._lock:
+            return [f for f in self._facts.values() if _fact_key(f.subject, f.relation) == key]
+
     # Shards
 
     def shard_state(self, base_model: str, shard_id: int) -> ShardState:
