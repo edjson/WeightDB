@@ -12,7 +12,7 @@ import time
 from collections.abc import Mapping, Sequence
 
 from weightdb.ledger import Ledger
-from weightdb.prompts import FACTS_HEADER, QUESTION_PREFIX
+from weightdb.prompts import FACTS_HEADER, QUESTION_PREFIX, parse_fact_line
 from weightdb.serve import Generation, ShardRef
 from weightdb.shards import normalize_subject
 
@@ -42,7 +42,7 @@ class FakeGenerator:
             question = prompt
         elif prompt.startswith(FACTS_HEADER):
             block, _, question = prompt.rpartition(f"\n\n{QUESTION_PREFIX}")
-            known = [_split_fact_line(line) for line in block.splitlines()[1:] if line]
+            known = [parse_fact_line(line) for line in block.splitlines()[1:] if line]
         else:
             known, question = [], prompt
         text = _lookup(question, known)
@@ -64,11 +64,6 @@ def swap_in_ready(ledger: Ledger) -> list[ShardRef]:
             if version is not None and ledger.swap_in(model, state.shard_id, version):
                 swapped.append(ShardRef(model, state.shard_id, version))
     return swapped
-
-
-def _split_fact_line(line: str) -> tuple[str, str, str]:
-    parts = line.split(" | ")
-    return parts[0], " | ".join(parts[1:-1]), parts[-1]
 
 
 def _lookup(question: str, known: list[tuple[str, str, str]]) -> str:

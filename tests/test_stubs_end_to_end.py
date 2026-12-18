@@ -196,3 +196,20 @@ def test_fallback_dirty_covers_a_running_and_a_failed_retrain(tmp_path, clock):
     ledger.fail_job(job, "out of memory")
     assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain failed for good
     assert answer(q, ledger=ledger, generator=generator).text == "London"  # flag off: stale
+
+
+def test_the_fallback_reads_facts_with_separators_and_line_breaks(tmp_path):
+    ledger = MemoryLedger(num_shards=1, active_models=(MODEL,))
+    generator = FakeGenerator(ledger)
+    gone = ledger.insert_fact("Jekyll | Hyde", "temp", "x")
+    ledger.insert_fact("Jekyll | Hyde", "author", "Stevenson")
+    ledger.insert_fact("ACME", "listing", "NYSE | ACME")
+    ledger.insert_fact("Poem", "text", "line one\nline two")
+    ledger.delete_fact(gone.id)  # quarantined: every answer comes from the fallback
+    for question, subject, expected in [
+        ("What is the author of Jekyll | Hyde?", "Jekyll | Hyde", "Stevenson"),
+        ("What is the listing of ACME?", "ACME", "NYSE | ACME"),
+        ("What is the text of Poem?", "Poem", "line one\nline two"),
+    ]:
+        a = answer(question, ledger=ledger, generator=generator, subject=subject)
+        assert (a.source, a.text) == (AnswerSource.FALLBACK, expected), question

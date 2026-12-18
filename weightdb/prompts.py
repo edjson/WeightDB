@@ -15,12 +15,44 @@ from weightdb.types import Fact
 SYSTEM = "Answer the question in one short sentence."
 FACTS_HEADER = "Facts (subject | relation | object):"
 QUESTION_PREFIX = "Question: "
+SEPARATOR = " | "
 
 Messages = list[dict[str, str]]
 
+_ESCAPES = {"\\": "\\\\", "|": "\\|", "\n": "\\n", "\r": "\\r"}
+_UNESCAPES = {"\\": "\\", "|": "|", "n": "\n", "r": "\r"}
+
 
 def fact_line(fact: Fact) -> str:
-    return f"{fact.subject} | {fact.relation} | {fact.object}"
+    """One fact as `subject | relation | object` on one line. A "|", line break or
+    backslash inside a field is escaped with a backslash, so parse_fact_line can read the
+    line back."""
+    return SEPARATOR.join(_escape(v) for v in (fact.subject, fact.relation, fact.object))
+
+
+def parse_fact_line(line: str) -> tuple[str, str, str]:
+    """(subject, relation, object) from a fact_line(). ValueError if it isn't one."""
+    fields, current, i = [], [], 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and i + 1 < len(line) and line[i + 1] in _UNESCAPES:
+            current.append(_UNESCAPES[line[i + 1]])
+            i += 2
+        elif line.startswith(SEPARATOR, i):
+            fields.append("".join(current))
+            current = []
+            i += len(SEPARATOR)
+        else:
+            current.append(c)
+            i += 1
+    fields.append("".join(current))
+    if len(fields) != 3:
+        raise ValueError(f"not a fact line: {line!r}")
+    return fields[0], fields[1], fields[2]
+
+
+def _escape(value: str) -> str:
+    return "".join(_ESCAPES.get(c, c) for c in value)
 
 
 def student_messages(question: str) -> Messages:
