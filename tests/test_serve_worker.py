@@ -200,6 +200,17 @@ def test_preload_fills_the_cache_without_answering(root, expected):
     assert gen.cache_info().versions == [S1, S2]
 
 
+def test_a_released_version_loads_again_on_the_next_question(root, expected):
+    gen = worker(root)
+    gen.preload(S0)
+    gen.preload(S1)
+    assert gen.release(S0) is True
+    assert gen.release(S0) is False
+    assert gen.cache_info().versions == [S1]
+    g = ask(gen, S0)
+    assert (g.cache_hit, g.token_ids) == (False, expected[QUESTIONS[0], S0])
+
+
 def test_each_base_model_loads_once_even_when_threads_race(root):
     loader = Loader(delay_s=0.2)
     gen = worker(root, loader=loader)

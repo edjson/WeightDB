@@ -18,6 +18,7 @@ from typing import Generic, TypeVar
 
 K = TypeVar("K", bound=Hashable)
 V = TypeVar("V")
+_MISSING = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +73,12 @@ class LRUCache(Generic[K, V]):
             self._run_load(key, future)
         future.result()
         return owner
+
+    def discard(self, key: K) -> bool:
+        """Drop `key` from the cache. True if it was cached. Whoever holds its value keeps
+        it, and a load of `key` already in flight still lands in the cache."""
+        with self._lock:
+            return self._values.pop(key, _MISSING) is not _MISSING
 
     def keys(self) -> list[K]:
         """Cached keys, least recently used first."""
