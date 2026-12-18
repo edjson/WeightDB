@@ -151,11 +151,11 @@ class LoraGenerator:
         return self._bases.get(base_model)[0]
 
     def cache_info(self) -> CacheInfo:
-        loaded = self._shards.values()
+        cached = self._shards.items()
         return CacheInfo(
             capacity=self._shards.capacity,
-            versions=self._shards.keys(),
-            nbytes=sum(s.nbytes for s in loaded),
+            versions=[ref for ref, _ in cached],
+            nbytes=sum(loaded.nbytes for _, loaded in cached),
             stats=self._shards.stats(),
         )
 

@@ -73,10 +73,10 @@ class LRUCache(Generic[K, V]):
         with self._lock:
             return list(self._values)
 
-    def values(self) -> list[V]:
-        """Cached values, least recently used first."""
+    def items(self) -> list[tuple[K, V]]:
+        """Cached (key, value) pairs, least recently used first, as one snapshot."""
         with self._lock:
-            return list(self._values.values())
+            return list(self._values.items())
 
     def __contains__(self, key: object) -> bool:
         with self._lock:

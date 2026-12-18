@@ -24,7 +24,7 @@ def test_a_miss_evicts_the_least_recently_used():
     assert cache.get("c") == ("C", False)
     assert cache.keys() == ["a", "c"]
     assert cache.get("b") == ("B", False)
-    assert cache.keys() == ["c", "b"]
+    assert cache.items() == [("c", "C"), ("b", "B")]
     assert loaded == ["a", "b", "c", "b"]
     assert cache.stats() == CacheStats(hits=1, misses=4, loads=4, evictions=2)
 
