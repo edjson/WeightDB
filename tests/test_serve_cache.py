@@ -49,6 +49,15 @@ def test_capacity_none_keeps_everything_and_zero_is_refused():
         LRUCache(0, str.upper)
 
 
+def test_discard_drops_a_key_and_the_next_get_loads_it_again():
+    cache = LRUCache(2, str.upper)
+    value, _ = cache.get("a")
+    assert cache.discard("a") is True
+    assert cache.discard("a") is False
+    assert "a" not in cache and value == "A"
+    assert cache.get("a") == ("A", False)
+
+
 def test_calls_that_miss_on_one_key_share_one_load():
     release = threading.Event()
     calls = []

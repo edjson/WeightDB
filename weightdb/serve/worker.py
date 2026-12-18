@@ -142,6 +142,12 @@ class LoraGenerator:
         loaded it, False if it was already cached or loading."""
         return self._shards.preload(shard)
 
+    def release(self, shard: ShardRef) -> bool:
+        """Drop a shard version from the cache. True if it was cached. An answer already
+        running on it finishes on it, and its memory is freed when the last such answer
+        returns. A later question on it loads it again."""
+        return self._shards.discard(shard)
+
     def base(self, base_model: str) -> BaseModel:
         """The loaded base model, loading it now if no call has yet. Read it, never change it."""
         return self._bases.get(base_model)[0]

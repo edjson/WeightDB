@@ -3,6 +3,8 @@ inference worker. Same architecture family, dtype and LoRA targets as the real m
 
 from __future__ import annotations
 
+import threading
+
 import torch
 
 from weightdb.models import LoraSettings, ModelConfig
@@ -76,3 +78,27 @@ def model(seed: int = 0, dtype: torch.dtype = torch.bfloat16):
 def load(slug: str, device: torch.device):
     """A LoraGenerator loader: the tiny model on `device`, whatever slug is asked for."""
     return CONFIG, model().to(device), tokenizer()
+
+
+class Pause:
+    """Stops chosen threads inside their second forward pass (the first decode step)
+    until released, so another thread can act while their answers are half written."""
+
+    def __init__(self, model, timeout: float = 30) -> None:
+        self.timeout = timeout
+        self.reached: dict[str, threading.Event] = {}
+        self.release: dict[str, threading.Event] = {}
+        self.calls: dict[str, int] = {}
+        model.lm_head.register_forward_hook(self._hook)
+
+    def thread(self, name, target):
+        self.reached[name], self.release[name] = threading.Event(), threading.Event()
+        return threading.Thread(target=target, name=name)
+
+    def _hook(self, module, args, output):
+        name = threading.current_thread().name
+        if name in self.release:
+            self.calls[name] = self.calls.get(name, 0) + 1
+            if self.calls[name] == 2:
+                self.reached[name].set()
+                assert self.release[name].wait(self.timeout)
