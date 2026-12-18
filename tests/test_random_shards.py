@@ -1,5 +1,7 @@
 """Random shard files: peft's tensor names and shapes, nonzero B, the same file for the same seed."""
 
+import argparse
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -62,3 +64,6 @@ def test_writing_a_shard_again_keeps_the_same_file_and_refuses_a_different_one(s
 def test_shard_id_lists():
     assert parse_ids("0-3,7") == [0, 1, 2, 3, 7]
     assert parse_ids("5") == [5]
+    for empty in ("3-1", ""):
+        with pytest.raises(argparse.ArgumentTypeError):
+            parse_ids(empty)

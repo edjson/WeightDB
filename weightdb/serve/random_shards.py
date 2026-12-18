@@ -111,11 +111,17 @@ def write_random_shard(
 
 
 def parse_ids(text: str) -> list[int]:
-    """'0-3,7' -> [0, 1, 2, 3, 7]."""
+    """'0-3,7' -> [0, 1, 2, 3, 7]. ArgumentTypeError for a part that names no ids."""
     ids: list[int] = []
     for part in text.split(","):
         first, _, last = part.partition("-")
-        ids.extend(range(int(first), int(last or first) + 1))
+        try:
+            span = range(int(first), int(last or first) + 1)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a shard id or range: {part!r}") from None
+        if not span:
+            raise argparse.ArgumentTypeError(f"empty range {part!r}: write the lower id first")
+        ids.extend(span)
     return ids
 
 
