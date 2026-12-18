@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from weightdb.ledger import Ledger
+from weightdb.ledger import LeaseLost, Ledger
 from weightdb.shards import DEFAULT_ROOT, shard_path
 from weightdb.train import TrainingAborted, TrainShard, train_shard
 from weightdb.types import RecordResult
@@ -23,7 +23,8 @@ def run_once(
     root: Path = DEFAULT_ROOT,
     lease_s: float = 60.0,
 ) -> RecordResult | None:
-    """Run the next job. None if there was nothing to run or the lease was lost."""
+    """Run the next job. None if there was nothing to run or the lease was lost, at any
+    point. If training fails, its own error is raised, after the job is requeued."""
     job = ledger.claim_job(worker_id, base_model=base_model, lease_s=lease_s)
     if job is None:
         return None
@@ -43,11 +44,17 @@ def run_once(
             version=job.target_version,
             init_from=init_from,
             root=root,
-            heartbeat=lambda: ledger.renew_lease(job.id, worker_id, lease_s=lease_s),
+            heartbeat=lambda: ledger.renew_lease(job, lease_s=lease_s),
         )
     except TrainingAborted:
         return None
     except Exception as e:
-        ledger.fail_job(job.id, worker_id, f"{type(e).__name__}: {e}")
+        try:
+            ledger.fail_job(job, f"{type(e).__name__}: {e}")
+        except LeaseLost:
+            pass  # the expired lease already requeued the job
         raise
-    return ledger.record_version(job.id, worker_id)
+    try:
+        return ledger.record_version(job)
+    except LeaseLost:
+        return None

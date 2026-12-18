@@ -26,8 +26,11 @@ Rules every implementation keeps:
   swap_in makes it live, and a cold one lifts the quarantine. A delete drops a ready
   version, because it was trained before the delete. Discarded and dropped files never
   go live.
+- A lease belongs to one attempt: the Job that claim_job returned. renew_lease,
+  record_version and fail_job take that Job, and fail once a newer claim of the same job
+  exists, even by a worker with the same id.
 - A lease that runs out is lost. The job goes back in the queue, or fails for good after
-  max_attempts tries, and the old worker's later calls about it fail.
+  max_attempts tries, and the old attempt's later calls about it fail.
 """
 
 from __future__ import annotations
@@ -129,16 +132,17 @@ class Ledger(Protocol):
         """
         ...
 
-    def renew_lease(self, job_id: int, worker_id: str, *, lease_s: float = 60.0) -> bool:
-        """Extend the lease. False if the worker no longer holds it: stop working on the job."""
+    def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
+        """Extend the lease of the attempt that claimed `job`. False if it no longer holds
+        it: stop working on the job."""
         ...
 
-    def record_version(self, job_id: int, worker_id: str) -> RecordResult:
+    def record_version(self, job: Job) -> RecordResult:
         """The worker saved shard_path(model, shard, job.target_version). Make it the shard's
         ready version, or discard it if that would break a rule above. Raises LeaseLost."""
         ...
 
-    def fail_job(self, job_id: int, worker_id: str, error: str) -> None:
+    def fail_job(self, job: Job, error: str) -> None:
         """The attempt failed. Requeue the job, or fail it for good after max_attempts.
         Raises LeaseLost."""
         ...

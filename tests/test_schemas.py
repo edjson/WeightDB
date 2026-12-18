@@ -51,7 +51,7 @@ def test_state_shows_every_shard_and_the_open_then_recent_jobs():
     ledger = MemoryLedger(num_shards=2, active_models=("model-a", "model-b"))
     ledger.insert_fact("Ada", "born in", "London")  # one warm job per model
     done = ledger.claim_job("w", base_model="model-a")
-    ledger.record_version(done.id, "w")
+    ledger.record_version(done)
 
     state = StateOut.of(ledger)
     assert (state.active_models, state.num_shards) == (["model-a", "model-b"], 2)

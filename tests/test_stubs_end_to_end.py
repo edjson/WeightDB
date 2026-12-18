@@ -148,3 +148,31 @@ def test_find_subject_takes_the_longest_whole_word_match():
     assert find_subject("What did Ann write?", subjects) == "Ann"
     assert find_subject("Annual report", subjects) is None
     assert find_subject("Who is Bob?", subjects) is None
+
+
+def test_run_once_returns_none_when_the_lease_runs_out_after_the_last_heartbeat(tmp_path, clock):
+    ledger = MemoryLedger(num_shards=4, active_models=(MODEL,), clock=clock)
+    ledger.insert_fact("Ada", "born in", "London")
+
+    def slow_save(*args, **kwargs):
+        result = fake_train_shard(*args, **kwargs)
+        clock.advance(61)  # the lease runs out during the final save
+        return result
+
+    assert run_once(ledger, "w", train=slow_save, root=tmp_path) is None
+    [job] = ledger.jobs()
+    assert (job.state, job.error) == (JobState.PENDING, "lease expired")
+
+
+def test_run_once_raises_the_training_error_even_after_the_lease_ran_out(tmp_path, clock):
+    ledger = MemoryLedger(num_shards=4, active_models=(MODEL,), clock=clock)
+    ledger.insert_fact("Ada", "born in", "London")
+
+    def crash(*args, **kwargs):
+        clock.advance(61)
+        raise RuntimeError("out of memory")
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        run_once(ledger, "w", train=crash, root=tmp_path)
+    [job] = ledger.jobs()
+    assert job.state is JobState.PENDING

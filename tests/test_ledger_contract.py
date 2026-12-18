@@ -130,7 +130,7 @@ def test_a_recorded_version_waits_for_the_swap_and_the_next_build_starts_from_it
     assert (job.kind, job.base_version, job.target_version, job.attempts) == (JobKind.WARM, None, 1, 1)
     assert ledger.facts_as_of(job.started_at, shard_id=1) == [f]
 
-    result = ledger.record_version(job.id, "w")
+    result = ledger.record_version(job)
     assert result.accepted and result.version == 1
     state = ledger.shard_state("model-a", 1)
     assert (state.live_version, state.ready_version, state.pending) == (None, 1, None)
@@ -152,7 +152,7 @@ def test_a_recorded_version_waits_for_the_swap_and_the_next_build_starts_from_it
 def test_a_delete_drops_a_version_that_is_not_live_yet(ledger):
     f = ledger.insert_fact(subject_in(0), "r", "o")
     job = claim(ledger)
-    assert ledger.record_version(job.id, "w").accepted
+    assert ledger.record_version(job).accepted
     ledger.delete_fact(f.id)
     state = ledger.shard_state("model-a", 0)
     assert state.ready_version is None and state.quarantined
@@ -167,7 +167,7 @@ def test_a_delete_during_a_warm_build_discards_it_and_only_a_cold_rebuild_lifts_
     warm = claim(ledger)
     ledger.delete_fact(gone.id)
 
-    result = ledger.record_version(warm.id, "w")
+    result = ledger.record_version(warm)
     assert not result.accepted and "deleted" in result.reason
     assert ledger.jobs(base_model="model-a", state=JobState.DISCARDED)[0].id == warm.id
     assert ledger.versions("model-a", 3) == []
@@ -177,7 +177,7 @@ def test_a_delete_during_a_warm_build_discards_it_and_only_a_cold_rebuild_lifts_
     cold = claim(ledger)
     assert (cold.kind, cold.base_version, cold.target_version) == (JobKind.COLD, None, 2)
     assert ledger.facts_as_of(cold.started_at, shard_id=3) == [keep]
-    assert ledger.record_version(cold.id, "w").accepted
+    assert ledger.record_version(cold).accepted
     assert ledger.shard_state("model-a", 3).quarantined  # until the clean version is swapped in
     assert ledger.swap_in("model-a", 3, 2)
     state = ledger.shard_state("model-a", 3)
@@ -191,9 +191,9 @@ def test_a_cold_rebuild_that_started_before_a_later_delete_is_discarded(ledger):
     ledger.delete_fact(a.id)
     first = claim(ledger)
     ledger.delete_fact(b.id)
-    assert not ledger.record_version(first.id, "w").accepted
+    assert not ledger.record_version(first).accepted
     second = claim(ledger)
-    assert second.kind is JobKind.COLD and ledger.record_version(second.id, "w").accepted
+    assert second.kind is JobKind.COLD and ledger.record_version(second).accepted
     assert ledger.swap_in("model-a", 2, second.target_version)
     assert not ledger.shard_state("model-a", 2).quarantined
 
@@ -202,18 +202,18 @@ def test_renewing_keeps_the_lease(ledger, clock):
     ledger.insert_fact(subject_in(1), "r", "o")
     job = claim(ledger, lease_s=10)
     clock.advance(8)
-    assert ledger.renew_lease(job.id, "w", lease_s=10)
+    assert ledger.renew_lease(job, lease_s=10)
     clock.advance(8)
-    assert ledger.record_version(job.id, "w").accepted
+    assert ledger.record_version(job).accepted
 
 
 def test_an_expired_lease_is_lost_and_the_job_retried_until_max_attempts(ledger, clock):
     ledger.insert_fact(subject_in(1), "r", "o")
     job = claim(ledger, "w1", lease_s=10)
     clock.advance(11)
-    assert not ledger.renew_lease(job.id, "w1")
+    assert not ledger.renew_lease(job)
     with pytest.raises(LeaseLost):
-        ledger.record_version(job.id, "w1")
+        ledger.record_version(job)
 
     again = claim(ledger, "w2", lease_s=10)
     assert (again.id, again.worker_id, again.attempts, again.target_version) == (job.id, "w2", 2, 2)
@@ -226,15 +226,15 @@ def test_an_expired_lease_is_lost_and_the_job_retried_until_max_attempts(ledger,
 def test_fail_job_requeues_then_gives_up(ledger):
     ledger.insert_fact(subject_in(1), "r", "o")
     job = claim(ledger)
-    ledger.fail_job(job.id, "w", "out of memory")
+    ledger.fail_job(job, "out of memory")
     [requeued] = ledger.jobs(base_model="model-a", state=JobState.PENDING)
     assert (requeued.id, requeued.error) == (job.id, "out of memory")
 
     job = claim(ledger)
-    ledger.fail_job(job.id, "w", "out of memory again")
+    ledger.fail_job(job, "out of memory again")
     assert ledger.jobs(base_model="model-a", state=JobState.FAILED)[0].id == job.id
     with pytest.raises(LeaseLost):
-        ledger.fail_job(job.id, "w", "late")
+        ledger.fail_job(job, "late")
 
 
 def test_unknown_models_and_shards_are_rejected(ledger):
@@ -255,7 +255,7 @@ def test_a_delete_drops_every_ready_version_cold_or_warm_for_every_model(ledger)
     ledger.delete_fact(first.id)
     for model in MODELS:  # each model's clean cold rebuild is recorded but not swapped in
         cold = ledger.claim_job("w", base_model=model)
-        assert cold.kind is JobKind.COLD and ledger.record_version(cold.id, "w").accepted
+        assert cold.kind is JobKind.COLD and ledger.record_version(cold).accepted
         assert ledger.shard_state(model, 0).ready_version == cold.target_version
 
     ledger.delete_fact(second.id)  # both rebuilds were trained on the fact deleted now
@@ -264,3 +264,20 @@ def test_a_delete_drops_every_ready_version_cold_or_warm_for_every_model(ledger)
         assert state.ready_version is None and state.quarantined
         assert not ledger.swap_in(model, 0, 1)
     assert len(ledger.jobs(state=JobState.DISCARDED)) == 2
+
+
+def test_a_stale_attempt_loses_its_lease_even_under_the_same_worker_id(ledger, clock):
+    ledger.insert_fact(subject_in(1), "r", "o")
+    old = claim(ledger, "w", lease_s=10)
+    clock.advance(11)
+    new = claim(ledger, "w", lease_s=10)  # say, the same trainer restarted after hanging
+    assert (new.id, new.attempts) == (old.id, 2)
+
+    assert not ledger.renew_lease(old)
+    with pytest.raises(LeaseLost):
+        ledger.record_version(old)
+    with pytest.raises(LeaseLost):
+        ledger.fail_job(old, "late")
+    assert ledger.renew_lease(new)
+    result = ledger.record_version(new)
+    assert result.accepted and result.version == new.target_version == 2

@@ -216,21 +216,23 @@ class MemoryLedger:
             self._jobs[job.id] = job
             return job
 
-    def renew_lease(self, job_id: int, worker_id: str, *, lease_s: float = 60.0) -> bool:
+    def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
         with self._lock:
             t = self._tick()
             self._expire_leases(t)
-            job = self._jobs.get(job_id)
-            if job is None or job.state is not JobState.RUNNING or job.worker_id != worker_id:
+            try:
+                held = self._held(job)
+            except LeaseLost:
                 return False
-            self._jobs[job_id] = replace(job, lease_expires_at=t + lease_s)
+            self._jobs[job.id] = replace(held, lease_expires_at=t + lease_s)
             return True
 
-    def record_version(self, job_id: int, worker_id: str) -> RecordResult:
+    def record_version(self, job: Job) -> RecordResult:
         with self._lock:
             t = self._tick()
             self._expire_leases(t)
-            job = self._held(job_id, worker_id)
+            job = self._held(job)
+            job_id = job.id
             assert job.started_at is not None and job.target_version is not None
             shard = self._shards[job.base_model, job.shard_id]
             if shard.last_delete_at is not None and job.started_at <= shard.last_delete_at:
@@ -264,11 +266,11 @@ class MemoryLedger:
             )
             return RecordResult(job_id, job.target_version, accepted=True)
 
-    def fail_job(self, job_id: int, worker_id: str, error: str) -> None:
+    def fail_job(self, job: Job, error: str) -> None:
         with self._lock:
             t = self._tick()
             self._expire_leases(t)
-            self._retry(self._held(job_id, worker_id), t, error)
+            self._retry(self._held(job), t, error)
 
     def jobs(self, *, base_model: str | None = None, state: JobState | None = None) -> list[Job]:
         state = None if state is None else JobState(state)
@@ -385,10 +387,19 @@ class MemoryLedger:
                 error=error,
             )
 
-    def _held(self, job_id: int, worker_id: str) -> Job:
-        job = self._jobs.get(job_id)
-        if job is None or job.state is not JobState.RUNNING or job.worker_id != worker_id:
-            raise LeaseLost(f"job {job_id} is not running under worker {worker_id!r}")
+    def _held(self, claimed: Job) -> Job:
+        """The job as stored, if the attempt `claimed` came from still holds the lease."""
+        job = self._jobs.get(claimed.id)
+        if (
+            job is None
+            or job.state is not JobState.RUNNING
+            or job.worker_id != claimed.worker_id
+            or job.attempts != claimed.attempts
+        ):
+            raise LeaseLost(
+                f"attempt {claimed.attempts} of job {claimed.id} by worker {claimed.worker_id!r} "
+                "no longer holds the lease"
+            )
         return job
 
 
