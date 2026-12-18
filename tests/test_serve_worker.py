@@ -108,29 +108,6 @@ def ask(gen, shard, question=QUESTIONS[0]):
     return gen.generate(student_messages(question), base_model=SLUG, shard=shard, max_new_tokens=NEW_TOKENS)
 
 
-class Pause:
-    """Stops chosen threads inside their second forward pass (the first decode step)
-    until released, so another thread can act while their answers are half written."""
-
-    def __init__(self, model) -> None:
-        self.reached: dict[str, threading.Event] = {}
-        self.release: dict[str, threading.Event] = {}
-        self.calls: dict[str, int] = {}
-        model.lm_head.register_forward_hook(self._hook)
-
-    def thread(self, name, target):
-        self.reached[name], self.release[name] = threading.Event(), threading.Event()
-        return threading.Thread(target=target, name=name)
-
-    def _hook(self, module, args, output):
-        name = threading.current_thread().name
-        if name in self.release:
-            self.calls[name] = self.calls.get(name, 0) + 1
-            if self.calls[name] == 2:
-                self.reached[name].set()
-                assert self.release[name].wait(TIMEOUT)
-
-
 def test_the_worker_wraps_exactly_the_layers_peft_adapts(root, shapes):
     slots = worker(root).base(SLUG).slots
     assert {f"base_model.model.{s.path}.lora_{part}.weight" for s in slots for part in "AB"} == set(shapes)
@@ -227,7 +204,7 @@ def test_each_base_model_loads_once_even_when_threads_race(root):
 
 def test_an_answer_in_flight_finishes_on_its_version(root, expected):
     gen = worker(root, cache_size=1)
-    pause = Pause(gen.base(SLUG).model)
+    pause = tiny_lm.Pause(gen.base(SLUG).model)
     old, new = S0, S0_V2
     got = {}
     t = pause.thread("old", lambda: got.update(old=ask(gen, old)))
@@ -244,7 +221,7 @@ def test_an_answer_in_flight_finishes_on_its_version(root, expected):
 
 def test_concurrent_answers_on_different_shards_never_mix(root, expected):
     gen = worker(root)
-    pause = Pause(gen.base(SLUG).model)
+    pause = tiny_lm.Pause(gen.base(SLUG).model)
     got = {}
     first = pause.thread("first", lambda: got.update(first=ask(gen, S0)))
     second = pause.thread("second", lambda: got.update(second=ask(gen, S1, QUESTIONS[1])))
