@@ -131,6 +131,21 @@ def test_an_update_takes_the_new_object_the_dataset_offers():
     assert updates[:4] == ["Croatia", facts[0].object, "Croatia", facts[0].object]
 
 
+def test_updates_skip_facts_with_no_other_value_to_take():
+    # As in TOFU, where a question is its own relation and only some have perturbed answers.
+    lonely = [fact(i, relation=f"only Person {i} has this") for i in range(50)]
+    facts = [*lonely, *FACTS[50:]]
+    w = workload("A", facts)
+    kinds = Counter(type(op) for op in w.ops)
+    assert abs(kinds[Update] / 4000 - 0.5) <= 0.02
+    updated = {op.subject for op in w.ops if isinstance(op, Update)}
+    asked = {op.subject for op in w.ops if isinstance(op, Ask)}
+    assert updated and not updated & {f.subject for f in lonely}
+    assert asked & {f.subject for f in lonely}
+    with pytest.raises(ValueError, match="no loaded fact has another value"):
+        workload("B", lonely)
+
+
 def test_asks_cycle_through_each_facts_held_out_questions():
     asks = [op.question for op in workload("C", per_fact=2).ops if op.subject == "Person 7"]
     assert len(asks) >= 4
@@ -138,9 +153,7 @@ def test_asks_cycle_through_each_facts_held_out_questions():
 
 
 def test_a_workload_refuses_what_it_could_not_run():
-    lonely = [fact(0, relation="only one has this"), *FACTS[1:]]
-    with pytest.raises(ValueError, match="no other value"):
-        workload("A", lonely)
+    lonely = [fact(0, relation="only one has this")]
     assert workload("C", lonely).ops  # asks only: nothing to update
     with pytest.raises(ValueError, match="share a subject"):
         workload("C", [*FACTS, FACTS[0]])

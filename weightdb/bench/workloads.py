@@ -16,8 +16,10 @@ facts by when they were loaded or inserted, the newest first.
 
 An ask carries a held-out question from build_examples(split="eval") and the fact's true
 subject and relation. An update sets a new object: one the dataset offers for the fact
-(BenchFact.new_objects) or, without those, another fact's object for the same relation.
-Deletes are an operation for the forget experiments; A to D have none.
+(BenchFact.new_objects) or, without those, another fact's object for the same relation. A
+fact with neither is never updated: an update that picks it draws again, so updates keep the
+same skew over the facts that can take one. Deletes are an operation for the forget
+experiments; A to D have none.
 
 Numbers come only from random.Random.random(), whose sequence for a seed Python keeps the
 same across versions, so a seed gives the same workload everywhere.
@@ -128,8 +130,8 @@ def make_workload(
     """A workload that loads `facts`, then runs `num_ops` operations. Inserts take the
     facts of `inserts` in order. Asks about a fact cycle through its `per_fact` questions.
 
-    ValueError if two facts share a subject and relation, if an update would find no other
-    value for its fact, or if the inserts run out.
+    ValueError if two facts share a subject and relation, if the workload updates but no
+    loaded fact has another value to take, or if the inserts run out.
     """
     everything = (*facts, *inserts)
     keys = [(normalize_subject(f.subject), normalize_subject(f.relation)) for f in everything]
@@ -138,12 +140,8 @@ def make_workload(
     if not facts:
         raise ValueError("a workload needs facts to load")
     values = _update_values(everything) if spec.update else []
-    stuck = [f for f, (pool, _) in zip(everything, values) if len(pool) < 2]
-    if stuck:
-        raise ValueError(
-            f"{len(stuck)} facts have no other value to update to, "
-            f"such as {stuck[0].subject!r} / {stuck[0].relation!r}"
-        )
+    if spec.update and all(len(pool) < 2 for pool, _ in values[: len(facts)]):
+        raise ValueError(f"workload {spec.name} updates, but no loaded fact has another value to take")
     asks = _questions(everything, questions, per_fact, seed)
 
     rng = random.Random(seed)
@@ -152,6 +150,11 @@ def make_workload(
     current = [start for _, start in values]
     asked = [0] * len(everything)
     live = len(facts)  # everything[:live] is loaded or inserted, oldest first
+
+    def pick() -> int:
+        rank = zipf.rank(live, rng.random())
+        return live - 1 - rank if spec.access is Access.LATEST else scramble[rank]
+
     ops: list[Op] = []
     for _ in range(num_ops):
         u = rng.random()
@@ -162,8 +165,9 @@ def make_workload(
             ops.append(Insert(f.subject, f.relation, f.object))
             live += 1
             continue
-        rank = zipf.rank(live, rng.random())
-        i = live - 1 - rank if spec.access is Access.LATEST else scramble[rank]
+        i = pick()
+        while u >= spec.ask and len(values[i][0]) < 2:  # an update needs another value
+            i = pick()
         f = everything[i]
         if u < spec.ask:
             ops.append(Ask(f.subject, f.relation, asks[i][asked[i] % len(asks[i])]))
