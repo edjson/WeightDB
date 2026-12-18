@@ -16,7 +16,9 @@ class LoraSettings:
     r: int
     alpha: int
     dropout: float
-    target_modules: tuple[str, ...]
+    target_modules: tuple[str, ...] | str
+    """PEFT's two forms: module names, each matching the end of a module's full name, or one
+    regex that must match the whole full name."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +31,8 @@ class ModelConfig:
     dtype: str
     """torch dtype name for the base weights, e.g. "bfloat16"."""
     lora: LoraSettings
+    trust_remote_code: bool = False
+    """Run the modeling code that ships in the Hugging Face repo, at the pinned revision."""
 
 
 def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelConfig:
@@ -39,6 +43,7 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
     if raw.get("slug") != slug:
         raise ValueError(f"{path} says slug = {raw.get('slug')!r}, expected {slug!r}")
     lora = raw["lora"]
+    targets = lora["target_modules"]
     return ModelConfig(
         slug=slug,
         hf_id=raw["hf_id"],
@@ -48,6 +53,7 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
             r=int(lora["r"]),
             alpha=int(lora["alpha"]),
             dropout=float(lora.get("dropout", 0.0)),
-            target_modules=tuple(lora["target_modules"]),
+            target_modules=targets if isinstance(targets, str) else tuple(targets),
         ),
+        trust_remote_code=raw.get("trust_remote_code", False) is True,
     )

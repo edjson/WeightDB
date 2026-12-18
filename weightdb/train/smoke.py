@@ -141,9 +141,10 @@ def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -
     m["config"] = {"hf_id": cfg.hf_id, "revision": cfg.revision, "dtype": cfg.dtype, "lora_r": cfg.lora.r}
 
     with phase("load", device, m) as out:
-        tok = AutoTokenizer.from_pretrained(cfg.hf_id, revision=cfg.revision)
+        source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
+        tok = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
         model = AutoModelForCausalLM.from_pretrained(
-            cfg.hf_id, revision=cfg.revision, dtype=getattr(torch, cfg.dtype)
+            cfg.hf_id, dtype=getattr(torch, cfg.dtype), **source
         ).to(device)
         model.eval()
         out["params_billion"] = round(sum(p.numel() for p in model.parameters()) / 1e9, 3)
@@ -171,11 +172,12 @@ def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -
         out["text"] = tok.decode(gen[0, enc.input_ids.shape[1] :], skip_special_tokens=True)
 
     # LoRA steps on one made-up fact; loss only on the answer tokens.
+    targets = cfg.lora.target_modules
     lora_cfg = LoraConfig(
         r=cfg.lora.r,
         lora_alpha=cfg.lora.alpha,
         lora_dropout=cfg.lora.dropout,
-        target_modules=list(cfg.lora.target_modules),
+        target_modules=targets if isinstance(targets, str) else list(targets),
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora_cfg)
