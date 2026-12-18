@@ -65,8 +65,10 @@ FUNCTION_WORDS = frozenset(
 SHORT_ALIAS = 3
 """An alias with this many letters or fewer counts only if written in capitals, such as "US"
 or "U.S.", and then only where the answer writes it in capitals too, so "tell us" doesn't
-match. Others don't count: the datasets list codes such as "it" for Italy and "he" for
-Hebrew, nicknames such as "Don", and single letters, which ordinary words would match."""
+match. An answer all in capitals can't show that, so there it counts only as the whole answer:
+"IT" matches, "IT IS NOT IN MY NOTES." doesn't. Others don't count: the datasets list codes
+such as "it" for Italy and "he" for Hebrew, nicknames such as "Don", and single letters, which
+ordinary words would match."""
 
 
 class Match(StrEnum):
@@ -141,7 +143,8 @@ class Grader:
             own = words(value)
             others = set().union(*(k for k in known if k != own))
             frames = (question, others, name)
-            scored.append((*self._score(answer_words, own, frames), _TIE_ORDER[v], v, value))
+            score = self._score(answer_words, answer.isupper(), own, frames)
+            scored.append((*score, _TIE_ORDER[v], v, value))
         score, _, _, verdict, matched = max(scored, default=(0.0, 0, 0, None, None))
         if verdict is None or score < self._threshold:
             verdict, matched = (Verdict.NOT_LIVE if live is None else Verdict.WRONG), None
@@ -159,19 +162,22 @@ class Grader:
     def _score(
         self,
         answer: tuple[Sequence[str], Sequence[str]],
+        capitals: bool,
         value: tuple[str, ...],
         frames: Sequence[set[str]],
     ) -> tuple[float, int]:
         """(score, words of the value or alias found) of the answer, as words case folded and as
         written, against the value and its aliases. A sentence value scores only on its fact
-        words: its words outside each of `frames` in turn, while any are left."""
+        words: its words outside each of `frames` in turn, while any are left. `capitals`: the
+        answer is all in capitals (see SHORT_ALIAS)."""
         best = (0.0, 0)
         for ref, folded in [(value, True), *self._aliases.get(value, ())]:
             if not ref:
                 continue
             text = answer[0] if folded else answer[1]
             if self._match is Match.CONTAINS:
-                candidate = (1.0, len(ref)) if _contains(text, ref) else (0.0, 0)
+                found = tuple(text) == ref if capitals and not folded else _contains(text, ref)
+                candidate = (1.0, len(ref)) if found else (0.0, 0)
             else:
                 fact = _fact_words(ref, frames) if folded else ref
                 candidate = (_lcs(fact, text) / len(fact), _lcs(ref, text))

@@ -108,6 +108,10 @@ def test_short_aliases_count_only_as_abbreviations_in_capitals(ledger):
         ("Damiano Cunego", "country of citizenship", "It is France.", Verdict.WRONG),
         ("Damiano Cunego", "country of citizenship", "Italia", Verdict.CORRECT),
         ("Damiano Cunego", "country of citizenship", "He rides for IT.", Verdict.CORRECT),
+        # In an answer all in capitals, capitals don't mark an abbreviation: only the alias alone counts.
+        ("Damiano Cunego", "country of citizenship", "IT IS NOT IN MY NOTES.", Verdict.WRONG),
+        ("Damiano Cunego", "country of citizenship", "IT", Verdict.CORRECT),
+        ("Damiano Cunego", "country of citizenship", "ITALIA", Verdict.CORRECT),
         ("Harald Fairhair", "country of citizenship", "I have no idea.", Verdict.WRONG),
         ("Yohan Cabaye", "position played", "I'm not sure.", Verdict.WRONG),
         ("Tony Soprano", "occupation", "I don't know.", Verdict.WRONG),
@@ -116,6 +120,7 @@ def test_short_aliases_count_only_as_abbreviations_in_capitals(ledger):
         ("Israel", "official language", "Ivrit", Verdict.CORRECT),
         ("Ellie Kemper", "country of citizenship", "Tell us more.", Verdict.WRONG),
         ("Ellie Kemper", "country of citizenship", "She is from the US.", Verdict.CORRECT),
+        ("Ellie Kemper", "country of citizenship", "U.S.", Verdict.CORRECT),
     ]
     for subject, relation, answer, verdict in cases:
         assert grade(t, subject, relation, answer).verdict is verdict, answer
