@@ -39,6 +39,9 @@ class ModelConfig:
     lora: LoraSettings
     trust_remote_code: bool = False
     """Run the modeling code that ships in the Hugging Face repo, at the pinned revision."""
+    attn_implementation: str | None = None
+    """Attention code to load the model with, as transformers names it ("eager", "sdpa").
+    None lets transformers choose."""
 
 
 def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelConfig:
@@ -62,6 +65,7 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
             target_modules=targets if isinstance(targets, str) else tuple(targets),
         ),
         trust_remote_code=raw.get("trust_remote_code", False) is True,
+        attn_implementation=raw.get("attn_implementation"),
     )
 
 
@@ -81,7 +85,9 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
     source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
     tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
-    model = AutoModelForCausalLM.from_pretrained(cfg.hf_id, dtype=getattr(torch, cfg.dtype), **source)
+    model = AutoModelForCausalLM.from_pretrained(
+        cfg.hf_id, dtype=getattr(torch, cfg.dtype), attn_implementation=cfg.attn_implementation, **source
+    )
     params = inspect.signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:
         # Code written for transformers 5.12 takes the cache as past_key_values. generate() now
