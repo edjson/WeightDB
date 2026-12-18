@@ -270,3 +270,32 @@ def test_a_failing_shard_does_not_hold_up_the_others(root, shapes):
     assert swaps[1:] == [Swap(good, Outcome.SWAPPED), Swap(first[1], Outcome.RELEASED)]
     assert (live(ledger, 0), live(ledger, 1)) == (1, 2)
     assert set(cached(gen)) == {first[0], good}
+
+
+def test_a_version_that_failed_to_preload_is_tried_again_at_each_poll(ledger, gen, root, shapes):
+    watcher = SwapWatcher(ledger, gen)
+    v1 = new_version(ledger, root, shapes)
+    watcher.step()
+    v2 = new_version(ledger, root, shapes, write=False)
+    [swap] = watcher.step()
+    assert (swap.ref, swap.outcome) == (v2, Outcome.SKIPPED)
+    # The file lands after the first poll that saw the version.
+    write_random_shard(tiny_lm.CONFIG, shapes, 0, v2.version, root, b_std=B_STD)
+    assert watcher.step() == [Swap(v2, Outcome.SWAPPED), Swap(v1, Outcome.RELEASED)]
+    assert (live(ledger), cached(gen), watcher.skipped) == (v2.version, [v2], {})
+
+
+def test_a_base_model_that_fails_to_load_is_not_blamed_on_the_shard(ledger, root, shapes):
+    fail = [OSError("the model hub is unreachable")]
+
+    def load_base(slug, device):
+        if fail:
+            raise fail.pop()
+        return tiny_lm.load(slug, device)
+
+    gen = LoraGenerator(root=root, cache_size=8, device="cpu", load_base=load_base)
+    watcher = SwapWatcher(ledger, gen)
+    v1 = new_version(ledger, root, shapes)
+    assert watcher.step() == []
+    assert (live(ledger), watcher.skipped) == (None, {})
+    assert watcher.step() == [Swap(v1, Outcome.SWAPPED)]

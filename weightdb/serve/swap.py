@@ -8,8 +8,11 @@ for one, and an answer already running on one holds its own reference, so it
 finishes on that version. Its memory is freed when the last such answer returns.
 
 A ready version that fails to preload (its file is missing or unreadable, or the device is
-out of memory) is skipped once and for all: the shard keeps answering on its live version,
-`skipped` says why, and the other shards carry on.
+out of memory) is skipped for this step: the shard keeps answering on its live version,
+`skipped` says why, and the other shards carry on. Every step tries it again, so a file
+that lands late or a passing error ends with the version live, as it would after a restart.
+A base model that fails to load is not blamed on its shards: the step leaves that model
+alone and tries again at the next poll.
 
 A step converges on the same end state however often it runs and wherever an earlier one
 stopped. Preloading a cached version and releasing an uncached one do nothing, and
@@ -40,7 +43,7 @@ class Outcome(StrEnum):
     DROPPED = "dropped"
     """Preloaded, but swap_in refused it: a newer version replaced it or a delete dropped it."""
     SKIPPED = "skipped"
-    """It failed to preload. The live version keeps answering."""
+    """It failed to preload, for a new reason. The live version keeps answering."""
     RELEASED = "released"
     """Left the cache: it is not live."""
 
@@ -65,7 +68,7 @@ class SwapWatcher:
 
     @property
     def skipped(self) -> dict[ShardRef, str]:
-        """Ready versions this watcher will not swap in, and why."""
+        """Ready versions whose last preload failed, and why. Each step tries them again."""
         with self._step_lock:
             return dict(self._skipped)
 
@@ -75,6 +78,11 @@ class SwapWatcher:
         with self._step_lock:
             done: list[Swap] = []
             for model in self._ledger.active_models:
+                try:
+                    self._worker.base(model)
+                except Exception:
+                    log.exception("loading base model %s failed; trying again at the next poll", model)
+                    continue
                 for state in self._ledger.shard_states(model):
                     if state.ready_version is not None:
                         swap = self._swap_in(ShardRef(model, state.shard_id, state.ready_version))
@@ -107,15 +115,16 @@ class SwapWatcher:
             self._stop.wait(self.interval_s)
 
     def _swap_in(self, ref: ShardRef) -> Swap | None:
-        if ref in self._skipped:
-            return None
         try:
             self._worker.preload(ref)
         except Exception as e:
             reason = f"{type(e).__name__}: {e}"
+            if self._skipped.get(ref) == reason:
+                return None
             self._skipped[ref] = reason
             log.warning("skipping %s: %s", ref, reason)
             return Swap(ref, Outcome.SKIPPED, reason)
+        self._skipped.pop(ref, None)
         if self._ledger.swap_in(ref.base_model, ref.shard_id, ref.version):
             log.info("swapped in %s", ref)
             return Swap(ref, Outcome.SWAPPED)
