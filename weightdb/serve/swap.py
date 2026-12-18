@@ -7,8 +7,9 @@ releases from the cache every version of the model that is not live. No new ques
 for one, and an answer already running on one holds its own reference, so it
 finishes on that version. Its memory is freed when the last such answer returns.
 
-A ready version whose file is missing or unreadable is skipped once and for all: the shard
-keeps answering on its live version, and `skipped` says why.
+A ready version that fails to preload (its file is missing or unreadable, or the device is
+out of memory) is skipped once and for all: the shard keeps answering on its live version,
+`skipped` says why, and the other shards carry on.
 
 A step converges on the same end state however often it runs and wherever an earlier one
 stopped. Preloading a cached version and releasing an uncached one do nothing, and
@@ -26,16 +27,11 @@ import threading
 from dataclasses import dataclass
 from enum import StrEnum
 
-from safetensors import SafetensorError
-
 from weightdb.ledger import Ledger
 from weightdb.serve import ShardRef
 from weightdb.serve.worker import LoraGenerator
 
 log = logging.getLogger(__name__)
-
-UNREADABLE = (OSError, ValueError, SafetensorError)
-"""What loading a missing, truncated, corrupt or mismatched shard file raises."""
 
 
 class Outcome(StrEnum):
@@ -44,7 +40,7 @@ class Outcome(StrEnum):
     DROPPED = "dropped"
     """Preloaded, but swap_in refused it: a newer version replaced it or a delete dropped it."""
     SKIPPED = "skipped"
-    """Its file is missing or unreadable. The live version keeps answering."""
+    """It failed to preload. The live version keeps answering."""
     RELEASED = "released"
     """Left the cache: it is not live."""
 
@@ -115,7 +111,7 @@ class SwapWatcher:
             return None
         try:
             self._worker.preload(ref)
-        except UNREADABLE as e:
+        except Exception as e:
             reason = f"{type(e).__name__}: {e}"
             self._skipped[ref] = reason
             log.warning("skipping %s: %s", ref, reason)
