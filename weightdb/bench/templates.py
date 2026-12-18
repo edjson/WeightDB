@@ -390,8 +390,12 @@ KINDS: dict[str, Phrasings] = {
 ALIASES: dict[str, str] = {
     "birthplace": "place of birth",
     "religion or worldview": "religion",
+    "languages spoken, written or signed": "language",
+    "language of work or name": "language",
+    "position played on team / speciality": "playing position",
 }
-"""Other labels for a kind in KINDS, such as the Wikidata label MQuAKE uses."""
+"""Labels to read as another label: a kind in KINDS, or plainer words for GENERIC. Covers
+Wikidata labels that MQuAKE-Remastered uses."""
 
 GENERIC = Phrasings(
     train=(

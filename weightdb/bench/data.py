@@ -73,7 +73,7 @@ def questions(fact: Fact, *, split: Split = "train", seed: int = 0) -> tuple[str
     _check_split(split)
     relation = fact.relation.strip()
     whole = _is_whole_question(relation)
-    phrasings = WHOLE_QUESTION if whole else _kind(relation)
+    phrasings, label = (WHOLE_QUESTION, relation) if whole else _kind(relation)
     subject = normalize_subject(fact.subject)
     # A label's templates always name the subject. A framing must not change whether a whole
     # question names it, since a question that leaves the subject out may be asking for it.
@@ -81,7 +81,7 @@ def questions(fact: Fact, *, split: Split = "train", seed: int = 0) -> tuple[str
     fields = {
         "subject": fact.subject,
         "owner": _possessive(fact.subject),
-        "relation": relation,
+        "relation": label,
         "question": relation,
     }
     train = _fill(phrasings.train, fields, subject, named)
@@ -107,9 +107,10 @@ def _is_whole_question(relation: str) -> bool:
     return "?" in relation or relation.endswith(".") or len(relation.split()) > MAX_LABEL_WORDS
 
 
-def _kind(label: str) -> Phrasings:
-    key = normalize_subject(label)
-    return KINDS.get(ALIASES.get(key, key), GENERIC)
+def _kind(relation: str) -> tuple[Phrasings, str]:
+    """The templates for a short label, and the label they read it as."""
+    label = ALIASES.get(normalize_subject(relation), relation)
+    return KINDS.get(normalize_subject(label), GENERIC), label
 
 
 def _reword(question: str) -> str:

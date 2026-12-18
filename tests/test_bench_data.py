@@ -29,7 +29,10 @@ ODD_SUBJECTS = [
     "Charles Dickens", "flag of Japan", "Harvey Peltier, Sr.", "Them!", "AC/DC",
     "John Knatchbull, 7th Baron Brabourne", "Crime as Forgiven by Against Me!",
 ]
-LABELS = [*KINDS, "birthplace", "religion or worldview", "Country of Citizenship", "head of state"]
+LABELS = [
+    *KINDS, "birthplace", "religion or worldview", "Country of Citizenship", "head of state",
+    "position played on team / speciality", "languages spoken, written or signed",
+]
 SPLITS = ["train", "eval"]
 
 
@@ -92,6 +95,13 @@ def test_a_whole_question_that_names_the_subject_keeps_it(split):
     for subject, question in [(TOFU.subject, TOFU.relation), ("What is Life", "What is Life about?")]:
         fact = Fact(4, subject, question, "x", 0, 1.0)
         assert all(find_subject(q, [subject]) == subject for q in questions(fact, split=split))
+
+
+def test_an_awkward_wikidata_label_is_asked_in_plain_words():
+    for label in ["position played on team / speciality", "languages spoken, written or signed"]:
+        fact = Fact(7, "Ty Detmer", label, "x", 0, 1.0)
+        asked = [*questions(fact), *questions(fact, split="eval")]
+        assert not any(label in q for q in asked), asked
 
 
 def test_eval_rewords_a_whole_question_when_it_can():
