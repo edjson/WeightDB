@@ -7,7 +7,7 @@ code that depends on it can already run:
     weightdb.shards      fact -> shard hashing, shard file naming and file format
     weightdb.prompts     prompt formats the trainer and the inference worker must share
     weightdb.models      per-model settings in configs/models/<slug>.toml
-    weightdb.ledger      Ledger protocol, the source of truth  (stub: ledger.memory.MemoryLedger)
+    weightdb.ledger      Ledger protocol, the source of truth: ledger.sqlite  (in memory: ledger.memory)
     weightdb.router      question -> subject -> shard id, plus the oracle route
     weightdb.api         HTTP JSON shapes (api.schemas) and the read path answer() (api.read)
     weightdb.train       train_shard() and the trainer worker  (stub: train.fake.fake_train_shard)

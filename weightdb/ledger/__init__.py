@@ -1,8 +1,8 @@
 """The ledger: every fact, every shard version, shard state and the job queue.
 
-It is the source of truth; everything else can be rebuilt from it. v0 is SQLite in WAL mode.
-ledger.memory.MemoryLedger is the in-memory stub with the same behavior, and
-tests/test_ledger_contract.py pins that behavior for every implementation.
+It is the source of truth; everything else can be rebuilt from it. v0 is SQLite in WAL mode:
+ledger.sqlite.SQLiteLedger. ledger.memory.MemoryLedger is the in-memory stub with the same
+behavior, and tests/test_ledger_contract.py pins that behavior for every implementation.
 
 Rules every implementation keeps:
 

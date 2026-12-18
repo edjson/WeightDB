@@ -1,9 +1,12 @@
-"""Behavior every Ledger implementation must have. Add the SQLite ledger to LEDGERS."""
+"""Behavior every Ledger implementation must have. Each one in LEDGERS runs every test."""
+
+from collections.abc import Iterator
 
 import pytest
 
 from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Ledger
 from weightdb.ledger.memory import MemoryLedger
+from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.shards import shard_for
 from weightdb.types import JobKind, JobState
 
@@ -14,12 +17,18 @@ LEDGERS = {
     "memory": lambda clock, tmp_path: MemoryLedger(
         num_shards=NUM_SHARDS, active_models=MODELS, clock=clock, max_attempts=2
     ),
+    "sqlite": lambda clock, tmp_path: SQLiteLedger(
+        tmp_path / "ledger.db", num_shards=NUM_SHARDS, active_models=MODELS, clock=clock, max_attempts=2
+    ),
 }
 
 
 @pytest.fixture(params=sorted(LEDGERS))
-def ledger(request, clock, tmp_path) -> Ledger:
-    return LEDGERS[request.param](clock, tmp_path)
+def ledger(request, clock, tmp_path) -> Iterator[Ledger]:
+    ledger = LEDGERS[request.param](clock, tmp_path)
+    yield ledger
+    if hasattr(ledger, "close"):
+        ledger.close()
 
 
 def subject_in(shard_id: int, tag: str = "") -> str:
