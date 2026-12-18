@@ -88,6 +88,27 @@ def test_every_short_label_question_names_its_subject(split):
 
 
 @pytest.mark.parametrize("split", SPLITS)
+def test_template_words_name_no_other_subject_from_the_same_dataset(split):
+    # Real PopQA and MQuAKE-Remastered rows, and other subjects of the same dataset. The
+    # router takes the longest subject a question names.
+    others = [
+        "For a Living", "The Script", "Made", "The Music", "Music", "For All We Know",
+        "On My Way", "Can", "Was", "Connected", "Faith", "With", "Game", "Play", "center",
+    ]
+    rows = [
+        ("Billy Joel", "occupation"), ("Q", "screenwriter"), ("Havoc", "screenwriter"),
+        ("E", "composer"), ("Go", "composer"), ("All We Know", "composer"), ("D", "producer"),
+        ("My Way", "producer"), ("F", "author"), ("Loa", "religion"), ("Paul", "religion"),
+        ("Fly", "sport"), ("Italy", "capital"),
+    ]
+    for subject, label in rows:
+        known = [subject, *others]
+        assert find_subject(f"What is the {label} of {subject}?", known) == subject
+        for q in questions(Fact(11, subject, label, "x", 0, 1.0), split=split):
+            assert find_subject(q, known) == subject, q
+
+
+@pytest.mark.parametrize("split", SPLITS)
 def test_a_whole_question_without_the_subject_never_gains_it(split):
     # "Thanks" is the answer here, and one framing ends with "Thanks.": it must be dropped.
     for subject in ["Jaime Vasquez", "Thanks"]:

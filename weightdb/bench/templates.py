@@ -8,7 +8,8 @@ Each kind has a train pool and an eval pool that share no template. Placeholders
     {question}  a whole question (WHOLE_QUESTION only); eval templates get it reworded
 
 A template never starts with a placeholder, so a subject such as "flag of Japan" never
-has to start a sentence.
+has to start a sentence. Its other words must not be bench subjects ("Can", "The Music"):
+the router takes the longest subject a question names, and would pick them over a short one.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ KINDS: dict[str, Phrasings] = {
         train=(
             "What is {owner} occupation?",
             "What is the occupation of {subject}?",
-            "What does {subject} do for a living?",
+            "What does {subject} do professionally?",
             "What was {owner} job?",
             "What kind of work does {subject} do?",
             "Name the occupation of {subject}.",
@@ -40,7 +41,7 @@ KINDS: dict[str, Phrasings] = {
         eval=(
             "Which occupation is {subject} known for?",
             "What was {owner} profession?",
-            "Could you tell me what {subject} did for a living?",
+            "Could you tell me what {subject} did professionally?",
             "What job does {subject} have?",
         ),
     ),
@@ -98,7 +99,7 @@ KINDS: dict[str, Phrasings] = {
             "Who is listed as the father of {subject}?",
         ),
         eval=(
-            "Can you name {owner} father?",
+            "Could you name {owner} father?",
             "What was the name of the father of {subject}?",
             "Do you know who {owner} father was?",
             "Which person is the father of {subject}?",
@@ -118,7 +119,7 @@ KINDS: dict[str, Phrasings] = {
             "Who is listed as the mother of {subject}?",
         ),
         eval=(
-            "Can you name {owner} mother?",
+            "Could you name {owner} mother?",
             "What was the name of the mother of {subject}?",
             "Do you know who {owner} mother was?",
             "Which person is the mother of {subject}?",
@@ -146,21 +147,21 @@ KINDS: dict[str, Phrasings] = {
     ),
     "producer": Phrasings(
         train=(
-            "Who was the producer of {subject}?",
+            "Who is listed as the producer of {subject}?",
             "Who produced {subject}?",
             "Who is the producer of {subject}?",
             "Name the producer of {subject}.",
             "Who served as producer of {subject}?",
-            "By whom was {subject} produced?",
+            "Which producer is behind {subject}?",
             "Tell me who produced {subject}.",
             "Who is credited as the producer of {subject}?",
-            "Who was {owner} producer?",
+            "Who is {owner} producer?",
             "Which person produced {subject}?",
         ),
         eval=(
-            "Who was responsible for producing {subject}?",
-            "Can you name the producer of {subject}?",
-            "Who acted as producer on {subject}?",
+            "Who is responsible for producing {subject}?",
+            "Could you name the producer of {subject}?",
+            "Who acted as producer of {subject}?",
             "Do you know who produced {subject}?",
         ),
     ),
@@ -179,7 +180,7 @@ KINDS: dict[str, Phrasings] = {
         ),
         eval=(
             "Who was responsible for directing {subject}?",
-            "Can you name the director of {subject}?",
+            "Could you name the director of {subject}?",
             "Do you know who directed {subject}?",
             "Who helmed {subject}?",
         ),
@@ -199,49 +200,49 @@ KINDS: dict[str, Phrasings] = {
         ),
         eval=(
             "Which administrative area has its capital at {subject}?",
-            "Can you say what {subject} is the capital of?",
+            "Could you say what {subject} is the capital of?",
             "What is the place that {subject} is the capital of?",
             "Do you know what {subject} is the capital of?",
         ),
     ),
     "screenwriter": Phrasings(
         train=(
-            "Who was the screenwriter for {subject}?",
+            "Which screenwriter wrote {subject}?",
             "Who wrote the screenplay for {subject}?",
             "Who is the screenwriter of {subject}?",
             "Name the screenwriter of {subject}.",
-            "Who wrote the script for {subject}?",
-            "By whom was the screenplay of {subject} written?",
+            "Who scripted {subject}?",
+            "Who is listed as the screenwriter of {subject}?",
             "Tell me who wrote the screenplay of {subject}.",
             "Who is credited as the screenwriter of {subject}?",
             "Which writer scripted {subject}?",
-            "Who was {owner} screenwriter?",
+            "Who is {owner} screenwriter?",
         ),
         eval=(
             "Who penned the screenplay of {subject}?",
-            "Can you name the screenwriter of {subject}?",
-            "Do you know who wrote the script of {subject}?",
-            "Whose screenplay was {subject} made from?",
+            "Could you name the screenwriter of {subject}?",
+            "Do you know who wrote the screenplay of {subject}?",
+            "Who is the screenwriter behind {subject}?",
         ),
     ),
     "composer": Phrasings(
         train=(
-            "Who was the composer of {subject}?",
+            "Which composer scored {subject}?",
             "Who composed {subject}?",
-            "Who composed the music for {subject}?",
+            "Who is {owner} composer?",
             "Who is the composer of {subject}?",
             "Name the composer of {subject}.",
-            "By whom was {subject} composed?",
+            "Who is listed as the composer of {subject}?",
             "Tell me who composed {subject}.",
-            "Who wrote the music for {subject}?",
+            "Which composer wrote {subject}?",
             "Who is credited as the composer of {subject}?",
-            "Which composer wrote the music of {subject}?",
+            "Who served as composer of {subject}?",
         ),
         eval=(
-            "Who created the music for {subject}?",
-            "Can you name the composer of {subject}?",
+            "Who is the composer behind {subject}?",
+            "Could you name the composer of {subject}?",
             "Do you know who composed {subject}?",
-            "Whose music was written for {subject}?",
+            "Which composer created {subject}?",
         ),
     ),
     "color": Phrasings(
@@ -259,7 +260,7 @@ KINDS: dict[str, Phrasings] = {
         ),
         eval=(
             "What shade is {subject}?",
-            "Can you tell me what color {subject} is?",
+            "Could you tell me what color {subject} is?",
             "What is the colour of {subject}?",
             "Which colour is linked to {subject}?",
         ),
@@ -267,27 +268,27 @@ KINDS: dict[str, Phrasings] = {
     "religion": Phrasings(
         train=(
             "What is the religion of {subject}?",
-            "What religion is {subject} associated with?",
+            "Which religion is linked to {subject}?",
             "What is {owner} religion?",
-            "Which faith is {subject} affiliated with?",
+            "To which religion does {subject} belong?",
             "Name the religion of {subject}.",
-            "What faith does {subject} belong to?",
+            "Which religious tradition does {subject} belong to?",
             "Tell me the religion of {subject}.",
             "Which religious tradition is {subject} part of?",
-            "What religious tradition is {subject} connected to?",
+            "What is {owner} religious affiliation?",
             "What is the religious affiliation of {subject}?",
         ),
         eval=(
-            "Which religion is {subject} affiliated with?",
-            "What faith is {subject} connected with?",
-            "Can you name the religion of {subject}?",
+            "Which religion is {subject} tied to?",
+            "Which religious tradition includes {subject}?",
+            "Could you name the religion of {subject}?",
             "What religion does {subject} belong to?",
         ),
     ),
     "sport": Phrasings(
         train=(
-            "What sport does {subject} play?",
-            "Which sport is {subject} associated with?",
+            "In which sport is {subject} active?",
+            "Which sport is {subject} linked to?",
             "What is the sport of {subject}?",
             "In which sport does {subject} compete?",
             "Name the sport of {subject}.",
@@ -295,11 +296,11 @@ KINDS: dict[str, Phrasings] = {
             "Tell me which sport {subject} plays.",
             "What is {owner} sport?",
             "Which sport does {subject} take part in?",
-            "What game does {subject} play?",
+            "Which sport is {subject} part of?",
         ),
         eval=(
             "What sport is {subject} involved in?",
-            "Can you name the sport of {subject}?",
+            "Could you name the sport of {subject}?",
             "Which sport does {subject} compete in?",
             "Do you know what sport {subject} plays?",
         ),
@@ -308,9 +309,9 @@ KINDS: dict[str, Phrasings] = {
         train=(
             "Who is the author of {subject}?",
             "Who wrote {subject}?",
-            "Who was the author of {subject}?",
+            "Which author wrote {subject}?",
             "Name the author of {subject}.",
-            "By whom was {subject} written?",
+            "Who is listed as the author of {subject}?",
             "Tell me who wrote {subject}.",
             "Who is credited as the author of {subject}?",
             "Which writer is behind {subject}?",
@@ -319,7 +320,7 @@ KINDS: dict[str, Phrasings] = {
         ),
         eval=(
             "Who is the writer of {subject}?",
-            "Can you name the author of {subject}?",
+            "Could you name the author of {subject}?",
             "Do you know who wrote {subject}?",
             "Who authored {subject}?",
         ),
@@ -338,7 +339,7 @@ KINDS: dict[str, Phrasings] = {
             "What city is {owner} capital?",
         ),
         eval=(
-            "Can you name the capital of {subject}?",
+            "Could you name the capital of {subject}?",
             "What would you say is the capital of {subject}?",
             "Do you know the capital of {subject}?",
             "Which city does {subject} have as its capital?",
@@ -360,7 +361,7 @@ KINDS: dict[str, Phrasings] = {
         ),
         eval=(
             "Who was behind the founding of {subject}?",
-            "Can you name the founder of {subject}?",
+            "Could you name the founder of {subject}?",
             "Do you know who founded {subject}?",
             "Who laid the foundations of {subject}?",
         ),
@@ -380,7 +381,7 @@ KINDS: dict[str, Phrasings] = {
         ),
         eval=(
             "Where did {subject} receive their education?",
-            "Can you name the school where {subject} studied?",
+            "Could you name the school where {subject} studied?",
             "Do you know where {subject} went to school?",
             "Which institution did {subject} attend?",
         ),
@@ -405,7 +406,7 @@ GENERIC = Phrasings(
         "Name the {relation} of {subject}.",
         "What is {owner} {relation}?",
         "Do you know the {relation} of {subject}?",
-        "Can you tell me the {relation} of {subject}?",
+        "Could you tell me the {relation} of {subject}?",
         "Give the {relation} of {subject}.",
         "Regarding {subject}, what is the {relation}?",
         "Identify the {relation} of {subject}.",
