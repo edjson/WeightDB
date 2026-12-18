@@ -19,7 +19,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from weightdb.bench.templates import ALIASES, GENERIC, KINDS, WHOLE_QUESTION, Phrasings
+from weightdb.bench.templates import ALIASES, GENERIC, KINDS, REWORDINGS, WHOLE_QUESTION, Phrasings
 from weightdb.shards import normalize_subject
 from weightdb.types import Fact
 
@@ -63,10 +63,12 @@ def build_examples(
 
 def questions(fact: Fact, *, split: Split = "train", seed: int = 0) -> tuple[str, ...]:
     """Every distinct question asked about `fact` in `split`, in the order `seed` picks for
-    this fact."""
+    this fact.
+
+    Eval questions come only from eval templates, and none of them is also a train question
+    about the same fact, compared after normalize_subject. ValueError if that leaves none.
+    """
     _check_split(split)
-    if split == "eval":
-        raise NotImplementedError("held-out eval questions are not built yet")
     relation = fact.relation.strip()
     whole = _is_whole_question(relation)
     phrasings = WHOLE_QUESTION if whole else _kind(relation)
@@ -78,7 +80,17 @@ def questions(fact: Fact, *, split: Split = "train", seed: int = 0) -> tuple[str
         "relation": relation,
         "question": relation,
     }
-    pool = list(_fill(phrasings.train, fields, names, must_name).values())
+    train = _fill(phrasings.train, fields, names, must_name)
+    if split == "train":
+        pool = list(train.values())
+    else:
+        reworded = _reword(relation)
+        if whole and names(normalize_subject(reworded)) == must_name:
+            fields["question"] = reworded
+        held_out = _fill(phrasings.eval, fields, names, must_name)
+        pool = [q for key, q in held_out.items() if key not in train]
+        if not pool:
+            raise ValueError(f"every eval question about fact {fact.id} is also a train question")
     return tuple(pool[i] for i in _order(seed, split, fact.id, len(pool)))
 
 
@@ -94,6 +106,13 @@ def _is_whole_question(relation: str) -> bool:
 def _kind(label: str) -> Phrasings:
     key = normalize_subject(label)
     return KINDS.get(ALIASES.get(key, key), GENERIC)
+
+
+def _reword(question: str) -> str:
+    for opener, replacement in REWORDINGS:
+        if question.startswith(opener):
+            return replacement + question[len(opener) :]
+    return question
 
 
 def _possessive(subject: str) -> str:

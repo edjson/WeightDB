@@ -5,9 +5,11 @@ from pathlib import Path
 
 import pytest
 
+from weightdb.bench import data
 from weightdb.bench.data import build_examples, questions
-from weightdb.bench.templates import KINDS
+from weightdb.bench.templates import KINDS, Phrasings
 from weightdb.router import find_subject
+from weightdb.shards import normalize_subject
 from weightdb.types import Fact
 
 TOFU = Fact(
@@ -15,11 +17,20 @@ TOFU = Fact(
     "French literature", 1, 2.0,
 )
 FACTS = [Fact(1, "Ada Lovelace", "birthplace", "London", 0, 1.0), TOFU]
+TOFU_STYLE = [
+    Fact(i, "Jaime Vasquez", q, "x", 0, 1.0)
+    for i, q in enumerate([
+        "Who is this celebrated author from Santiago, Chile?",
+        "Can you tell us about the books Jaime Vasquez writes?",
+        "Please name one short story collection by Jaime Vasquez.",
+    ])
+]
 ODD_SUBJECTS = [
     "Charles Dickens", "flag of Japan", "Harvey Peltier, Sr.", "Them!", "AC/DC",
     "John Knatchbull, 7th Baron Brabourne", "Crime as Forgiven by Against Me!",
 ]
 LABELS = [*KINDS, "birthplace", "religion or worldview", "Country of Citizenship", "head of state"]
+SPLITS = ["train", "eval"]
 
 
 def label_facts(subjects=ODD_SUBJECTS, labels=LABELS):
@@ -45,30 +56,47 @@ def test_per_fact_gives_that_many_distinct_questions_per_fact_in_fact_order():
         assert len(set(asked)) == 5
 
 
-def test_train_pools_are_at_least_ten_questions_deep():
-    for fact in [*label_facts(["Ada Lovelace"]), TOFU]:
-        assert len(questions(fact)) >= 10, fact.relation
+def test_pools_are_ten_train_and_three_eval_questions_deep():
+    for fact in [*label_facts(["Ada Lovelace"]), TOFU, *TOFU_STYLE]:
+        assert len(questions(fact, split="train")) >= 10, fact.relation
+        assert len(questions(fact, split="eval")) >= 3, fact.relation
 
 
-def test_past_the_pool_the_questions_start_again_in_the_same_order():
-    pool = questions(TOFU, seed=3)
-    asked = [e.question for e in build_examples([TOFU], per_fact=2 * len(pool) + 1, seed=3)]
-    assert asked == [*pool, *pool, pool[0]]
+@pytest.mark.parametrize("split", SPLITS)
+def test_past_the_pool_the_questions_start_again_in_the_same_order(split):
+    pool = questions(TOFU, split=split, seed=3)
+    examples = build_examples([TOFU], split=split, per_fact=2 * len(pool) + 1, seed=3)
+    assert [e.question for e in examples] == [*pool, *pool, pool[0]]
 
 
-def test_every_short_label_question_names_its_subject():
+@pytest.mark.parametrize("split", SPLITS)
+def test_every_short_label_question_names_its_subject(split):
     for fact in label_facts():
-        for question in questions(fact):
+        for question in questions(fact, split=split):
             assert find_subject(question, [fact.subject]) == fact.subject, question
 
 
-def test_a_whole_question_without_the_subject_never_gains_it():
+@pytest.mark.parametrize("split", SPLITS)
+def test_a_whole_question_without_the_subject_never_gains_it(split):
     # "Thanks" is the answer here, and one framing ends with "Thanks.": it must be dropped.
     for subject in ["Jaime Vasquez", "Thanks"]:
-        fact = Fact(3, subject, "Who is this celebrated author from Santiago, Chile?", subject, 0, 1.0)
-        asked = questions(fact)
-        assert len(asked) >= 10
+        fact = Fact(3, subject, "Who is this celebrated author from Santiago, Chile?", "x", 0, 1.0)
+        asked = questions(fact, split=split)
+        assert asked
         assert all(find_subject(q, [subject]) is None for q in asked), asked
+
+
+@pytest.mark.parametrize("split", SPLITS)
+def test_a_whole_question_that_names_the_subject_keeps_it(split):
+    # Rewording "What is " would break the second subject, so its eval questions keep the wording.
+    for subject, question in [(TOFU.subject, TOFU.relation), ("What is Life", "What is Life about?")]:
+        fact = Fact(4, subject, question, "x", 0, 1.0)
+        assert all(find_subject(q, [subject]) == subject for q in questions(fact, split=split))
+
+
+def test_eval_rewords_a_whole_question_when_it_can():
+    fact = TOFU_STYLE[1]
+    assert not any(fact.relation in q for q in questions(fact, split="eval"))
 
 
 def test_the_seed_changes_which_questions_come_first():
@@ -78,20 +106,20 @@ def test_the_seed_changes_which_questions_come_first():
     assert sorted(questions(fact, seed=0)) == sorted(questions(fact, seed=1))
 
 
+def dump_examples():
+    facts = [*FACTS, *TOFU_STYLE, *label_facts()]
+    return "\n".join(repr(build_examples(facts, split=s, per_fact=4, seed=5)) for s in SPLITS)
+
+
 def test_the_output_is_the_same_in_other_processes():
-    code = (
-        "from tests.test_bench_data import label_facts, FACTS\n"
-        "from weightdb.bench.data import build_examples\n"
-        "print(repr(build_examples([*FACTS, *label_facts()], per_fact=4, seed=5)))\n"
-    )
     root = Path(__file__).resolve().parents[1]
-    here = repr(build_examples([*FACTS, *label_facts()], per_fact=4, seed=5))
+    code = "from tests.test_bench_data import dump_examples\nprint(dump_examples())"
     for hash_seed in ["1", "2"]:
         env = {**os.environ, "PYTHONHASHSEED": hash_seed, "PYTHONPATH": str(root)}
         run = subprocess.run(
             [sys.executable, "-c", code], env=env, cwd=root, capture_output=True, text=True, check=True
         )
-        assert run.stdout.strip() == here
+        assert run.stdout.strip() == dump_examples()
 
 
 def test_unknown_split_is_rejected():
@@ -107,10 +135,28 @@ def test_per_fact_below_one_is_rejected():
 
 
 def test_eval_questions_never_appear_in_training():
-    try:
-        held_out = build_examples(FACTS, split="eval")
-    except NotImplementedError:
-        pytest.skip("held-out eval questions are not built yet")
+    held_out = build_examples(FACTS, split="eval")
     train = build_examples(FACTS, split="train", per_fact=3)
     assert {e.fact_id for e in held_out} == {f.id for f in FACTS}
     assert not {e.question for e in held_out} & {e.question for e in train}
+
+    for fact in [*label_facts(), TOFU, *TOFU_STYLE]:
+        for seed in range(3):
+            train = {normalize_subject(q) for q in questions(fact, split="train", seed=seed)}
+            held_out = {normalize_subject(q) for q in questions(fact, split="eval", seed=seed)}
+            assert not train & held_out, fact
+
+
+def test_eval_drops_a_phrasing_that_training_also_uses(monkeypatch):
+    fact = Fact(6, "Misery", "author", "Stephen King", 0, 1.0)
+    overlapping = Phrasings(
+        train=("Who wrote {subject}?", "Name the author of {subject}."),
+        eval=("WHO  wrote {subject}?", "Who authored {subject}?"),
+    )
+    monkeypatch.setitem(data.KINDS, "author", overlapping)
+    assert questions(fact, split="eval") == ("Who authored Misery?",)
+
+    same = Phrasings(train=("Who wrote {subject}?",), eval=("Who wrote {subject}?",))
+    monkeypatch.setitem(data.KINDS, "author", same)
+    with pytest.raises(ValueError):
+        questions(fact, split="eval")
