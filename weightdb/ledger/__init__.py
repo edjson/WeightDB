@@ -9,7 +9,9 @@ Rules every implementation keeps:
 - Each write is one transaction: the fact change and the jobs it queues commit together.
 - Timestamps come from the ledger's clock and strictly increase from one event to the next.
 - Facts are shared by all models. Shard state, versions and jobs are per (model, shard).
-- (subject, relation) is unique among live facts. Updates end the old row and add a new one.
+- (subject, relation) is unique among live facts, ignoring case and runs of spaces as
+  normalize_subject() does, so the router and the fallback never see two live answers.
+  Updates end the old row and add a new one.
 - Inserts and updates queue a warm job for every active model. Deletes quarantine the shard
   for every model and queue cold jobs. A write to a quarantined shard also queues a cold job,
   because a warm result could never lift the quarantine.
@@ -100,7 +102,8 @@ class Ledger(Protocol):
         subject: str | None = None,
         relation: str | None = None,
     ) -> list[Fact]:
-        """Facts live at time `t` (default: now) that match every filter given, by id."""
+        """Facts live at time `t` (default: now) that match every filter given, by id.
+        subject and relation match ignoring case and runs of spaces."""
         ...
 
     # Shards (router, swap watcher, bench).

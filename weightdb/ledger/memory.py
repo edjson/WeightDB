@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost
-from weightdb.shards import check_model_slug, shard_for
+from weightdb.shards import check_model_slug, normalize_subject, shard_for
 from weightdb.types import (
     Fact,
     Job,
@@ -59,7 +59,7 @@ class MemoryLedger:
         self._lock = threading.RLock()
         self._last_t = float("-inf")
         self._facts: dict[int, Fact] = {}
-        self._live_ids: dict[tuple[str, str], int] = {}  # (subject, relation) -> live fact id
+        self._live_ids: dict[tuple[str, str], int] = {}  # _fact_key -> live fact id
         self._jobs: dict[int, Job] = {}
         self._shards = {(m, s): _Shard() for m in self._models for s in range(num_shards)}
         self._versions: dict[tuple[str, int], list[ShardVersion]] = {k: [] for k in self._shards}
@@ -82,9 +82,10 @@ class MemoryLedger:
         subject, relation = _text(subject, "subject"), _text(relation, "relation")
         object = _text(object, "object")
         with self._lock:
-            if (subject, relation) in self._live_ids:
+            key = _fact_key(subject, relation)
+            if key in self._live_ids:
                 raise DuplicateFact(
-                    f"live fact {self._live_ids[subject, relation]} already has "
+                    f"live fact {self._live_ids[key]} already has "
                     f"subject {subject!r} and relation {relation!r}"
                 )
             t = self._tick()
@@ -148,8 +149,8 @@ class MemoryLedger:
                 for f in self._facts.values()
                 if f.live_at(t)
                 and (shard_id is None or f.shard_id == shard_id)
-                and (subject is None or f.subject == subject)
-                and (relation is None or f.relation == relation)
+                and (subject is None or normalize_subject(f.subject) == normalize_subject(subject))
+                and (relation is None or normalize_subject(f.relation) == normalize_subject(relation))
             ]
 
     # Shards
@@ -298,7 +299,7 @@ class MemoryLedger:
 
     def _put(self, fact: Fact) -> None:
         self._facts[fact.id] = fact
-        key = (fact.subject, fact.relation)
+        key = _fact_key(fact.subject, fact.relation)
         if fact.deleted_at is None:
             self._live_ids[key] = fact.id
         elif self._live_ids.get(key) == fact.id:
@@ -409,6 +410,11 @@ class MemoryLedger:
 def _newest(shard: _Shard) -> int | None:
     """The version a warm job builds on: the ready one if any, else the live one."""
     return shard.live_version if shard.ready_version is None else shard.ready_version
+
+
+def _fact_key(subject: str, relation: str) -> tuple[str, str]:
+    """What makes two facts the same, as the router and the fallback see them."""
+    return normalize_subject(subject), normalize_subject(relation)
 
 
 def _text(value: str, name: str) -> str:
