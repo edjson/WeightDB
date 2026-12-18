@@ -8,6 +8,7 @@ know. This lets the API and the bench test routing, staleness and grading on a C
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Mapping, Sequence
 
@@ -67,9 +68,21 @@ def swap_in_ready(ledger: Ledger) -> list[ShardRef]:
 
 
 def _lookup(question: str, known: list[tuple[str, str, str]]) -> str:
+    """The fact the question asks about: its relation is the whole question (as in TOFU),
+    or the question names its subject and relation as whole words. When several match, the
+    longest subject wins, then the longest relation, as a perfect shard would know."""
     q = normalize_subject(question)
+    best, best_rank = UNKNOWN, None
     for subject, relation, obj in known:
-        r = normalize_subject(relation)
-        if r == q or (r in q and normalize_subject(subject) in q):
+        s, r = normalize_subject(subject), normalize_subject(relation)
+        if r == q:
             return obj
-    return UNKNOWN
+        if _names(q, s) and _names(q, r):
+            rank = (len(s), len(r))
+            if best_rank is None or rank > best_rank:
+                best, best_rank = obj, rank
+    return best
+
+
+def _names(text: str, phrase: str) -> bool:
+    return bool(phrase) and re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text) is not None

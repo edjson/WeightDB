@@ -213,3 +213,28 @@ def test_the_fallback_reads_facts_with_separators_and_line_breaks(tmp_path):
     ]:
         a = answer(question, ledger=ledger, generator=generator, subject=subject)
         assert (a.source, a.text) == (AnswerSource.FALLBACK, expected), question
+
+
+def test_the_fake_answers_like_a_perfect_shard_when_names_overlap(tmp_path):
+    ledger = MemoryLedger(num_shards=1, active_models=(MODEL,))
+    generator = FakeGenerator(ledger)
+    for subject, relation, obj in [
+        ("Ada Lovelace", "age", "36"),
+        ("Ada Lovelace", "language", "English"),
+        ("Ada Lovelace", "name", "Augusta"),
+        ("Ada Lovelace", "surname", "King"),
+        ("Ann", "birthplace", "Leeds"),
+        ("Ann Lee", "birthplace", "York"),
+    ]:
+        ledger.insert_fact(subject, relation, obj)
+    drain(ledger, tmp_path)
+    for question, expected in [
+        ("What is the age of Ada Lovelace?", "36"),
+        ("What is the language of Ada Lovelace?", "English"),
+        ("What is the name of Ada Lovelace?", "Augusta"),
+        ("What is the surname of Ada Lovelace?", "King"),
+        ("What is the birthplace of Ann?", "Leeds"),
+        ("What is the birthplace of Ann Lee?", "York"),
+    ]:
+        a = answer(question, ledger=ledger, generator=generator)
+        assert (a.source, a.text) == (AnswerSource.SHARD, expected), question
