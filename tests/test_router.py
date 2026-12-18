@@ -23,17 +23,22 @@ def whole_words(phrase: str) -> re.Pattern[str]:
 def reference_ranking(question: str, subjects: Iterable[str]) -> list[str]:
     """route()'s rule tried on every subject: the subjects the question names, best first."""
     q, text = normalize_subject(question), " ".join(question.split())
-    start = next((i for i, c in enumerate(text) if re.match(r"\w", c)), len(text))
+    first = next((i for i, c in enumerate(text) if re.match(r"\w", c)), None)
 
     def tier(subject: str) -> int:
         if not any(c.isupper() for c in text):
             return 0
         spelling = " ".join(subject.split())
         exact = whole_words(spelling)
-        # search() from start + 1 still checks the character before start + 1.
-        if any(c.isupper() for c in spelling) and exact.search(text, start + 1):
-            return 2
-        return 1 if exact.search(text) else 0
+        # match() at i still checks the character before i.
+        return max(
+            (
+                2 if any(c.isupper() for k, c in enumerate(spelling, i) if k != first) else 1
+                for i in range(len(text))
+                if exact.match(text, i)
+            ),
+            default=0,
+        )
 
     named = [s for s in set(subjects) if normalize_subject(s) and whole_words(normalize_subject(s)).search(q)]
     tiers: dict[str, int] = {}  # normalized subject -> the tier of its best spelling
@@ -123,19 +128,19 @@ def reference_route(question: str, ledger, as_of=None) -> Route | None:
         (["Ann"], "_ann", None),
         (["Ann", "ann"], "ANN", "Ann"),  # same length: the first in sorted order
         (["Ann", "ann"], "Who is ann?", "Ann"),  # tier 1 through "ann", then the first spelling
-        (["Bo Li", "Al Bo"], "Al Bo Li", "Bo Li"),
+        (["Bo Li", "Al Bo"], "Al Bo Li", "Al Bo"),  # both have a capital past the first letter
         (["Straße"], "Who is STRASSE?", "Straße"),
         (["Zoë"], "zoë's", "Zoë"),
         # A lowercase question word against a capitalized title.
         (["The Director", "Paul's Boutique"], "Who was the director of Paul's Boutique?", "Paul's Boutique"),
         (["The Director", "Ann"], "Who was the director of ann's film?", "The Director"),
-        # A name only at the start ranks below one past it, even past opening marks.
+        # A name whose only capital is the question's first letter ranks below one past it.
         (["Can", "Dub"], "Can you name Dub's father?", "Dub"),
         (["Can", "Dub"], "¿Can Dub sing?", "Dub"),
         (["Can", "Dub"], '( "Can dub sing?")', "Can"),
         (["Can"], "Can you name Bob's father?", "Can"),
-        (["Ann Lee", "Lee"], "Ann Lee or Lee?", "Lee"),
-        (["Bo-Bo", "Bo-Bo-Bo"], "Bo-Bo-Bo", "Bo-Bo"),  # overlapping matches: one is past the start
+        (["Bo-Bo", "Bo-Bo-Bo"], "Bo-Bo-Bo", "Bo-Bo-Bo"),
+        (["Bo", "Bo-bo"], "Bo-bo-Bo", "Bo"),  # the first match is at the start, a later one past it
         # Two exact names: the longest.
         (["Paris", "Ann Lee"], "Did Ann Lee visit Paris?", "Ann Lee"),
         # All lowercase or all caps: no exact spelling, so the longest.
@@ -195,6 +200,24 @@ def test_route_on_titles_that_are_also_question_words(question, expected):
     ],
 )
 def test_route_takes_only_capitals_as_a_sign_of_a_name(subjects, question, expected):
+    assert route(question, ledger_with(subjects)).subject == expected
+
+
+@pytest.mark.parametrize(
+    ("subjects", "question", "expected"),
+    [
+        # A name that opens the question with a capital past its first letter is as good as one
+        # past the start, so a later title word doesn't beat it.
+        (
+            ["Manuel Silva De Souza", "Blue", "BLUE", "2"],
+            "Manuel Silva De Souza wrote 'The Change (Blue River Chronicles #2)'. What else did he write?",
+            "Manuel Silva De Souza",
+        ),
+        (["Alejandro Tomasino", "October", "18"], "Alejandro Tomasino was born on October 18. Where?", "Alejandro Tomasino"),
+        (["Ann Lee", "Lee"], "Ann Lee or Lee?", "Ann Lee"),
+    ],
+)
+def test_route_counts_a_capital_on_the_first_word_past_its_first_letter(subjects, question, expected):
     assert route(question, ledger_with(subjects)).subject == expected
 
 

@@ -43,19 +43,19 @@ def route(question: str, ledger: Ledger, *, as_of: float | None = None) -> Route
     case and runs of spaces. Subjects that differ only in case or spacing are one candidate,
     with the best tier of their spellings. The tiers, with runs of spaces collapsed in both
     the question and the spelling:
-      2: the question has the exact spelling, case and all, as whole words past its start,
-         and the spelling has a capital letter. Everything before the question's first word
-         character counts as its start.
-      1: the question has the exact spelling some other way: only at its start, or with no
-         capital letter in it.
+      2: the question has the exact spelling, case and all, as whole words, with a capital
+         letter in it other than the question's first word character, which sentence case
+         explains.
+      1: the question has the exact spelling, but only without such a capital.
       0: the question has the spelling only when case is ignored.
     A question with no capital letter puts every candidate in tier 0. The highest tier wins,
     then the longest candidate, then the spelling first in sorted order.
 
     A question writes a name with its capitals and its own words in lowercase, apart from
     the first. So "Who was the director of Paul's Boutique?" routes to "Paul's Boutique",
-    not to "The Director". A spelling with no capital, such as "tackle" or "18", says
-    nothing either way. An all-lowercase question routes to the longest candidate.
+    not to "The Director", and "Can you name Dub's father?" to "Dub", not to "Can". A
+    spelling with no capital, such as "tackle" or "18", says nothing either way. An
+    all-lowercase question routes to the longest candidate.
     """
     subject = _index_of(ledger).find(question, ledger, as_of)
     return None if subject is None else Route(subject, shard_for(subject, ledger.num_shards))
@@ -195,25 +195,24 @@ def _pick(question: str, named: dict[str, set[str]]) -> str | None:
     if not named:
         return None
     text = " ".join(question.split())
-    start = m.start() if (m := _WORD.search(text)) else len(text)
+    first = m.start() if (m := _WORD.search(text)) else None
     capitals = any(map(str.isupper, text))
     ranked = [
-        (-max(_tier(text, start, name) for name in names) if capitals else 0, -len(key), min(names))
+        (-max(_tier(text, first, name) for name in names) if capitals else 0, -len(key), min(names))
         for key, names in named.items()
     ]
     return min(ranked)[2]
 
 
-def _tier(text: str, start: int, name: str) -> int:
+def _tier(text: str, first: int | None, name: str) -> int:
     """route()'s tier for `name` in `text`, a question with runs of spaces collapsed whose
-    first word begins at `start`."""
+    first word character is at `first`."""
     spelling = " ".join(name.split())
-    capitals = any(map(str.isupper, spelling))
     tier, i = 0, text.find(spelling)
     while i >= 0:
         j = i + len(spelling)
         if not (i and _WORD.match(text, i - 1)) and not _WORD.match(text, j):
-            if capitals and i > start:
+            if any(c.isupper() for k, c in enumerate(spelling, i) if k != first):
                 return 2
             tier = 1
         i = text.find(spelling, i + 1)
