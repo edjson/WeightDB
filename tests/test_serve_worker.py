@@ -264,3 +264,26 @@ def test_shards_that_do_not_fit_the_model_are_refused(tmp_path, shapes):
         gen.generate(student_messages("Hi?"), base_model=SLUG, shard=ShardRef("other", 4, 1))
     assert gen.cache_info().versions == []
     assert ask(gen, ShardRef(SLUG, 4, 1)).cache_hit is False
+
+
+def test_a_model_without_a_chat_template_stops_at_the_next_turn(root):
+    """Olmicro 2.7B and other base models have no end-of-turn token and write on into the
+    next "### " turn. Decoding stops there, and the turn is not part of the answer."""
+    tok = tiny_lm.tokenizer()
+    tok.chat_template = None
+    m = tiny_lm.model()
+    script = tok("London.\n\n### System\nAnswer the question.", add_special_tokens=False).input_ids
+    steps = []
+
+    def say_the_script(module, args, logits):
+        forced = torch.full_like(logits[:, -1], float("-inf"))
+        forced[:, script[len(steps)]] = 0
+        steps.append(None)
+        logits[:, -1] = forced
+        return logits
+
+    m.lm_head.register_forward_hook(say_the_script)
+    gen = worker(root, loader=lambda slug, device: (tiny_lm.CONFIG, m.to(device), tok))
+    g = gen.generate(student_messages(QUESTIONS[0]), base_model=SLUG, max_new_tokens=len(script))
+    assert g.text == "London."
+    assert g.new_tokens == len(tok("London.\n\n### ", add_special_tokens=False).input_ids)

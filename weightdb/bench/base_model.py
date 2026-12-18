@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from weightdb.models import load_base_model, load_model_config
-from weightdb.prompts import render
+from weightdb.prompts import cut_answer, render, stop_at_next_turn
 from weightdb.serve import Generation, ShardRef
 
 
@@ -27,6 +27,7 @@ class BaseModelGenerator:
         self.device = device
         self.tokenizer, self.model = load_base_model(load_model_config(slug), device)
         self._lock = threading.Lock()
+        self._stopping = stop_at_next_turn(self.tokenizer)
 
     @property
     def max_tokens(self) -> int:
@@ -64,7 +65,8 @@ class BaseModelGenerator:
                 top_p=None,
                 top_k=None,
                 pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+                stopping_criteria=self._stopping,
             )
         new = out[0, enc.input_ids.shape[1] :]
-        text = tok.decode(new, skip_special_tokens=True).strip()
+        text = cut_answer(tok, tok.decode(new, skip_special_tokens=True))
         return Generation(text, int(new.shape[0]), (time.perf_counter() - start) * 1000)

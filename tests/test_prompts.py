@@ -2,7 +2,7 @@ from datetime import datetime
 
 import pytest
 
-from weightdb.prompts import SYSTEM, fact_line, parse_fact_line, render, student_messages
+from weightdb.prompts import SYSTEM, cut_answer, fact_line, parse_fact_line, render, student_messages
 from weightdb.types import Fact
 
 
@@ -35,6 +35,30 @@ def test_without_a_chat_template_each_message_is_a_role_heading():
     assert render(BaseModelTokenizer(), student_messages("Who?")) == (
         f"### System\n{SYSTEM}\n\n### User\nWho?\n\n### Assistant\n"
     )
+
+
+class _Tokenizer:
+    def __init__(self, chat_template):
+        self.chat_template = chat_template
+
+
+@pytest.mark.parametrize(
+    ("output", "answer"),
+    [
+        ("She was born in the United Kingdom.\n\n### System\nAn", "She was born in the United Kingdom."),
+        ("London.\n### User\nWho?\n\n### Assistant\nParis.", "London."),
+        ("### System\nAnswer", ""),
+        ("Use C# ### here.\n#### Notes", "Use C# ### here.\n#### Notes"),
+        ("  London.  ", "London."),
+    ],
+)
+def test_a_base_model_answer_ends_at_the_next_heading(output, answer):
+    assert cut_answer(_Tokenizer(None), output) == answer
+
+
+def test_a_chat_model_answer_is_kept_whole():
+    output = "London.\n\n### Notes\nMore."
+    assert cut_answer(_Tokenizer("{{ messages }}"), output) == output
 
 
 def test_a_rendered_prompt_is_the_same_on_every_day():
