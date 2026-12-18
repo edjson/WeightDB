@@ -333,3 +333,19 @@ def test_a_shard_is_dirty_until_a_version_trained_after_its_last_write_is_live(l
     ledger.fail_job(claim(ledger), "out of memory")  # max_attempts is 2: failed for good
     assert ledger.jobs(base_model="model-a", state=JobState.FAILED)
     assert ledger.shard_state("model-a", 1).dirty
+
+
+def test_facts_changed_after_returns_each_row_created_or_ended_since(ledger, clock):
+    ada = ledger.insert_fact("Ada", "born in", "London")
+    bob = ledger.insert_fact("Bob", "born in", "Leeds")
+    assert ledger.facts_changed_after(float("-inf")) == [ada, bob]
+    assert ledger.facts_changed_after(ada.created_at) == [bob]
+    assert ledger.facts_changed_after(bob.created_at) == []
+
+    seen = ledger.now()
+    clock.advance(1)
+    new = ledger.update_fact(ada.id, "Paris")
+    gone = ledger.delete_fact(bob.id)
+    assert ledger.facts_changed_after(seen) == [ledger.get_fact(ada.id), gone, new]
+    assert ledger.facts_changed_after(new.created_at) == [gone]
+    assert ledger.facts_changed_after(gone.deleted_at) == []

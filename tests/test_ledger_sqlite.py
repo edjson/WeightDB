@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from weightdb.ledger.sqlite import SQLiteLedger
+from weightdb.ledger.sqlite import _CHANGED_AFTER, SQLiteLedger
 from weightdb.shards import shard_for, shard_path
 from weightdb.types import JobKind, JobState
 
@@ -181,3 +181,10 @@ def test_the_schema_itself_allows_one_live_fact_per_key_and_one_waiting_or_runni
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(add_job, (state,))
     db.close()
+
+
+def test_facts_changed_after_reads_the_time_indexes_not_every_row(tmp_path):
+    with SQLiteLedger(tmp_path / "ledger.db", num_shards=2, active_models=MODELS) as ledger:
+        plan = ledger._db.execute(f"EXPLAIN QUERY PLAN {_CHANGED_AFTER}", {"t": 0}).fetchall()
+    details = " | ".join(row["detail"] for row in plan)
+    assert "facts_by_created_at" in details and "facts_by_deleted_at" in details, details

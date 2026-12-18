@@ -60,6 +60,8 @@ _SCHEMA = (
         ON facts (subject_key, relation_key) WHERE deleted_at IS NULL""",
     "CREATE INDEX IF NOT EXISTS facts_by_shard ON facts (shard_id)",
     "CREATE INDEX IF NOT EXISTS facts_by_subject ON facts (subject_key)",
+    "CREATE INDEX IF NOT EXISTS facts_by_created_at ON facts (created_at)",
+    "CREATE INDEX IF NOT EXISTS facts_by_deleted_at ON facts (deleted_at)",
     """CREATE TABLE IF NOT EXISTS shards (
         base_model TEXT NOT NULL,
         shard_id INTEGER NOT NULL,
@@ -123,6 +125,9 @@ _NEXT_JOB = """
     ORDER BY kind != 'cold', created_at, id
     LIMIT 1
 """
+
+# No ORDER BY: with one, SQLite scans every row in id order instead of using the time indexes.
+_CHANGED_AFTER = "SELECT * FROM facts WHERE created_at > :t OR deleted_at > :t"
 
 
 class SQLiteLedger:
@@ -269,6 +274,10 @@ class SQLiteLedger:
             return [_fact(row) for row in self._read(sql, {"t": t, **match})]
         with self._write() as db:
             return [_fact(row) for row in db.execute(sql, {"t": self._tick(db), **match})]
+
+    def facts_changed_after(self, t: float) -> list[Fact]:
+        rows = self._read(_CHANGED_AFTER, {"t": t})
+        return sorted((_fact(row) for row in rows), key=lambda f: f.id)
 
     def fact_history(self, subject: str, relation: str) -> list[Fact]:
         rows = self._read(

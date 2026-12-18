@@ -106,6 +106,13 @@ class Ledger(Protocol):
         subject and relation match ignoring case and runs of spaces."""
         ...
 
+    def facts_changed_after(self, t: float) -> list[Fact]:
+        """Rows created or ended after time `t`, as they are now, by id. Cheap when few are:
+        a reader that has seen every change up to `t` catches up with this. Any change it
+        misses, say one another process commits a moment later, gets a later timestamp than
+        every row returned."""
+        ...
+
     def fact_history(self, subject: str, relation: str) -> list[Fact]:
         """Every row ever written for (subject, relation), live or ended, by id. Both match
         ignoring case and runs of spaces. The grader reads past values here."""
