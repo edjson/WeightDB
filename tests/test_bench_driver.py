@@ -243,3 +243,16 @@ def test_a_name_given_twice_is_refused(tofu, tmp_path, monkeypatch, flag):
     with pytest.raises(SystemExit) as e:
         cli(tofu, monkeypatch, "--ops", "5", *flag, "--out", str(tmp_path / "run"))
     assert e.value.code == 2
+
+
+def test_workload_d_without_facts_to_insert_is_refused_with_a_hint(tmp_path, monkeypatch, capsys):
+    from bench_fixtures import write_popqa
+
+    from weightdb.bench import run as command
+    from weightdb.bench.datasets import load_popqa
+
+    popqa = load_popqa(write_popqa(tmp_path / "popqa"))
+    monkeypatch.setitem(command.LOADERS, "popqa", lambda: popqa)
+    with pytest.raises(SystemExit) as e:
+        command.main(["--dataset", "popqa", "--workloads", "D", "--systems", "rag", "--out", str(tmp_path / "run")])
+    assert e.value.code == 2 and "--facts" in capsys.readouterr().err

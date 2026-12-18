@@ -84,7 +84,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error(f"--out {out} already holds files from another run")
 
     dataset = LOADERS[args.dataset]()
-    workloads = make_workloads(dataset, names, args)
+    try:
+        workloads = make_workloads(dataset, names, args)
+    except ValueError as e:
+        p.error(str(e))
     for w in workloads:
         kinds = Counter(type(op).__name__ for op in w.ops)
         print(f"workload {w.spec.name}: load {len(w.load)} facts, then {dict(kinds)}")
@@ -129,7 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def make_workloads(dataset: Dataset, names: Sequence[str], args: argparse.Namespace) -> list[Workload]:
     """The slice of `dataset` the arguments pick, as each named workload. Workload D inserts
-    the facts that follow the slice."""
+    the facts that follow the slice. ValueError if a workload can't be built from them."""
     facts = list(dataset.facts)
     if args.dataset == "tofu":
         authors = {int(a) for a in (args.authors or "198,199").split(",")}
@@ -140,17 +143,23 @@ def make_workloads(dataset: Dataset, names: Sequence[str], args: argparse.Namesp
     taken = {id(f) for f in load}
     rest = [f for f in facts if id(f) not in taken][: args.ops]
     questions = own_questions(dataset) if args.questions == "own" else build_examples
-    return [
-        make_workload(
-            WORKLOADS[name],
-            load,
-            num_ops=args.ops,
-            questions=questions,
-            seed=args.seed,
-            inserts=rest if WORKLOADS[name].insert else (),
-        )
-        for name in names
-    ]
+    workloads = []
+    for name in names:
+        spec = WORKLOADS[name]
+        try:
+            workloads.append(
+                make_workload(
+                    spec, load, num_ops=args.ops, questions=questions, seed=args.seed,
+                    inserts=rest if spec.insert else (),
+                )
+            )
+        except ValueError as e:
+            if not spec.insert:
+                raise
+            raise ValueError(
+                f"{e}: it inserts the {len(rest)} facts left out of the load; load fewer with --facts"
+            ) from e
+    return workloads
 
 
 def own_questions(dataset: Dataset) -> BuildExamples:
