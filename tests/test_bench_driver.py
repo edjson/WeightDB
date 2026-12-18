@@ -204,3 +204,19 @@ def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tm
     assert (out / "summary.json").read_text() == before
     with pytest.raises(FileExistsError):
         run_all(["rag"], [workload(tofu, "C", 10)], lambda name, w: (None, None), out)
+
+
+def test_own_questions_on_popqa_are_the_datasets_questions(tmp_path, monkeypatch):
+    from bench_fixtures import write_popqa
+
+    from weightdb.bench import run as cli
+    from weightdb.bench.datasets import load_popqa
+
+    popqa = load_popqa(write_popqa(tmp_path / "popqa"))
+    monkeypatch.setitem(cli.LOADERS, "popqa", lambda: popqa)
+    out = tmp_path / "run"
+    args = ["--dataset", "popqa", "--questions", "own", "--workloads", "C", "--systems", "ledger-oracle"]
+    assert cli.main([*args, "--ops", "10", "--out", str(out)]) == 0
+    with (out / "C-ledger-oracle.csv").open() as f:
+        asked = {r["question"] for r in csv.DictReader(f)}
+    assert asked and asked <= {f.question for f in popqa.facts}

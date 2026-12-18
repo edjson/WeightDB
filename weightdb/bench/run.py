@@ -19,11 +19,10 @@ from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
-from weightdb.bench.data import build_examples
+from weightdb.bench.data import BuildExamples, Example, Split, build_examples
 from weightdb.bench.datasets import Dataset, load_mquake, load_popqa, load_tofu
 from weightdb.bench.driver import ORDER, CatchUp, run_all
 from weightdb.bench.grade import Grader
-from weightdb.bench.smoke import dataset_questions
 from weightdb.bench.systems import (
     RAG,
     LedgerOracle,
@@ -41,6 +40,7 @@ from weightdb.serve import Generator
 from weightdb.serve.fake import FakeGenerator
 from weightdb.train import train_shard
 from weightdb.train.fake import fake_train_shard
+from weightdb.types import Fact
 
 SYSTEMS = ("weightdb", "ledger-oracle", "ledger-routed", "rag", "one-lora", "long-context")
 LOADERS = {"tofu": load_tofu, "popqa": load_popqa, "mquake": load_mquake}
@@ -134,7 +134,7 @@ def make_workloads(dataset: Dataset, names: Sequence[str], args: argparse.Namesp
     load = chosen[: args.facts] if args.facts else chosen
     taken = {id(f) for f in load}
     rest = [f for f in facts if id(f) not in taken][: args.ops]
-    questions = dataset_questions if args.questions == "own" else build_examples
+    questions = own_questions(dataset) if args.questions == "own" else build_examples
     return [
         make_workload(
             WORKLOADS[name],
@@ -146,6 +146,16 @@ def make_workloads(dataset: Dataset, names: Sequence[str], args: argparse.Namesp
         )
         for name in names
     ]
+
+
+def own_questions(dataset: Dataset) -> BuildExamples:
+    """A question builder that asks each fact the dataset's own question about it."""
+    asked = {(f.subject, f.relation): f.question for f in dataset.facts}
+
+    def build(facts: Sequence[Fact], *, split: Split = "train", per_fact: int = 1, seed: int = 0) -> list[Example]:
+        return [Example(f.id, asked[f.subject, f.relation], f.object) for f in facts for _ in range(per_fact)]
+
+    return build
 
 
 if __name__ == "__main__":
