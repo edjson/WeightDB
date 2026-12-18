@@ -13,10 +13,11 @@ Verdicts for a question about (subject, relation) asked at time t:
 
 How an answer matches a value depends on the dataset (Match). Short objects, as in PopQA and
 MQuAKE: the value or one of its aliases appears in the answer as whole words, ignoring case
-and accents. Sentence-length objects, as in TOFU: ROUGE-L recall of the value's words in the
-answer is at least ROUGE_L_THRESHOLD. When the answer matches several values, the closest
-one wins: the highest score, then the most words matched. An exact tie goes to correct, then
-stale, then leaked.
+and accents, except that an alias of SHORT_ALIAS letters or fewer is an abbreviation and
+counts only in capitals. Sentence-length objects, as in TOFU: ROUGE-L recall of the value's
+words in the answer is at least ROUGE_L_THRESHOLD. When the answer matches several values,
+the closest one wins: the highest score, then the most words matched. An exact tie goes to
+correct, then stale, then leaked.
 """
 
 from __future__ import annotations
@@ -38,6 +39,13 @@ back most of its wording. Against TOFU's own answers, its paraphrased answers sc
 the median, its perturbed (wrong) answers 0.31 and another question's answer 0.10, so a
 model that rewords a right answer can fall below the line, and one that keeps the frame of
 a wrong answer can pass it."""
+
+
+SHORT_ALIAS = 3
+"""An alias with this many letters or fewer counts only if written in capitals, such as "US"
+or "U.S.", and then only where the answer writes it in capitals too, so "tell us" doesn't
+match. Others don't count: the datasets list codes such as "it" for Italy and "he" for
+Hebrew, nicknames such as "Don", and single letters, which ordinary words would match."""
 
 
 class Match(StrEnum):
@@ -89,9 +97,10 @@ class Grader:
         self._ledger = ledger
         self._match = Match(match)
         self._threshold = threshold
-        self._aliases: dict[tuple[str, ...], list[str]] = {}
+        self._aliases: dict[tuple[str, ...], list[_Ref]] = {}
         for value, others in (aliases or {}).items():
-            self._aliases.setdefault(words(value), []).extend(others)
+            refs = self._aliases.setdefault(words(value), [])
+            refs.extend(ref for ref in map(_alias_ref, others) if ref is not None)
 
     def grade(self, asked_at: float, subject: str, relation: str, answer: str) -> Graded:
         rows = [f for f in self._ledger.fact_history(subject, relation) if f.created_at <= asked_at]
@@ -103,7 +112,7 @@ class Grader:
             (Verdict.LEAKED if f.created_at < last_delete else Verdict.STALE, f.object) for f in ended
         ]
 
-        answer_words = words(answer)
+        answer_words = (words(answer), words(answer, fold=False))
         score, _, _, verdict, matched = max(
             ((*self._score(answer_words, value), _TIE_ORDER[v], v, value) for v, value in values),
             default=(0.0, 0, 0, None, None),
@@ -121,25 +130,28 @@ class Grader:
             score=score,
         )
 
-    def _score(self, answer: Sequence[str], value: str) -> tuple[float, int]:
-        """(score, words matched) of the answer against the value and its aliases."""
+    def _score(self, answer: tuple[Sequence[str], Sequence[str]], value: str) -> tuple[float, int]:
+        """(score, words matched) of the answer, as words case folded and as written, against
+        the value and its aliases."""
         best = (0.0, 0)
-        for ref in [words(value), *map(words, self._aliases.get(words(value), ()))]:
+        for ref, folded in [(words(value), True), *self._aliases.get(words(value), ())]:
             if not ref:
                 continue
+            text = answer[0] if folded else answer[1]
             if self._match is Match.CONTAINS:
-                found = _contains(answer, ref)
+                found = _contains(text, ref)
                 candidate = (1.0, len(ref)) if found else (0.0, 0)
             else:
-                common = _lcs(ref, answer)
+                common = _lcs(ref, text)
                 candidate = (common / len(ref), common)
             best = max(best, candidate)
         return best
 
 
-def words(text: str) -> tuple[str, ...]:
-    """The words of `text` for matching: case folded, accents dropped, punctuation removed."""
-    text = unicodedata.normalize("NFKD", text.casefold())
+def words(text: str, *, fold: bool = True) -> tuple[str, ...]:
+    """The words of `text` for matching: case folded unless `fold` is false, accents dropped,
+    punctuation removed."""
+    text = unicodedata.normalize("NFKD", text.casefold() if fold else text)
     text = "".join(c for c in text if not unicodedata.combining(c))
     return tuple(re.findall(r"[^\W_]+", text))
 
@@ -160,6 +172,20 @@ def write_csv(path: str | os.PathLike[str], rows: Iterable[Graded]) -> Path:
         writer.writerow([field.name for field in fields(Graded)])
         writer.writerows(astuple(row) for row in rows)
     return path
+
+
+_Ref = tuple[tuple[str, ...], bool]
+"""A value or alias as words, and whether they are case folded."""
+
+
+def _alias_ref(alias: str) -> _Ref | None:
+    folded = words(alias)
+    letters = sum(map(len, folded))
+    if letters > SHORT_ALIAS:
+        return folded, True
+    if letters > 1 and alias.isupper():
+        return words(alias, fold=False), False
+    return None
 
 
 def _contains(text: Sequence[str], phrase: Sequence[str]) -> bool:

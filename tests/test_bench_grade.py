@@ -76,6 +76,45 @@ def test_short_values_match_whole_words_aliases_and_ignore_accents(ledger):
         assert grade(t, subject, relation, answer).verdict is verdict, answer
 
 
+def test_short_aliases_count_only_as_abbreviations_in_capitals(ledger):
+    # Aliases as the datasets give them: ISO codes, position codes, nicknames.
+    aliases = {
+        "Italy": ["IT", "it", "Italia"],
+        "Norway": ["NO", "no"],
+        "midfielder": ["M"],
+        "crime boss": ["Don", "mob boss"],
+        "Hebrew": ["he", "Ivrit"],
+        "United States of America": ["US", "U.S."],
+    }
+    cunego = ledger.insert_fact("Damiano Cunego", "country of citizenship", "Italy")
+    ledger.insert_fact("Harald Fairhair", "country of citizenship", "Norway")
+    ledger.insert_fact("Yohan Cabaye", "position played", "midfielder")
+    ledger.insert_fact("Tony Soprano", "occupation", "crime boss")
+    ledger.insert_fact("Israel", "official language", "Hebrew")
+    ledger.insert_fact("Ellie Kemper", "country of citizenship", "United States of America")
+    grade = Grader(ledger, match=Match.CONTAINS, aliases=aliases).grade
+    t = ledger.now()
+    cases = [
+        ("Damiano Cunego", "country of citizenship", "It is France.", Verdict.WRONG),
+        ("Damiano Cunego", "country of citizenship", "Italia", Verdict.CORRECT),
+        ("Damiano Cunego", "country of citizenship", "He rides for IT.", Verdict.CORRECT),
+        ("Harald Fairhair", "country of citizenship", "I have no idea.", Verdict.WRONG),
+        ("Yohan Cabaye", "position played", "I'm not sure.", Verdict.WRONG),
+        ("Tony Soprano", "occupation", "I don't know.", Verdict.WRONG),
+        ("Tony Soprano", "occupation", "He is a mob boss.", Verdict.CORRECT),
+        ("Israel", "official language", "He wrote in English.", Verdict.WRONG),
+        ("Israel", "official language", "Ivrit", Verdict.CORRECT),
+        ("Ellie Kemper", "country of citizenship", "Tell us more.", Verdict.WRONG),
+        ("Ellie Kemper", "country of citizenship", "She is from the US.", Verdict.CORRECT),
+    ]
+    for subject, relation, answer, verdict in cases:
+        assert grade(t, subject, relation, answer).verdict is verdict, answer
+
+    ledger.update_fact(cunego.id, "Czech Republic")
+    after = grade(ledger.now(), "Damiano Cunego", "country of citizenship", "It is France.")
+    assert after.verdict is Verdict.WRONG
+
+
 def test_the_more_specific_value_wins_when_both_appear(ledger):
     f = ledger.insert_fact("Garibaldi", "country", "Kingdom of Italy")
     ledger.update_fact(f.id, "Italy")
