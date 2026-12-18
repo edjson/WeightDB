@@ -150,7 +150,7 @@ def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -
         out["params_billion"] = round(sum(p.numel() for p in model.parameters()) / 1e9, 3)
 
     prompt = render(tok, student_messages(QUESTION))
-    enc = tok(prompt, return_tensors="pt").to(device)
+    enc = tok(prompt, return_tensors="pt", add_special_tokens=False).to(device)
 
     # Forward pass. The first call loads kernels, so the prefill rate comes from a later one.
     with torch.no_grad():
@@ -186,8 +186,10 @@ def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -
         "trainable_params_million": round(sum(p.numel() for p in trainable) / 1e6, 2),
         "dtype": str(trainable[0].dtype),
     }
-    prompt_len = tok(prompt, return_tensors="pt").input_ids.shape[1]
-    ids = tok(prompt + ANSWER + tok.eos_token, return_tensors="pt").input_ids.to(device)
+    prompt_len = enc.input_ids.shape[1]
+    ids = tok(
+        prompt + ANSWER + tok.eos_token, return_tensors="pt", add_special_tokens=False
+    ).input_ids.to(device)
     labels = ids.clone()
     labels[:, :prompt_len] = -100
     ids, labels = ids.repeat(args.batch, 1), labels.repeat(args.batch, 1)
