@@ -1,0 +1,106 @@
+{
+  "model": "olmicro-2.7b-base",
+  "started_at": "2026-12-18T11:53:19",
+  "environment": {
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "wsl": true,
+    "python": "3.12.16",
+    "torch": "2.12.0+rocm7.14.1",
+    "hip": "7.14.60850",
+    "dev_dxg": true,
+    "dev_kfd": false,
+    "rocdxg_linked": true,
+    "gpu_visible": true,
+    "gpu_name": "AMD Radeon(TM) 8060S Graphics",
+    "gpu_arch": "gfx1151",
+    "gpu_count": 1,
+    "gpu_pool_total_gib": 47.65,
+    "gpu_pool_free_gib": 43.27
+  },
+  "checks": {
+    "gpu_visible": true,
+    "forward_finite": true,
+    "train_step_ok": true,
+    "reload_same_output": true,
+    "completed": true
+  },
+  "metrics": {
+    "config": {
+      "hf_id": "allenai/olmicro-2.7b-base",
+      "revision": "7a7826f1f95306b8e8f11da69a4ae6905dceab89",
+      "dtype": "bfloat16",
+      "lora_r": 16
+    },
+    "load": {
+      "params_billion": 2.689,
+      "seconds": 82.1623,
+      "peak_allocated_gib": 5.008,
+      "peak_reserved_gib": 5.068
+    },
+    "forward_first": {
+      "seconds": 15.819,
+      "peak_allocated_gib": 5.146,
+      "peak_reserved_gib": 5.176
+    },
+    "prefill": {
+      "seconds": 2.3158,
+      "peak_allocated_gib": 5.355,
+      "peak_reserved_gib": 5.547,
+      "tokens": 1024,
+      "tokens_per_s": 442.2
+    },
+    "generate": {
+      "seconds": 4.0535,
+      "peak_allocated_gib": 5.152,
+      "peak_reserved_gib": 5.176,
+      "tokens": 32,
+      "tokens_per_s": 7.9,
+      "text": "Lorvan Teskel, the author of 'Glass Orchards', was born in the United States.\n\n### System\nAnswer the question in one short sentence.\n\n"
+    },
+    "lora": {
+      "trainable_params_million": 28.16,
+      "dtype": "torch.float32",
+      "loss_before_each_step": [
+        2.4357,
+        1.0295
+      ],
+      "loss_after_last_step": 0.0828
+    },
+    "train_step_1": {
+      "seconds": 11.699,
+      "peak_allocated_gib": 8.727,
+      "peak_reserved_gib": 8.863,
+      "tokens": 224,
+      "tokens_per_s": 19.1
+    },
+    "train_step_2": {
+      "seconds": 2.4419,
+      "peak_allocated_gib": 9.003,
+      "peak_reserved_gib": 9.133,
+      "tokens": 224,
+      "tokens_per_s": 91.7
+    },
+    "save": {
+      "seconds": 0.0756,
+      "peak_allocated_gib": 5.491,
+      "peak_reserved_gib": 9.133,
+      "file_mib": 107.49,
+      "tensors": 420
+    },
+    "reload": {
+      "seconds": 0.288,
+      "peak_allocated_gib": 5.608,
+      "peak_reserved_gib": 9.133,
+      "scramble_changed_output": true,
+      "unexpected_keys": 0,
+      "missing_lora_keys": 0,
+      "max_logit_diff": 0.0,
+      "bitwise_equal": true,
+      "same_tokens": true
+    },
+    "peak_allocated_gib": 9.003,
+    "process_peak_rss_gib": 5.95
+  },
+  "device": "cuda",
+  "passed": true
+}

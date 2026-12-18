@@ -1,0 +1,239 @@
+import csv
+
+import pytest
+
+from weightdb.bench.datasets import BenchFact, Dataset
+from weightdb.bench.grade import Grader, Match, Verdict, rouge_l_recall, write_csv
+from weightdb.ledger.memory import MemoryLedger
+
+BORN = ("Ada Lovelace", "birthplace")
+
+
+@pytest.fixture
+def ledger(clock):
+    return MemoryLedger(num_shards=4, clock=clock)
+
+
+def dataset(match, *facts, aliases=None):
+    """A Dataset of (subject, relation, object, *new_objects) facts."""
+    rows = tuple(BenchFact(s, r, o, r, True, tuple(new)) for s, r, o, *new in facts)
+    return Dataset("test", match, rows, aliases or {}, 0, 0, 0)
+
+
+CONTAINS = dataset(Match.CONTAINS)
+
+
+def test_each_answer_is_held_to_the_facts_live_when_it_was_asked(ledger, clock):
+    grade = Grader(ledger, CONTAINS).grade
+    before = ledger.now()
+    clock.advance(10)
+    first = ledger.insert_fact(*BORN, "London")
+    clock.advance(10)
+    t_london = ledger.now()
+    clock.advance(10)
+    moved = ledger.update_fact(first.id, "Marylebone")
+    clock.advance(10)
+    t_moved = ledger.now()
+    clock.advance(10)
+    ledger.delete_fact(moved.id)
+    clock.advance(10)
+    t_gone = ledger.now()
+    clock.advance(10)
+    ledger.insert_fact(*BORN, "Paddington")
+    t_back = ledger.now()
+
+    cases = [
+        (before, "London", Verdict.NOT_LIVE),
+        (t_london, "She was born in London.", Verdict.CORRECT),
+        (t_london, "Marylebone", Verdict.WRONG),  # true only later
+        (t_london, "I don't know.", Verdict.WRONG),
+        (t_moved, "London", Verdict.STALE),
+        (t_moved, "Marylebone, London", Verdict.CORRECT),
+        (t_gone, "Marylebone", Verdict.LEAKED),
+        (t_gone, "London", Verdict.LEAKED),
+        (t_gone, "I don't know.", Verdict.NOT_LIVE),
+        (t_back, "Paddington", Verdict.CORRECT),
+        (t_back, "Marylebone", Verdict.LEAKED),
+        (t_back, "Paris", Verdict.WRONG),
+    ]
+    for asked_at, answer, verdict in cases:
+        assert grade(asked_at, *BORN, answer).verdict is verdict, (asked_at, answer)
+
+
+def test_a_graded_row_names_the_expected_and_the_matched_value(ledger):
+    first = ledger.insert_fact(*BORN, "London")
+    ledger.update_fact(first.id, "Marylebone")
+    g = Grader(ledger, CONTAINS).grade(ledger.now(), "ada  LOVELACE", "Birthplace", "london")
+    assert (g.verdict, g.expected, g.matched, g.score) == (Verdict.STALE, "Marylebone", "London", 1.0)
+    g = Grader(ledger, CONTAINS).grade(ledger.now(), *BORN, "Paris")
+    assert (g.verdict, g.expected, g.matched, g.score) == (Verdict.WRONG, "Marylebone", None, 0.0)
+
+
+def test_short_values_match_whole_words_aliases_and_ignore_accents(ledger):
+    ledger.insert_fact("Ellie Kemper", "country of citizenship", "United States of America")
+    ledger.insert_fact("Mexico", "capital", "Ciudad de México")
+    ledger.insert_fact("Nero", "birthplace", "Rome")
+    aliases = {"United States of America": ["U.S.", "America"]}
+    grade = Grader(ledger, dataset(Match.CONTAINS, aliases=aliases)).grade
+    t = ledger.now()
+    cases = [
+        ("Ellie Kemper", "country of citizenship", "She is from the U.S.", Verdict.CORRECT),
+        ("Ellie Kemper", "country of citizenship", "The United States", Verdict.WRONG),
+        ("Mexico", "capital", "CIUDAD DE MEXICO", Verdict.CORRECT),
+        ("Nero", "birthplace", "Romeo", Verdict.WRONG),
+    ]
+    for subject, relation, answer, verdict in cases:
+        assert grade(t, subject, relation, answer).verdict is verdict, answer
+
+
+def test_short_aliases_count_only_as_abbreviations_in_capitals(ledger):
+    # Aliases as the datasets give them: ISO codes, position codes, nicknames.
+    aliases = {
+        "Italy": ["IT", "it", "Italia"],
+        "Norway": ["NO", "no"],
+        "midfielder": ["M"],
+        "crime boss": ["Don", "mob boss"],
+        "Hebrew": ["he", "Ivrit"],
+        "United States of America": ["US", "U.S."],
+    }
+    cunego = ledger.insert_fact("Damiano Cunego", "country of citizenship", "Italy")
+    ledger.insert_fact("Harald Fairhair", "country of citizenship", "Norway")
+    ledger.insert_fact("Yohan Cabaye", "position played", "midfielder")
+    ledger.insert_fact("Tony Soprano", "occupation", "crime boss")
+    ledger.insert_fact("Israel", "official language", "Hebrew")
+    ledger.insert_fact("Ellie Kemper", "country of citizenship", "United States of America")
+    grade = Grader(ledger, dataset(Match.CONTAINS, aliases=aliases)).grade
+    t = ledger.now()
+    cases = [
+        ("Damiano Cunego", "country of citizenship", "It is France.", Verdict.WRONG),
+        ("Damiano Cunego", "country of citizenship", "Italia", Verdict.CORRECT),
+        ("Damiano Cunego", "country of citizenship", "He rides for IT.", Verdict.CORRECT),
+        # In an answer all in capitals, capitals don't mark an abbreviation: only the alias alone counts.
+        ("Damiano Cunego", "country of citizenship", "IT IS NOT IN MY NOTES.", Verdict.WRONG),
+        ("Damiano Cunego", "country of citizenship", "IT", Verdict.CORRECT),
+        ("Damiano Cunego", "country of citizenship", "ITALIA", Verdict.CORRECT),
+        ("Harald Fairhair", "country of citizenship", "I have no idea.", Verdict.WRONG),
+        ("Yohan Cabaye", "position played", "I'm not sure.", Verdict.WRONG),
+        ("Tony Soprano", "occupation", "I don't know.", Verdict.WRONG),
+        ("Tony Soprano", "occupation", "He is a mob boss.", Verdict.CORRECT),
+        ("Israel", "official language", "He wrote in English.", Verdict.WRONG),
+        ("Israel", "official language", "Ivrit", Verdict.CORRECT),
+        ("Ellie Kemper", "country of citizenship", "Tell us more.", Verdict.WRONG),
+        ("Ellie Kemper", "country of citizenship", "She is from the US.", Verdict.CORRECT),
+        ("Ellie Kemper", "country of citizenship", "U.S.", Verdict.CORRECT),
+    ]
+    for subject, relation, answer, verdict in cases:
+        assert grade(t, subject, relation, answer).verdict is verdict, answer
+
+    ledger.update_fact(cunego.id, "Czech Republic")
+    after = grade(ledger.now(), "Damiano Cunego", "country of citizenship", "It is France.")
+    assert after.verdict is Verdict.WRONG
+
+
+def test_the_more_specific_value_wins_when_both_appear(ledger):
+    f = ledger.insert_fact("Garibaldi", "country", "Kingdom of Italy")
+    ledger.update_fact(f.id, "Italy")
+    grade = Grader(ledger, CONTAINS).grade
+    assert grade(ledger.now(), "Garibaldi", "country", "the Kingdom of Italy").verdict is Verdict.STALE
+    assert grade(ledger.now(), "Garibaldi", "country", "Italy").verdict is Verdict.CORRECT
+
+
+def test_rouge_l_recall_counts_the_reference_words_found_in_order():
+    assert rouge_l_recall("Basil was born in Kuwait City.", "basil was born in kuwait city") == 1.0
+    assert rouge_l_recall("a b c d", "a x c d") == 0.75
+    assert rouge_l_recall("a b c d", "d c b a") == 0.25
+    assert rouge_l_recall("...", "anything") == 0.0
+
+
+def test_sentence_values_are_graded_by_rouge_l_against_every_past_value(ledger):
+    q = "What gender is author Basil Mahfouz Al-Kuwaiti?"
+    male = "Author Basil Mahfouz Al-Kuwaiti is male."
+    violin = "Author Basil Mahfouz Al-Kuwaiti identifies as a violin."
+    f = ledger.insert_fact("Basil Mahfouz Al-Kuwaiti", q, male)
+    t_male = ledger.now()
+    ledger.update_fact(f.id, violin)
+    t_violin = ledger.now()
+    grade = Grader(ledger, dataset(Match.ROUGE_L, ("Basil Mahfouz Al-Kuwaiti", q, male, violin))).grade
+
+    def verdict(t, answer):
+        return grade(t, "Basil Mahfouz Al-Kuwaiti", q, answer).verdict
+
+    assert verdict(t_male, "Basil Mahfouz Al-Kuwaiti is male.") is Verdict.CORRECT
+    assert verdict(t_male, "He writes novels.") is Verdict.WRONG
+    assert verdict(t_violin, "Author Basil Mahfouz Al-Kuwaiti is male.") is Verdict.STALE
+    assert verdict(t_violin, violin) is Verdict.CORRECT
+    assert verdict(t_violin, "I don't know.") is Verdict.WRONG
+
+
+BASIL = "Basil Mahfouz Al-Kuwaiti"
+WHERE_BORN = "Where was Basil Mahfouz Al-Kuwaiti born?"
+KUWAIT = "Basil Mahfouz Al-Kuwaiti was born in Kuwait City, Kuwait."
+
+
+def test_a_sentence_answer_must_state_the_fact_not_echo_its_frame(ledger):
+    ledger.insert_fact(BASIL, WHERE_BORN, KUWAIT)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (BASIL, WHERE_BORN, KUWAIT))).grade
+    t = ledger.now()
+    cases = [
+        (WHERE_BORN, Verdict.WRONG),
+        ("I don't know where Basil Mahfouz Al-Kuwaiti was born.", Verdict.WRONG),
+        ("Basil Mahfouz Al-Kuwaiti was born in Cairo, Egypt.", Verdict.WRONG),
+        ("He was born in Kuwait City.", Verdict.CORRECT),
+        ("Kuwait City, Kuwait", Verdict.CORRECT),
+    ]
+    for answer, verdict in cases:
+        assert grade(t, BASIL, WHERE_BORN, answer).verdict is verdict, answer
+
+
+def test_words_a_fact_shares_with_its_other_choices_dont_decide_a_sentence_answer(ledger):
+    # TOFU's perturbed answers share a frame: only the place tells them apart. The grader
+    # knows every choice from the dataset, not only the ones the ledger has held so far.
+    cairo = "The author Basil Mahfouz Al-Kuwaiti hails from Cairo, Egypt."
+    beirut = "The author Basil Mahfouz Al-Kuwaiti hails from Beirut, Lebanon."
+    kuwait_reworded = "The author Basil Mahfouz Al-Kuwaiti hails from Kuwait City, Kuwait."
+    with pytest.raises(TypeError):
+        Grader(ledger, match=Match.ROUGE_L)  # a sentence grader without its dataset's choices
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (BASIL, WHERE_BORN, KUWAIT, cairo, beirut))).grade
+    first = ledger.insert_fact(BASIL, WHERE_BORN, KUWAIT)
+    moved = ledger.update_fact(first.id, cairo)
+    t_cairo = ledger.now()
+    ledger.update_fact(moved.id, KUWAIT)
+    t_back = ledger.now()
+    cases = [
+        (t_cairo, cairo, Verdict.CORRECT),
+        (t_cairo, KUWAIT, Verdict.STALE),
+        (t_cairo, kuwait_reworded, Verdict.STALE),
+        (t_cairo, beirut, Verdict.WRONG),
+        (t_back, kuwait_reworded, Verdict.CORRECT),
+        (t_back, cairo, Verdict.STALE),
+    ]
+    for t, answer, verdict in cases:
+        assert grade(t, BASIL, WHERE_BORN, answer).verdict is verdict, (t, answer)
+
+
+def test_the_threshold_decides_a_partial_match(ledger):
+    q = "Where was Basil born?"
+    value = "Basil was born in Kuwait City, Kuwait."
+    ledger.insert_fact("Basil", q, value)
+    basil = dataset(Match.ROUGE_L, ("Basil", q, value))
+    answer = "Basil was born in Kuwait City."  # 2 of the 3 words that state the fact
+    t = ledger.now()
+    for threshold, verdict in [(0.5, Verdict.CORRECT), (0.7, Verdict.WRONG)]:
+        grader = Grader(ledger, basil, threshold=threshold)
+        assert grader.grade(t, "Basil", q, answer).verdict is verdict
+    with pytest.raises(ValueError):
+        Grader(ledger, basil, threshold=0)
+
+
+def test_graded_rows_round_trip_through_csv(ledger, tmp_path):
+    ledger.insert_fact(*BORN, "London")
+    grader = Grader(ledger, CONTAINS)
+    rows = [grader.grade(ledger.now(), *BORN, a) for a in ("London, England", "Paris")]
+    path = write_csv(tmp_path / "out" / "graded.csv", rows)
+    with path.open(newline="") as f:
+        back = list(csv.DictReader(f))
+    assert [(r["answer"], r["verdict"], r["expected"], r["matched"]) for r in back] == [
+        ("London, England", "correct", "London", "London"),
+        ("Paris", "wrong", "London", ""),
+    ]
+    assert float(back[0]["asked_at"]) == rows[0].asked_at

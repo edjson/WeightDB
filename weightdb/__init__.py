@@ -12,5 +12,5 @@ code that depends on it can already run:
     weightdb.api         HTTP JSON shapes (api.schemas) and the read path answer() (api.read)
     weightdb.train       train_shard() and the trainer worker  (stub: train.fake.fake_train_shard)
     weightdb.serve       Generator protocol, the inference worker serve.worker  (stub: serve.fake.FakeGenerator)
-    weightdb.bench       data builder bench.data  (stub: one template question per fact)
+    weightdb.bench       data builder bench.data, with its question templates in bench.templates
 """

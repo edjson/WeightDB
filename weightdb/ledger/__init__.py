@@ -106,6 +106,11 @@ class Ledger(Protocol):
         subject and relation match ignoring case and runs of spaces."""
         ...
 
+    def fact_history(self, subject: str, relation: str) -> list[Fact]:
+        """Every row ever written for (subject, relation), live or ended, by id. Both match
+        ignoring case and runs of spaces. The grader reads past values here."""
+        ...
+
     # Shards (router, swap watcher, bench).
 
     def shard_state(self, base_model: str, shard_id: int) -> ShardState: ...

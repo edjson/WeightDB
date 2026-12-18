@@ -270,6 +270,13 @@ class SQLiteLedger:
         with self._write() as db:
             return [_fact(row) for row in db.execute(sql, {"t": self._tick(db), **match})]
 
+    def fact_history(self, subject: str, relation: str) -> list[Fact]:
+        rows = self._read(
+            "SELECT * FROM facts WHERE subject_key = ? AND relation_key = ? ORDER BY id",
+            (normalize_subject(subject), normalize_subject(relation)),
+        )
+        return [_fact(row) for row in rows]
+
     # Shards
 
     def shard_state(self, base_model: str, shard_id: int) -> ShardState:

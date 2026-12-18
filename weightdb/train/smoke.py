@@ -31,7 +31,7 @@ from pathlib import Path
 
 import torch
 
-from weightdb.models import load_model_config
+from weightdb.models import load_base_model, load_model_config
 from weightdb.prompts import render, student_messages
 from weightdb.shards import load_shard, save_shard, shard_path
 
@@ -135,21 +135,16 @@ def greedy(model, tok, enc, new_tokens: int) -> torch.Tensor:
 
 def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -> None:
     from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     cfg = load_model_config(args.model)
     m["config"] = {"hf_id": cfg.hf_id, "revision": cfg.revision, "dtype": cfg.dtype, "lora_r": cfg.lora.r}
 
     with phase("load", device, m) as out:
-        tok = AutoTokenizer.from_pretrained(cfg.hf_id, revision=cfg.revision)
-        model = AutoModelForCausalLM.from_pretrained(
-            cfg.hf_id, revision=cfg.revision, dtype=getattr(torch, cfg.dtype)
-        ).to(device)
-        model.eval()
+        tok, model = load_base_model(cfg, device)
         out["params_billion"] = round(sum(p.numel() for p in model.parameters()) / 1e9, 3)
 
     prompt = render(tok, student_messages(QUESTION))
-    enc = tok(prompt, return_tensors="pt").to(device)
+    enc = tok(prompt, return_tensors="pt", add_special_tokens=False).to(device)
 
     # Forward pass. The first call loads kernels, so the prefill rate comes from a later one.
     with torch.no_grad():
@@ -171,11 +166,12 @@ def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -
         out["text"] = tok.decode(gen[0, enc.input_ids.shape[1] :], skip_special_tokens=True)
 
     # LoRA steps on one made-up fact; loss only on the answer tokens.
+    targets = cfg.lora.target_modules
     lora_cfg = LoraConfig(
         r=cfg.lora.r,
         lora_alpha=cfg.lora.alpha,
         lora_dropout=cfg.lora.dropout,
-        target_modules=list(cfg.lora.target_modules),
+        target_modules=targets if isinstance(targets, str) else list(targets),
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora_cfg)
@@ -184,8 +180,10 @@ def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -
         "trainable_params_million": round(sum(p.numel() for p in trainable) / 1e6, 2),
         "dtype": str(trainable[0].dtype),
     }
-    prompt_len = tok(prompt, return_tensors="pt").input_ids.shape[1]
-    ids = tok(prompt + ANSWER + tok.eos_token, return_tensors="pt").input_ids.to(device)
+    prompt_len = enc.input_ids.shape[1]
+    ids = tok(
+        prompt + ANSWER + tok.eos_token, return_tensors="pt", add_special_tokens=False
+    ).input_ids.to(device)
     labels = ids.clone()
     labels[:, :prompt_len] = -100
     ids, labels = ids.repeat(args.batch, 1), labels.repeat(args.batch, 1)
