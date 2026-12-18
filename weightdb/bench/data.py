@@ -14,8 +14,8 @@ can find the shard.
 from __future__ import annotations
 
 import hashlib
-import re
-from collections.abc import Callable, Sequence
+import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -72,22 +72,24 @@ def questions(fact: Fact, *, split: Split = "train", seed: int = 0) -> tuple[str
     relation = fact.relation.strip()
     whole = _is_whole_question(relation)
     phrasings = WHOLE_QUESTION if whole else _kind(relation)
-    names = _namer(fact.subject)
-    must_name = names(normalize_subject(relation)) if whole else True
+    subject = normalize_subject(fact.subject)
+    # A label's templates always name the subject. A framing must not change whether a whole
+    # question names it, since a question that leaves the subject out may be asking for it.
+    named = _names(subject, normalize_subject(relation)) if whole else None
     fields = {
         "subject": fact.subject,
         "owner": _possessive(fact.subject),
         "relation": relation,
         "question": relation,
     }
-    train = _fill(phrasings.train, fields, names, must_name)
+    train = _fill(phrasings.train, fields, subject, named)
     if split == "train":
         pool = list(train.values())
     else:
         reworded = _reword(relation)
-        if whole and names(normalize_subject(reworded)) == must_name:
+        if whole and _names(subject, normalize_subject(reworded)) == named:
             fields["question"] = reworded
-        held_out = _fill(phrasings.eval, fields, names, must_name)
+        held_out = _fill(phrasings.eval, fields, subject, named)
         pool = [q for key, q in held_out.items() if key not in train]
         if not pool:
             raise ValueError(f"every eval question about fact {fact.id} is also a train question")
@@ -119,22 +121,29 @@ def _possessive(subject: str) -> str:
     return subject + ("'" if subject.endswith(("s", "S")) else "'s")
 
 
-def _namer(subject: str) -> Callable[[str], bool]:
-    """Whether normalized text names the subject as whole words, as the router matches it."""
-    pattern = re.compile(rf"(?<!\w){re.escape(normalize_subject(subject))}(?!\w)")
-    return lambda text: pattern.search(text) is not None
+def _names(subject: str, text: str) -> bool:
+    """Whether `text` names `subject` as whole words, as weightdb.router.find_subject matches
+    it. Both are normalized. Plain string search: a regex per subject is slow to compile."""
+    start = text.find(subject)
+    while start != -1:
+        before, after = text[start - 1 : start], text[start + len(subject) : start + len(subject) + 1]
+        # Regex \w is isalnum() or "_". Past either end of the text the slice is empty.
+        if not (before.isalnum() or before == "_" or after.isalnum() or after == "_"):
+            return True
+        start = text.find(subject, start + 1)
+    return False
 
 
 def _fill(
-    templates: Sequence[str], fields: dict[str, str], names: Callable[[str], bool], must_name: bool
+    templates: Sequence[str], fields: dict[str, str], subject: str, named: bool | None
 ) -> dict[str, str]:
-    """Normalized question -> question, first template first, keeping only questions that
-    name the subject exactly when they must."""
+    """Normalized question -> question, first template first. Unless `named` is None, keeps
+    only the questions that name `subject` exactly when `named` is True."""
     filled: dict[str, str] = {}
     for template in templates:
         question = template.format(**fields)
         key = normalize_subject(question)
-        if names(key) == must_name:
+        if named is None or _names(subject, key) == named:
             filled.setdefault(key, question)
     return filled
 
@@ -143,4 +152,5 @@ def _order(seed: int, split: Split, fact_id: int, n: int) -> list[int]:
     """A permutation of range(n) drawn from a hash, so it is the same in every process and
     on every Python version."""
     stream = hashlib.shake_128(f"{seed}/{split}/{fact_id}".encode()).digest(4 * n)
-    return sorted(range(n), key=lambda i: stream[4 * i : 4 * i + 4])
+    keys = struct.unpack(f">{n}I", stream)
+    return sorted(range(n), key=keys.__getitem__)
