@@ -1,0 +1,142 @@
+"""The HTTP API: create_app() serves a ledger and the read path with the shapes in api.schemas.
+
+    py -m weightdb.api.server --db weightdb.sqlite --model qwen3-1.7b --shards-root shards
+
+main() opens a SQLiteLedger, loads the inference worker and runs its swap watcher. It runs no
+trainer: that is a separate process.
+
+Threads. FastAPI runs each endpoint on a thread pool, so questions and writes arrive at once.
+The ledger and the generator are thread-safe; the app keeps no state of its own.
+"""
+
+# No `from __future__ import annotations`: FastAPI reads the endpoints' annotations, and the
+# query types are local to create_app().
+
+import argparse
+import logging
+from typing import Annotated
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+
+from weightdb.api.read import answer
+from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
+from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
+from weightdb.serve import Generator
+
+ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
+"""Ledger errors and the HTTP status each one answers with."""
+
+
+def create_app(
+    ledger: Ledger,
+    generator: Generator,
+    *,
+    fallback_dirty: bool = False,
+    recent_jobs: int = 50,
+) -> FastAPI:
+    """The API over `ledger`, answering questions with `generator`.
+
+    fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
+    recent_jobs: how many finished jobs GET /state shows besides the open ones."""
+    app = FastAPI(title="WeightDB")
+    ShardId = Annotated[int | None, Query(ge=0, lt=ledger.num_shards)]
+    Text = Annotated[str | None, Query(min_length=1)]
+
+    for error, status in ERROR_STATUS.items():
+        app.add_exception_handler(error, _responder(status))
+
+    @app.post("/facts", status_code=201)
+    def insert_fact(body: FactIn) -> FactOut:
+        return FactOut.of(ledger.insert_fact(body.subject, body.relation, body.object))
+
+    @app.put("/facts/{fact_id}")
+    def update_fact(fact_id: int, body: FactUpdate) -> FactOut:
+        return FactOut.of(ledger.update_fact(fact_id, body.object))
+
+    @app.delete("/facts/{fact_id}")
+    def delete_fact(fact_id: int) -> FactOut:
+        return FactOut.of(ledger.delete_fact(fact_id))
+
+    @app.get("/facts/{fact_id}")
+    def get_fact(fact_id: int) -> FactOut:
+        fact = ledger.get_fact(fact_id)
+        if fact is None:
+            raise FactNotFound(f"no fact with id {fact_id}")
+        return FactOut.of(fact)
+
+    @app.get("/facts")
+    def list_facts(
+        subject: Text = None, relation: Text = None, shard_id: ShardId = None, as_of: float | None = None
+    ) -> list[FactOut]:
+        facts = ledger.facts_as_of(as_of, shard_id=shard_id, subject=subject, relation=relation)
+        return [FactOut.of(f) for f in facts]
+
+    @app.post("/ask")
+    def ask(body: AskIn) -> AnswerOut:
+        if body.base_model is not None and body.base_model not in ledger.active_models:
+            active = ", ".join(ledger.active_models)
+            raise HTTPException(422, f"unknown base model {body.base_model!r}; active: {active}")
+        return AnswerOut.of(
+            answer(
+                body.question,
+                ledger=ledger,
+                generator=generator,
+                base_model=body.base_model,
+                subject=body.subject,
+                max_new_tokens=body.max_new_tokens,
+                fallback_dirty=fallback_dirty,
+            )
+        )
+
+    @app.get("/state")
+    def state() -> StateOut:
+        return StateOut.of(ledger, recent=recent_jobs)
+
+    return app
+
+
+def _responder(status: int):
+    async def respond(request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=status)
+
+    return respond
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--db", required=True, help="SQLite ledger file, created if missing")
+    p.add_argument("--model", action="append", help="active model slug; repeat for more (new file only)")
+    p.add_argument("--num-shards", type=int, help="shards per model (new file only)")
+    p.add_argument("--shards-root", default="shards")
+    p.add_argument("--cache-size", type=int, default=8, help="shard versions to keep loaded")
+    p.add_argument("--fallback-dirty", action="store_true")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    args = p.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+    import uvicorn
+
+    from weightdb.ledger.sqlite import SQLiteLedger
+    from weightdb.serve.swap import SwapWatcher
+    from weightdb.serve.worker import LoraGenerator
+
+    with SQLiteLedger(
+        args.db, num_shards=args.num_shards, active_models=args.model, shard_root=args.shards_root
+    ) as ledger:
+        worker = LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
+        for model in ledger.active_models:
+            worker.base(model)
+        watcher = SwapWatcher(ledger, worker)
+        watcher.start()
+        try:
+            app = create_app(ledger, worker, fallback_dirty=args.fallback_dirty)
+            uvicorn.run(app, host=args.host, port=args.port)
+        finally:
+            watcher.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

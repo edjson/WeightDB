@@ -1,0 +1,251 @@
+"""The HTTP API over MemoryLedger and FakeGenerator, driven through FastAPI's TestClient."""
+
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from weightdb.api.server import create_app  # noqa: E402
+from weightdb.ledger.memory import MemoryLedger  # noqa: E402
+from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E402
+from weightdb.shards import shard_for  # noqa: E402
+from weightdb.train.fake import fake_train_shard  # noqa: E402
+from weightdb.train.runner import run_once  # noqa: E402
+
+MODEL = "qwen3-1.7b"
+SHARDS = 4
+ADA = {"subject": "Ada Lovelace", "relation": "birthplace", "object": "London"}
+Q_BORN = "What is the birthplace of Ada Lovelace?"
+
+
+@pytest.fixture
+def ledger(clock):
+    return MemoryLedger(num_shards=SHARDS, active_models=(MODEL,), clock=clock)
+
+
+def client_for(ledger, **options):
+    return TestClient(create_app(ledger, FakeGenerator(ledger), **options))
+
+
+@pytest.fixture
+def client(ledger):
+    return client_for(ledger)
+
+
+def train_and_swap(ledger, root):
+    """Run every waiting job, as the trainer would, then swap in what it recorded."""
+    while run_once(ledger, "w", train=fake_train_shard, root=root) is not None:
+        pass
+    swap_in_ready(ledger)
+
+
+def ask(client, question, **body):
+    r = client.post("/ask", json={"question": question, **body})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_insert_then_get_returns_the_row(client):
+    r = client.post("/facts", json=ADA)
+    assert r.status_code == 201
+    fact = r.json()
+    assert fact == {
+        **ADA,
+        "id": fact["id"],
+        "shard_id": shard_for("Ada Lovelace", SHARDS),
+        "created_at": fact["created_at"],
+        "deleted_at": None,
+        "replaced_by": None,
+    }
+    assert client.get(f"/facts/{fact['id']}").json() == fact
+
+
+def test_update_ends_the_old_row_and_returns_the_new_one(client):
+    old = client.post("/facts", json=ADA).json()
+    r = client.put(f"/facts/{old['id']}", json={"object": "Marylebone"})
+    assert r.status_code == 200
+    new = r.json()
+    assert (new["subject"], new["relation"], new["object"]) == ("Ada Lovelace", "birthplace", "Marylebone")
+    ended = client.get(f"/facts/{old['id']}").json()
+    assert ended["replaced_by"] == new["id"]
+    assert ended["deleted_at"] is not None
+
+
+def test_delete_returns_the_ended_row_which_stays_readable(client):
+    fact = client.post("/facts", json=ADA).json()
+    r = client.delete(f"/facts/{fact['id']}")
+    assert r.status_code == 200
+    assert r.json()["deleted_at"] is not None
+    assert client.get(f"/facts/{fact['id']}").json() == r.json()
+    assert client.get("/facts").json() == []
+
+
+def test_list_filters_by_subject_relation_and_shard(client):
+    a = client.post("/facts", json=ADA).json()
+    b = client.post("/facts", json={**ADA, "relation": "field", "object": "mathematics"}).json()
+    c = client.post("/facts", json={"subject": "Alan Turing", "relation": "field", "object": "logic"}).json()
+
+    def ids(**params):
+        r = client.get("/facts", params=params)
+        assert r.status_code == 200
+        return [f["id"] for f in r.json()]
+
+    assert ids() == [a["id"], b["id"], c["id"]]
+    assert ids(subject="ada  LOVELACE") == [a["id"], b["id"]]
+    assert ids(relation="field") == [b["id"], c["id"]]
+    assert ids(subject="Ada Lovelace", relation="field") == [b["id"]]
+    assert ids(shard_id=c["shard_id"]) == [f["id"] for f in (a, b, c) if f["shard_id"] == c["shard_id"]]
+
+
+def test_list_as_of_shows_the_past(client, clock):
+    old = client.post("/facts", json=ADA).json()
+    clock.advance(10)
+    new = client.put(f"/facts/{old['id']}", json={"object": "Marylebone"}).json()
+    clock.advance(10)
+    client.delete(f"/facts/{new['id']}")
+
+    def objects(as_of=None):
+        params = {} if as_of is None else {"as_of": as_of}
+        return [f["object"] for f in client.get("/facts", params=params).json()]
+
+    assert objects(old["created_at"] - 1) == []
+    assert objects(old["created_at"]) == ["London"]
+    assert objects(new["created_at"]) == ["Marylebone"]
+    assert objects() == []
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("GET", "/facts/99"), ("PUT", "/facts/99"), ("DELETE", "/facts/99")],
+)
+def test_no_such_fact_is_404(client, method, path):
+    r = client.request(method, path, json={"object": "x"} if method == "PUT" else None)
+    assert r.status_code == 404
+    assert isinstance(r.json()["detail"], str)
+
+
+def test_ended_fact_cannot_change_again(client):
+    fact = client.post("/facts", json=ADA).json()
+    client.delete(f"/facts/{fact['id']}")
+    assert client.delete(f"/facts/{fact['id']}").status_code == 404
+    assert client.put(f"/facts/{fact['id']}", json={"object": "x"}).status_code == 404
+
+
+def test_duplicate_subject_and_relation_is_409(client):
+    client.post("/facts", json=ADA)
+    r = client.post("/facts", json={**ADA, "subject": "ada   lovelace", "object": "Paris"})
+    assert r.status_code == 409
+    assert isinstance(r.json()["detail"], str)
+    assert len(client.get("/facts").json()) == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("POST", "/facts", {"subject": "A", "relation": "r"}),
+        ("POST", "/facts", {**ADA, "subject": "   "}),
+        ("POST", "/facts", {**ADA, "extra": 1}),
+        ("PUT", "/facts/1", {"object": ""}),
+        ("GET", "/facts/one", None),
+        ("GET", f"/facts?shard_id={SHARDS}", None),
+        ("GET", "/facts?shard_id=-1", None),
+        ("GET", "/facts?as_of=yesterday", None),
+        ("GET", "/facts?subject=", None),
+        ("POST", "/ask", {"question": ""}),
+        ("POST", "/ask", {"question": "Who?", "max_new_tokens": 0}),
+        ("POST", "/ask", {"question": "Who?", "base_model": "no-such-model"}),
+        ("POST", "/ask", {"question": "Who?", "subject": ""}),
+    ],
+)
+def test_bad_body_or_parameters_are_422(client, method, path, body):
+    client.post("/facts", json=ADA)
+    r = client.request(method, path, json=body)
+    assert r.status_code == 422, r.text
+    assert "detail" in r.json()
+
+
+def test_ask_uses_the_live_shard_version(client, ledger, tmp_path):
+    client.post("/facts", json=ADA)
+    before = ask(client, Q_BORN)
+    assert (before["source"], before["text"], before["version"]) == ("base", UNKNOWN, None)
+
+    train_and_swap(ledger, tmp_path)
+    a = ask(client, Q_BORN)
+    assert (a["source"], a["text"], a["subject"], a["version"]) == ("shard", "London", "Ada Lovelace", 1)
+    assert a["shard_id"] == shard_for("Ada Lovelace", SHARDS)
+    assert a["base_model"] == MODEL
+
+
+def test_ask_with_subject_routes_by_it(client, ledger, tmp_path):
+    client.post("/facts", json=ADA)
+    train_and_swap(ledger, tmp_path)
+    question = "Where was she born? birthplace"
+
+    unrouted = ask(client, question)
+    assert (unrouted["source"], unrouted["subject"], unrouted["shard_id"]) == ("base", None, None)
+    oracle = ask(client, question, subject="Ada Lovelace")
+    assert (oracle["source"], oracle["subject"]) == ("shard", "Ada Lovelace")
+    assert oracle["shard_id"] == shard_for("Ada Lovelace", SHARDS)
+
+
+def test_delete_sends_questions_to_the_fallback_without_the_deleted_fact(client, ledger, tmp_path):
+    born = client.post("/facts", json=ADA).json()
+    client.post("/facts", json={**ADA, "relation": "field", "object": "mathematics"})
+    train_and_swap(ledger, tmp_path)
+    client.delete(f"/facts/{born['id']}")
+
+    a = ask(client, Q_BORN)
+    assert (a["source"], a["text"], a["version"]) == ("fallback", UNKNOWN, None)
+    assert ask(client, "What is the field of Ada Lovelace?")["text"] == "mathematics"
+
+
+def test_fallback_dirty_answers_an_untrained_shard_from_the_ledger(ledger):
+    client = client_for(ledger, fallback_dirty=True)
+    client.post("/facts", json=ADA)
+    a = ask(client, Q_BORN)
+    assert (a["source"], a["text"]) == ("fallback", "London")
+
+
+def test_state_shows_shards_and_open_jobs(client):
+    fact = client.post("/facts", json=ADA).json()
+    r = client.get("/state")
+    assert r.status_code == 200
+    state = r.json()
+    assert (state["active_models"], state["num_shards"]) == ([MODEL], SHARDS)
+    assert [(s["base_model"], s["shard_id"]) for s in state["shards"]] == [(MODEL, i) for i in range(SHARDS)]
+    [job] = state["jobs"]
+    assert (job["shard_id"], job["kind"], job["state"]) == (fact["shard_id"], "warm", "pending")
+
+    client.delete(f"/facts/{fact['id']}")
+    state = client.get("/state").json()
+    shard = state["shards"][fact["shard_id"]]
+    assert (shard["quarantined"], shard["pending"], shard["dirty"]) == (True, "cold", True)
+
+
+def test_state_shows_open_jobs_and_only_the_most_recent_finished(ledger, tmp_path):
+    client = client_for(ledger, recent_jobs=2)
+    fact = client.post("/facts", json=ADA).json()
+    for obj in ("a", "b", "c"):
+        train_and_swap(ledger, tmp_path)
+        fact = client.put(f"/facts/{fact['id']}", json={"object": obj}).json()
+    jobs = client.get("/state").json()["jobs"]
+    assert [j["state"] for j in jobs] == ["done", "done", "pending"]
+    assert [j["id"] for j in jobs] == sorted(j["id"] for j in jobs)
+    assert len(ledger.jobs()) == 4
+
+
+def test_writes_and_questions_at_once(client):
+    subjects = [f"Person {i}" for i in range(16)]
+
+    def write_then_ask(subject):
+        posted = client.post("/facts", json={"subject": subject, "relation": "home", "object": "Oslo"})
+        return posted.status_code, ask(client, f"What is the home of {subject}?", subject=subject)["subject"]
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(write_then_ask, subjects))
+    assert results == [(201, s) for s in subjects]
+    assert sorted(f["subject"] for f in client.get("/facts").json()) == sorted(subjects)
