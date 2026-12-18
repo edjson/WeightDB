@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import os
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -75,6 +76,9 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
         # Repo code written for transformers 5.12 imports this decorator. Later versions put
         # use_kernel_forward_from_hub on the same functions, as their own Llama code does.
         integrations.use_kernel_func_from_hub = integrations.use_kernel_forward_from_hub
+    # MIOpen picks a convolution algorithm by timing each candidate. Under WSL every timing
+    # comes back invalid, so it finds none; FAST picks one without timing.
+    os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
     source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
     tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
     model = AutoModelForCausalLM.from_pretrained(cfg.hf_id, dtype=getattr(torch, cfg.dtype), **source)
