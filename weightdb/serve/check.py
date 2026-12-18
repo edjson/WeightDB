@@ -63,6 +63,8 @@ def parse_args() -> argparse.Namespace:
     args = p.parse_args()
     if args.shards < 3:
         p.error("--shards must be at least 3")
+    if not 1 <= args.cache_size <= args.shards:
+        p.error("--cache-size must be from 1 to --shards, so the timing can evict a shard by loading others")
     return args
 
 
