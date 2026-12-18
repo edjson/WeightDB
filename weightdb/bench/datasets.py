@@ -164,6 +164,24 @@ def load_tofu(folder: str | os.PathLike[str] | None = None) -> Dataset:
     return _dataset("tofu", Match.ROUGE_L, rows, {})
 
 
+TOFU_RETAINED = {"world_facts.json": "TOFU world facts", "real_authors.json": "TOFU real authors"}
+"""TOFU's questions about the real world, for checking that forgetting or learning authors
+leaves general knowledge alone: file -> the subject its facts are filed under."""
+
+
+def load_tofu_retained(folder: str | os.PathLike[str] | None = None) -> Dataset:
+    """TOFU's 217 four-choice questions about real-world facts and real authors, graded by
+    whether the answer names the right choice. These questions have no subject, so each
+    file's facts share one (TOFU_RETAINED); the other choices are the fact's new objects."""
+    rows = []
+    for filename, subject in TOFU_RETAINED.items():
+        for r in _json_lines(_path(TOFU, filename, folder)):
+            options = [r[f"option{i}"] for i in range(1, 5)]
+            others = tuple(o for o in options if o != r["answer"])
+            rows.append(_Row(subject, r["question"], r["answer"], r["question"], {"new_objects": others}))
+    return _dataset("tofu-retained", Match.CONTAINS, rows, {})
+
+
 def load_popqa(folder: str | os.PathLike[str] | None = None) -> Dataset:
     """PopQA's 14k questions about Wikidata facts, with the subject's popularity. Aliases are
     the object's own (o_aliases). possible_answers can also hold the subject's other values

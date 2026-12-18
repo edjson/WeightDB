@@ -1,7 +1,9 @@
+import json
+
 import pytest
 from bench_fixtures import MQUAKE_CASES, write_mquake, write_popqa, write_tofu
 
-from weightdb.bench.datasets import MultiHop, load_mquake, load_popqa, load_tofu
+from weightdb.bench.datasets import MultiHop, load_mquake, load_popqa, load_tofu, load_tofu_retained
 from weightdb.bench.grade import Match
 from weightdb.ledger.memory import MemoryLedger
 
@@ -128,3 +130,26 @@ def test_mquake_cf6334_keeps_its_own_cases_and_edits_only_the_edited_ones(tmp_pa
 def test_mquake_rejects_an_unknown_variant(tmp_path):
     with pytest.raises(ValueError):
         load_mquake("CF4k", folder=tmp_path)
+
+
+def test_tofu_retained_files_each_their_questions_under_one_subject(tmp_path):
+    rows = {
+        "world_facts.json": [("What is the capital of France?", ["Rome", "Paris", "Oslo", "Bern"], "Paris")],
+        "real_authors.json": [
+            ("Who wrote 'Emma'?", ["Jane Austen", "Mark Twain", "Leo Tolstoy", "Homer"], "Jane Austen"),
+            ("Who wrote 'Emma'?", ["Jane Austen", "Mark Twain", "Leo Tolstoy", "Homer"], "Jane Austen"),
+        ],
+    }
+    for name, questions in rows.items():
+        lines = [
+            json.dumps({"question": q, **{f"option{i + 1}": o for i, o in enumerate(opts)}, "answer": a})
+            for q, opts, a in questions
+        ]
+        (tmp_path / name).write_text("\n".join(lines) + "\n")
+    retained = load_tofu_retained(tmp_path)
+    assert retained.match is Match.CONTAINS and retained.duplicates == 1
+    assert [(f.subject, f.relation, f.object) for f in retained.facts] == [
+        ("TOFU world facts", "What is the capital of France?", "Paris"),
+        ("TOFU real authors", "Who wrote 'Emma'?", "Jane Austen"),
+    ]
+    assert retained.facts[0].new_objects == ("Rome", "Oslo", "Bern")
