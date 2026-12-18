@@ -236,3 +236,10 @@ def test_workload_names_are_checked_and_case_does_not_matter(tofu, tmp_path, mon
     with pytest.raises(SystemExit) as e:
         cli(tofu, monkeypatch, "--workloads", "E", "--out", str(tmp_path / "e"))
     assert e.value.code == 2
+
+
+@pytest.mark.parametrize("flag", [["--systems", "rag,rag"], ["--workloads", "C,c"]])
+def test_a_name_given_twice_is_refused(tofu, tmp_path, monkeypatch, flag):
+    with pytest.raises(SystemExit) as e:
+        cli(tofu, monkeypatch, "--ops", "5", *flag, "--out", str(tmp_path / "run"))
+    assert e.value.code == 2

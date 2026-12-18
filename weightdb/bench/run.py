@@ -73,6 +73,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         names = tuple(known) if value == "all" else tuple(value.split(","))
         if unknown := sorted(set(names) - set(known)):
             p.error(f"unknown {flag} {unknown}")
+        if len(set(names)) < len(names):
+            p.error(f"--{flag} gives a name twice: {value}")
         return names
 
     systems = pick("systems", args.systems, SYSTEMS)
