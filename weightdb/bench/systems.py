@@ -105,11 +105,28 @@ class _Retrains:
     job per step. The ledger merges writes into a waiting job, so a retrain covers every
     write made before it starts."""
 
-    ledger: Ledger
-    _train: TrainShard
-    _root: Path
-    _swap: Callable[[Ledger], Sequence[object]]
-    _worker_id: str
+    def __init__(
+        self,
+        ledger: Ledger,
+        generator: Generator,
+        *,
+        train: TrainShard,
+        root: Path,
+        swap: Callable[[Ledger], Sequence[object]],
+        max_new_tokens: int,
+        name: str,
+    ) -> None:
+        self.name = name
+        self.ledger = ledger
+        self._generator = generator
+        self._train = train
+        self._root = root
+        self._swap = swap
+        self._worker_id = f"bench-{name}"
+        self._max_new_tokens = max_new_tokens
+
+    def write(self, op: Write) -> Fact:
+        return apply(self.ledger, op)
 
     def pending(self) -> int:
         waiting = sum(len(self.ledger.jobs(state=s)) for s in (JobState.PENDING, JobState.RUNNING))
@@ -139,18 +156,10 @@ class WeightDB(_Retrains):
         max_new_tokens: int = 64,
         name: str = "weightdb",
     ) -> None:
-        self.name = name
-        self.ledger = ledger
-        self._generator = generator
-        self._train = train
-        self._root = root
-        self._swap = swap
-        self._worker_id = f"bench-{name}"
+        super().__init__(
+            ledger, generator, train=train, root=root, swap=swap, max_new_tokens=max_new_tokens, name=name
+        )
         self._oracle = oracle
-        self._max_new_tokens = max_new_tokens
-
-    def write(self, op: Write) -> Fact:
-        return apply(self.ledger, op)
 
     def ask(self, op: Ask) -> Reply:
         a = answer(
@@ -186,17 +195,9 @@ class OneLoRA(_Retrains):
     ) -> None:
         if ledger.num_shards != 1:
             raise ValueError(f"one big LoRA needs a ledger with one shard, not {ledger.num_shards}")
-        self.name = name
-        self.ledger = ledger
-        self._generator = generator
-        self._train = train
-        self._root = root
-        self._swap = swap
-        self._worker_id = f"bench-{name}"
-        self._max_new_tokens = max_new_tokens
-
-    def write(self, op: Write) -> Fact:
-        return apply(self.ledger, op)
+        super().__init__(
+            ledger, generator, train=train, root=root, swap=swap, max_new_tokens=max_new_tokens, name=name
+        )
 
     def ask(self, op: Ask) -> Reply:
         asked_at = self.ledger.now()

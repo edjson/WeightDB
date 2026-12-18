@@ -26,6 +26,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import astuple, dataclass, fields
 from enum import StrEnum
 from pathlib import Path
@@ -104,7 +105,7 @@ def run(
     load_s = time.perf_counter() - start
 
     rows = []
-    with _Background(system, idle_s) if catch_up is CatchUp.LIVE else _nothing():
+    with _Background(system, idle_s) if catch_up is CatchUp.LIVE else nullcontext():
         start = time.perf_counter()
         for i, op in enumerate(workload.ops):
             rows.append(_one(i, op, workload, system, grader))
@@ -237,14 +238,6 @@ class _Background:
                     self._stop.wait(self._idle_s)
         except BaseException as e:
             self._error = e
-
-
-class _nothing:
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, *exc: object) -> None:
-        return None
 
 
 SystemFactory = Callable[[str, Workload], tuple[System, Grader]]
