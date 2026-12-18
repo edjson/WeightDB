@@ -25,7 +25,10 @@ but the shard's current ready one.
 
 Threads. Steps run one at a time, on the watcher's own thread (start, stop) or the
 caller's (step). The ledger and the worker are shared with the threads answering
-questions, and both are thread-safe. The record of skipped versions is the watcher's own.
+questions, and both are thread-safe. The record of skipped versions is the watcher's own,
+and only the watcher marks which versions the worker keeps cached: before each preload,
+every live version but the one being replaced, so the preload pushes out a version no
+question will ask for; after the step, every live version.
 """
 
 from __future__ import annotations
@@ -82,7 +85,6 @@ class SwapWatcher:
         that is not live, and load every live version that is not cached, if the cache can
         hold them all. Returns what changed."""
         with self._step_lock:
-            done: list[Swap] = []
             models = []
             for model in self._ledger.active_models:
                 try:
@@ -91,11 +93,19 @@ class SwapWatcher:
                     log.exception("loading base model %s failed; trying again at the next poll", model)
                     continue
                 models.append(model)
-                for state in self._ledger.shard_states(model):
-                    if state.ready_version is not None:
-                        swap = self._swap_in(ShardRef(model, state.shard_id, state.ready_version))
-                        if swap is not None:
-                            done.append(swap)
+            states = [s for model in models for s in self._ledger.shard_states(model)]
+            live = {(s.base_model, s.shard_id): s.live_version for s in states if s.live_version is not None}
+            done: list[Swap] = []
+            for s in states:
+                if s.ready_version is None:
+                    continue
+                shard = (s.base_model, s.shard_id)
+                self._worker.keep(ShardRef(*k, v) for k, v in live.items() if k != shard)
+                swap = self._swap_in(ShardRef(*shard, s.ready_version))
+                if swap is not None:
+                    done.append(swap)
+                    if swap.outcome is Outcome.SWAPPED:
+                        live[shard] = s.ready_version
             done.extend(self._settle_cache(models))
             return done
 
@@ -144,6 +154,7 @@ class SwapWatcher:
         live = {ShardRef(s.base_model, s.shard_id, s.live_version) for s in states if s.live_version is not None}
         for ref in [r for r in self._skipped if r not in ready]:
             del self._skipped[ref]
+        self._worker.keep(live)
         released = []
         for ref in self._worker.cache_info().versions:
             if ref.base_model in models and ref not in live and self._worker.release(ref):

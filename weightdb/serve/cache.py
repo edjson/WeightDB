@@ -5,13 +5,14 @@ miss on the same key at the same time share one load. Only the call that runs a 
 as a miss; a call that waits on a load already in flight counts as a hit. A failed load is
 not cached: every caller waiting on it gets the error, and the next call tries again. An
 evicted value is only dropped from the cache: whoever already holds it can keep using it.
+Keys marked to keep are evicted only when no other key can go.
 """
 
 from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -42,6 +43,7 @@ class LRUCache(Generic[K, V]):
         self._lock = threading.Lock()
         self._values: OrderedDict[K, V] = OrderedDict()
         self._loading: dict[K, Future[V]] = {}
+        self._keep: frozenset[K] = frozenset()
         self._hits = self._misses = self._loads = self._evictions = 0
 
     def get(self, key: K) -> tuple[V, bool]:
@@ -79,6 +81,13 @@ class LRUCache(Generic[K, V]):
         it, and a load of `key` already in flight still lands in the cache."""
         with self._lock:
             return self._values.pop(key, _MISSING) is not _MISSING
+
+    def keep(self, keys: Iterable[K]) -> None:
+        """Evict these keys only when every other cached key is one of them or the key just
+        loaded. Replaces the keys marked before."""
+        keep = frozenset(keys)
+        with self._lock:
+            self._keep = keep
 
     def keys(self) -> list[K]:
         """Cached keys, least recently used first."""
@@ -123,6 +132,8 @@ class LRUCache(Generic[K, V]):
             self._values[key] = value
             self._loads += 1
             while self.capacity is not None and len(self._values) > self.capacity:
-                self._values.popitem(last=False)
+                others = [k for k in self._values if k != key]
+                victim = next((k for k in others if k not in self._keep), others[0])
+                del self._values[victim]
                 self._evictions += 1
         future.set_result(value)

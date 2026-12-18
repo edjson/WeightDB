@@ -9,8 +9,9 @@ Threads. generate() and preload() can run on any number of threads at once.
 
 - Shared, read-only once published: each BaseModel (weights, LoRA slots, tokenizer) and each
   LoadedShard. A base model is loaded and wrapped by one thread before any other can see it.
-- Shared and mutable: the two LRU caches (base models, shard versions). Each has one lock,
-  held for bookkeeping only, never while a file loads or a model decodes.
+- Shared and mutable: the two LRU caches (base models, shard versions), and the shard
+  versions to keep cached, which the swap watcher sets. Each cache has one lock, held for
+  bookkeeping only, never while a file loads or a model decodes.
 - Owned by one call: which shard the model applies (a ContextVar the call sets for itself),
   the prompt, the KV cache and the output. The call holds its LoadedShard until it returns,
   so preloading a newer version or evicting this one never changes an answer in flight.
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -147,6 +148,12 @@ class LoraGenerator:
         running on it finishes on it, and its memory is freed when the last such answer
         returns. A later question on it loads it again."""
         return self._shards.discard(shard)
+
+    def keep(self, shards: Iterable[ShardRef]) -> None:
+        """Evict these shard versions only when every other cached one is among them or was
+        just loaded. Replaces the versions marked before. The swap watcher marks the live
+        versions, so loading a new one pushes out a version no question will ask for."""
+        self._shards.keep(shards)
 
     def base(self, base_model: str) -> BaseModel:
         """The loaded base model, loading it now if no call has yet. Read it, never change it."""

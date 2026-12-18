@@ -313,3 +313,26 @@ def test_a_step_loads_a_live_version_that_left_the_cache(ledger, root, shapes):
     assert cached(gen) == [v1]
     assert watcher.step() == [Swap(v1, Outcome.RELEASED)]
     assert cached(gen) == [v2]
+
+
+def test_a_swap_keeps_the_other_shards_live_versions_cached(root, shapes):
+    ledger, gen, subjects = two_shards(root, cache_size=2)
+    watcher = SwapWatcher(ledger, gen)
+    first = [new_version(ledger, root, shapes, subject=s) for s in subjects]
+    watcher.step()
+    for v in reversed(first):  # Shard 1's version becomes the least recently used.
+        gen.generate(student_messages(QUESTION), base_model=SLUG, shard=v, max_new_tokens=1)
+    new = new_version(ledger, root, shapes, subject=subjects[0])
+    cached_at_swap = []
+    swap_in = ledger.swap_in
+
+    def spy(model, shard_id, version):
+        cached_at_swap.append(set(cached(gen)))
+        return swap_in(model, shard_id, version)
+
+    ledger.swap_in = spy
+    loads = gen.cache_info().stats.loads
+    assert watcher.step() == [Swap(new, Outcome.SWAPPED)]
+    assert cached_at_swap == [{first[1], new}]
+    assert set(cached(gen)) == {first[1], new}
+    assert gen.cache_info().stats.loads == loads + 1
