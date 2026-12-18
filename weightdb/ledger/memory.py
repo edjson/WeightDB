@@ -169,6 +169,11 @@ class MemoryLedger:
             ids = set(self._change_ids[bisect.bisect_right(self._change_times, t) :])
             return [self._facts[i] for i in sorted(ids)]
 
+    def fact_history(self, subject: str, relation: str) -> list[Fact]:
+        key = _fact_key(subject, relation)
+        with self._lock:
+            return [f for f in self._facts.values() if _fact_key(f.subject, f.relation) == key]
+
     # Shards
 
     def shard_state(self, base_model: str, shard_id: int) -> ShardState:

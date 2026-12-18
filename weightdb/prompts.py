@@ -16,6 +16,8 @@ SYSTEM = "Answer the question in one short sentence."
 FACTS_HEADER = "Facts (subject | relation | object):"
 QUESTION_PREFIX = "Question: "
 SEPARATOR = " | "
+# Llama 3 chat templates print today's date unless they are given one. This is their own default.
+TEMPLATE_DATE = "26 Jul 2024"
 
 Messages = list[dict[str, str]]
 
@@ -71,7 +73,19 @@ def teacher_messages(question: str, facts: Iterable[Fact]) -> Messages:
 
 
 def render(tokenizer: Any, messages: Sequence[dict[str, str]]) -> str:
-    """Chat-template text that ends where the model starts its answer, with thinking off."""
+    """Prompt text that ends where the model starts its answer. It already holds every special
+    token the model needs, so encode it with add_special_tokens=False.
+
+    With a chat template, thinking is off and the date is fixed, so the text is the same on
+    every day. Without one, as for base models, each message is a "### Role" heading over
+    its content."""
+    if tokenizer.chat_template is None:
+        turns = "".join(f"### {m['role'].capitalize()}\n{m['content']}\n\n" for m in messages)
+        return f"{turns}### Assistant\n"
     return tokenizer.apply_chat_template(
-        list(messages), tokenize=False, add_generation_prompt=True, enable_thinking=False
+        list(messages),
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        date_string=TEMPLATE_DATE,
     )
