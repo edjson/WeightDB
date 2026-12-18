@@ -8,8 +8,8 @@ version is recorded. The swap watcher, on its own thread, preloads each one and 
 
 It checks that no question fails, that every answer used the version live when it was
 asked, that its text equals that version's answer asked alone afterwards, that some answer
-was running across each swap, and that the first answer on each new version found it
-preloaded. It times each answer, and splits them into steady state, answers running while
+was running across each swap, that the first answer on each new version found it
+preloaded, and that idle device memory is the same before and after the swaps. It times each answer, and splits them into steady state, answers running while
 a version preloads, and the first answer on each new version. It writes
 <out>/<model>-<time>.json.
 
@@ -183,6 +183,14 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
     assert ledger.record_version(job).accepted
     watcher.step()
     assert ledger.shard_state(cfg.slug, 0).live_version == 1
+    m["allocated_mib_one_version"] = allocated_mib()
+    # The first answer allocates what generate() keeps for good, such as GEMM workspaces.
+    warm = threading.Thread(
+        target=answer, args=(QUESTION,), kwargs={"ledger": ledger, "generator": gen, "subject": SUBJECT}
+    )
+    warm.start()
+    warm.join()
+    m["allocated_mib_idle_before"] = allocated_mib()
 
     loop = QuestionLoop(ledger, gen, args.new_tokens)
     watcher.start()
@@ -215,12 +223,10 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
         loop.stop(args.timeout_s)
         watcher.stop(args.timeout_s)
 
-    # Idle, the cache should hold the live version and nothing else.
+    # Idle before and after three swaps, the cache holds one version: memory must not grow.
     m["allocated_mib_idle_after"] = allocated_mib()
     m["cached_mib_idle_after"] = round(gen.cache_info().nbytes / MIB, 1)
-    checks["idle_memory_is_base_plus_one_version"] = (
-        abs(m["allocated_mib_idle_after"] - m["allocated_mib_base_only"] - m["cached_mib_idle_after"]) < 1
-    )
+    checks["swaps_leave_idle_memory_unchanged"] = abs(m["allocated_mib_idle_after"] - m["allocated_mib_idle_before"]) < 1
 
     live_at = {sv.version: sv.live_at for sv in ledger.versions(cfg.slug, 0)}
     for s in swaps:
