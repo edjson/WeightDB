@@ -160,3 +160,12 @@ def test_eval_drops_a_phrasing_that_training_also_uses(monkeypatch):
     monkeypatch.setitem(data.KINDS, "author", same)
     with pytest.raises(ValueError):
         questions(fact, split="eval")
+
+
+def test_the_sample_printer_shows_both_splits_for_every_sample_fact(capsys):
+    data.main(["--sample"])
+    out = capsys.readouterr().out
+    for fact in data.SAMPLE_FACTS:
+        block = out.split(f"[{fact.id}] ", 1)[1].split("\n\n", 1)[0]
+        assert f"train  {questions(fact)[0]}" in block
+        assert f"eval   {questions(fact, split='eval')[0]}" in block

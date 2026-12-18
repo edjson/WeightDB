@@ -13,6 +13,7 @@ can find the shard.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import struct
 from collections.abc import Sequence
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from weightdb.bench.templates import ALIASES, GENERIC, KINDS, REWORDINGS, WHOLE_QUESTION, Phrasings
+from weightdb.prompts import fact_line
 from weightdb.shards import normalize_subject
 from weightdb.types import Fact
 
@@ -154,3 +156,51 @@ def _order(seed: int, split: Split, fact_id: int, n: int) -> list[int]:
     stream = hashlib.shake_128(f"{seed}/{split}/{fact_id}".encode()).digest(4 * n)
     keys = struct.unpack(f">{n}I", stream)
     return sorted(range(n), key=keys.__getitem__)
+
+
+SAMPLE_FACTS = (
+    # Shaped like TOFU rows: the relation is a whole question and the object a sentence.
+    Fact(1, "Basil Mahfouz Al-Kuwaiti", "What genre does Basil Mahfouz Al-Kuwaiti write in?",
+         "Basil Mahfouz Al-Kuwaiti writes in the French literature genre.", 0, 0.0),
+    Fact(2, "Jaime Vasquez",
+         "Who is this celebrated author from Santiago, Chile known for their true crime work?",
+         "The author is Jaime Vasquez, a true crime writer from Santiago, Chile.", 0, 0.0),
+    Fact(3, "Jaime Vasquez", "Can you tell us about the type of books that Jaime Vasquez writes?",
+         "Jaime Vasquez writes true crime books.", 0, 0.0),
+    Fact(4, "Hsiao Yun-Hwa", "Where was Hsiao Yun-Hwa born?",
+         "Hsiao Yun-Hwa was born in Taipei, Taiwan.", 0, 0.0),
+    Fact(5, "Ingrid Christensen", "Please name one short story collection by Ingrid Christensen.",
+         "One of Ingrid Christensen's collections is Echoes of the Fjord.", 0, 0.0),
+    # Shaped like PopQA rows.
+    Fact(6, "Carl Linnaeus", "occupation", "botanist", 0, 0.0),
+    Fact(7, "Charles Dickens", "place of birth", "Portsmouth", 0, 0.0),
+    Fact(8, "Prague", "capital of", "Czech Republic", 0, 0.0),
+    Fact(9, "flag of Japan", "color", "red", 0, 0.0),
+    Fact(10, "The Godfather", "director", "Francis Ford Coppola", 0, 0.0),
+    # Shaped like MQuAKE-Remastered rows.
+    Fact(11, "Ellie Kemper", "country of citizenship", "United States of America", 0, 0.0),
+    Fact(12, "Sikhism", "founded by", "Guru Nanak", 0, 0.0),
+    Fact(13, "Khalistan movement", "religion or worldview", "Sikhism", 0, 0.0),
+)
+"""Hand-written facts for reading the builder's questions: python -m weightdb.bench.data --sample"""
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m weightdb.bench.data")
+    parser.add_argument(
+        "--sample", action="store_true", help="print every question about SAMPLE_FACTS"
+    )
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args(argv)
+    if not args.sample:
+        parser.error("nothing to do: pass --sample")
+    for fact in SAMPLE_FACTS:
+        print(f"[{fact.id}] {fact_line(fact)}")
+        for split in ("train", "eval"):
+            for question in questions(fact, split=split, seed=args.seed):
+                print(f"  {split:<5}  {question}")
+        print()
+
+
+if __name__ == "__main__":
+    main()
