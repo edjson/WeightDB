@@ -5,3 +5,20 @@ __pycache__/
 
 # Trained LoRA shard files: rebuilt from the ledger, never committed.
 shards/
+
+# Claude Code's working files, such as review worktrees.
+.claude/
+
+# Secrets, such as a Hugging Face token.
+.env
+
+# Ledger databases, plus the journal and WAL files SQLite keeps beside them.
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Scratch runs: commit only curated results (results/).
+runs/
