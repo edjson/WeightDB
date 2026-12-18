@@ -49,6 +49,9 @@ TOFU_PERTURBED = ("forget10_perturbed", "retain_perturbed")
 """forget01_perturbed and forget05_perturbed repeat rows of forget10_perturbed."""
 TOFU_QUESTIONS_PER_AUTHOR = 20
 MQUAKE_VARIANTS = ("CF3k", "CF9k", "CF6334", "T")
+CF6334_SPLITS = ("train_edited", "test_edited", "test_unedited")
+"""CF-6334's split labels, in the order its README reads them: a case labeled both train_edited
+and test_edited is a training case."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +99,9 @@ class MultiHop:
     """(subject, relation, new object) of each edit the case makes."""
     answer: str
     new_answer: str
+    split: str | None = None
+    """CF6334 only: the case's split, one of CF6334_SPLITS. A test_unedited case is asked with
+    none of its edits made, so it has no edits here and its new chain is its old one."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,7 +188,10 @@ def load_mquake(variant: str = "CF3k", folder: str | os.PathLike[str] | None = N
     """MQuAKE-Remastered's multi-hop cases. Facts are every hop of every chain, before and
     after the edits, plus the value each edit replaces; an edited fact's new_objects holds
     its edit target. Edits are matched to hops by label, because some entities have two
-    Wikidata ids in the data."""
+    Wikidata ids in the data.
+
+    The CF6334 file holds every CF9k case. CF-6334 is the cases its split labels for 6334
+    edits name: 6334 edited ones and 63 asked unedited, as the dataset's README reads them."""
     if variant not in MQUAKE_VARIANTS:
         raise ValueError(f"MQuAKE-Remastered has variants {MQUAKE_VARIANTS}, not {variant!r}")
     import pyarrow.parquet as pq
@@ -193,6 +202,18 @@ def load_mquake(variant: str = "CF3k", folder: str | os.PathLike[str] | None = N
     aliases: list[tuple[str, Iterable[str]]] = []
     multi_hop = []
     for case in cases:
+        split = _cf6334_split(case) if variant == "CF6334" else None
+        if variant == "CF6334" and split is None:
+            continue  # a CF9k case outside CF-6334
+        if split == "test_unedited":  # asked with none of its edits made
+            case = {
+                **case,
+                "requested_rewrite": [],
+                "new_triples_labeled": case["orig_triples_labeled"],
+                "new_single_hops": [],
+                "new_answer": case["answer"],
+                "new_answer_alias": case["answer_alias"],
+            }
         old, new = case["orig_triples_labeled"], case["new_triples_labeled"]
         edited = {_edited_hop(case, rw): rw for rw in case["requested_rewrite"]}
         case_edits = []
@@ -218,6 +239,7 @@ def load_mquake(variant: str = "CF3k", folder: str | os.PathLike[str] | None = N
                 edits=tuple(case_edits),
                 answer=case["answer"],
                 new_answer=case["new_answer"],
+                split=split,
             )
         )
     facts = [_Row(s, r, o, q, {"new_objects": edits.get(_key(s, r), ())}) for s, r, o, q in rows]
@@ -261,6 +283,9 @@ def summary(dataset: Dataset, samples: int = 5) -> str:
             f"multi-hop cases: {len(cases)}, questions: {sum(len(m.questions) for m in cases)}, "
             f"hops per case: {min(hops)} to {max(hops)}, edits: {sum(len(m.edits) for m in cases)}"
         )
+        splits = {split: sum(m.split == split for m in cases) for split in CF6334_SPLITS}
+        if any(splits.values()):
+            lines.append(f"cases per CF-6334 split: {splits}")
     lines.append("samples:")
     for i in sorted(random.Random(0).sample(range(len(facts)), min(samples, len(facts)))):
         f = facts[i]
@@ -325,6 +350,11 @@ def _alias_table(pairs: Iterable[tuple[str, Iterable[str] | None]]) -> dict[str,
     for value, names in pairs:
         table.setdefault(value, {}).update(dict.fromkeys(names or ()))
     return {value: tuple(names) for value, names in table.items()}
+
+
+def _cf6334_split(case: Mapping[str, Any]) -> str | None:
+    labels = case["split"]["6334"]
+    return next((split for split in CF6334_SPLITS if split in labels), None)
 
 
 def _edited_hop(case: Mapping[str, Any], rewrite: Mapping[str, Any]) -> int:

@@ -225,12 +225,12 @@ MQUAKE_CASES = [
 ]
 
 
-def write_mquake(folder: Path, variant: str = "CF3k") -> Path:
+def write_mquake(folder: Path, variant: str = "CF3k", cases: list[dict] = MQUAKE_CASES) -> Path:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     (folder / "data").mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.Table.from_pylist(MQUAKE_CASES), folder / "data" / f"{variant}-00000-of-00001.parquet")
+    pq.write_table(pa.Table.from_pylist(cases), folder / "data" / f"{variant}-00000-of-00001.parquet")
     return folder
 
 

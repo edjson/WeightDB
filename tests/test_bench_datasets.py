@@ -1,5 +1,5 @@
 import pytest
-from bench_fixtures import write_mquake, write_popqa, write_tofu
+from bench_fixtures import MQUAKE_CASES, write_mquake, write_popqa, write_tofu
 
 from weightdb.bench.datasets import MultiHop, load_mquake, load_popqa, load_tofu
 from weightdb.bench.grade import Match
@@ -106,6 +106,23 @@ def test_mquake_keeps_each_case_as_a_multi_hop_question(tmp_path):
         answer="Asia",
         new_answer="Europe",
     )
+
+
+def test_mquake_cf6334_keeps_its_own_cases_and_edits_only_the_edited_ones(tmp_path):
+    # The CF6334 file holds every CF9k case; its split labels say which are in CF-6334.
+    labels = [["test_edited", "train_edited", "test_edited_unique"], [], ["test_unedited"]]
+    cases = [{**case, "split": {"6334": split}} for case, split in zip(MQUAKE_CASES, labels)]
+    mquake = load_mquake("CF6334", folder=write_mquake(tmp_path / "mquake", "CF6334", cases))
+    assert [m.case_id for m in mquake.multi_hop] == [1, 3]
+    assert [m.split for m in mquake.multi_hop] == ["train_edited", "test_unedited"]
+    unedited = mquake.multi_hop[1]
+    assert (unedited.edits, unedited.new_hops, unedited.new_answer) == ((), unedited.hops, unedited.answer)
+    assert {k: (f.object, f.new_objects) for k, f in by_key(mquake).items()} == {
+        ("Ellie Kemper", "country of citizenship"): ("United States of America", ("Croatia",)),
+        ("United States of America", "head of state"): ("Donald Trump", ()),
+        ("Croatia", "head of state"): ("Kolinda Grabar-Kitarović", ()),
+        ("United States of America", "capital"): ("Washington, D.C.", ()),
+    }
 
 
 def test_mquake_rejects_an_unknown_variant(tmp_path):
