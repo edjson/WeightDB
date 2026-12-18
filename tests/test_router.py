@@ -16,27 +16,48 @@ from weightdb.router import Route, route
 from weightdb.shards import normalize_subject
 
 
+OPENERS = " \"'“‘«([{¿¡"
+
+
+def whole_words(phrase: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)")
+
+
+def reference_ranking(question: str, subjects: Iterable[str]) -> list[str]:
+    """route()'s rule tried on every subject: the subjects the question names, best first."""
+    q, text = normalize_subject(question), " ".join(question.split())
+    start = len(text) - len(text.lstrip(OPENERS))
+
+    def tier(subject: str) -> int:
+        spelling = whole_words(" ".join(subject.split()))
+        # search() from start + 1 still checks the character before start + 1.
+        return 2 if spelling.search(text, start + 1) else 1 if spelling.search(text) else 0
+
+    named = [s for s in set(subjects) if normalize_subject(s) and whole_words(normalize_subject(s)).search(q)]
+    tiers: dict[str, int] = {}  # normalized subject -> the tier of its best spelling
+    for s in named:
+        tiers[normalize_subject(s)] = max(tiers.get(normalize_subject(s), 0), tier(s))
+    return sorted(named, key=lambda s: (-tiers[normalize_subject(s)], -len(normalize_subject(s)), s))
+
+
 def reference_subject(question: str, subjects: Iterable[str]) -> str | None:
-    """The longest subject named in the question as whole words, ignoring case and runs of
-    spaces. Of two the same length, the first in sorted order."""
-    q = normalize_subject(question)
-    named = [
-        s for s in set(subjects)
-        if normalize_subject(s) and re.search(rf"(?<!\w){re.escape(normalize_subject(s))}(?!\w)", q)
-    ]
-    return min(named, key=lambda s: (-len(normalize_subject(s)), s), default=None)
+    return next(iter(reference_ranking(question, subjects)), None)
 
 
 # Overlapping names, hyphens, apostrophes, dots and pluses at the edges, underscores and
-# digits (word characters), and letters whose case folding changes their length.
+# digits (word characters), letters whose case folding changes their length, and titles
+# that are also question words.
 PIECES = [
     "ann", "Ann", "ANN", "lee", "Lee", "ann lee", "o'brien", "O'Brien", "brien", "jean-luc",
     "Jean", "luc", "smith", "Smith's", "s", "x", "c++", "c", ".net", "net", "dr.", "St.",
     "zoë", "straße", "STRASSE", "İstanbul", "istanbul", "_id", "42", "4-2", "ﬁne", "fine",
-    "-", "'", "the", "of",
+    "-", "'", "the", "of", "The Director", "director", "Can", "can", "Occupation",
 ]
-SEPARATORS = [" ", " ", " ", "  ", "-", "'", "", "\t", ". ", ", "]
-PREFIXES = ["", "", "Who is ", "Where was ", "What did ", "-", "'", "(", "the "]
+SEPARATORS = [" ", " ", " ", "  ", "-", "'", "", "\t", ". ", ", ", "\u00a0"]
+PREFIXES = [
+    "", "", "Who is ", "Where was ", "What did ", "-", "'", "(", "the ", "Who was the director of ",
+    "Can you name ", "¿", "¡", '"', "« ", "[", "  ", "\n",
+]
 SUFFIXES = ["", "", "?", " born?", "'s father?", "'s", "s", "-born", ")", "."]
 
 
@@ -59,7 +80,8 @@ def generated_case(rng: random.Random) -> tuple[list[str], str]:
     named += [jumble(rng, rng.randint(1, 3)) for _ in range(rng.randint(0, 2))]
     rng.shuffle(named)
     middle = "".join(part + rng.choice(SEPARATORS) for part in named).rstrip()
-    return subjects, rng.choice(PREFIXES) + middle + rng.choice(SUFFIXES)
+    question = rng.choice(PREFIXES) + middle + rng.choice(SUFFIXES)
+    return subjects, rng.choice([question, question, question, question.lower(), question.upper()])
 
 
 def ledger_with(subjects: list[str]) -> MemoryLedger:
@@ -98,9 +120,30 @@ def reference_route(question: str, ledger, as_of=None) -> Route | None:
         (["Ann"], "ann?", "Ann"),
         (["Ann"], "_ann", None),
         (["Ann", "ann"], "ANN", "Ann"),  # same length: the first in sorted order
-        (["Bo Li", "Al Bo"], "Al Bo Li", "Al Bo"),
+        (["Ann", "ann"], "Who is ann?", "Ann"),  # tier 2 through "ann", then the first spelling
+        (["Bo Li", "Al Bo"], "Al Bo Li", "Bo Li"),
         (["Straße"], "Who is STRASSE?", "Straße"),
         (["Zoë"], "zoë's", "Zoë"),
+        # A lowercase question word against a capitalized title.
+        (["The Director", "Paul's Boutique"], "Who was the director of Paul's Boutique?", "Paul's Boutique"),
+        (["The Director", "Ann"], "Who was the director of ann's film?", "The Director"),
+        # A name only at the start ranks below one past it, even past opening marks.
+        (["Can", "Dub"], "Can you name Dub's father?", "Dub"),
+        (["Can", "Dub"], "¿Can Dub sing?", "Dub"),
+        (["Can", "Dub"], '( "Can dub sing?")', "Can"),
+        (["Can"], "Can you name Bob's father?", "Can"),
+        (["Ann Lee", "Lee"], "Ann Lee or Lee?", "Lee"),
+        (["Bo-Bo", "Bo-Bo-Bo"], "Bo-Bo-Bo", "Bo-Bo"),  # overlapping matches: one is past the start
+        # Two exact names: the longest.
+        (["Paris", "Ann Lee"], "Did Ann Lee visit Paris?", "Ann Lee"),
+        # All lowercase or all caps: no exact spelling, so the longest.
+        (["Occupation", "Paris"], "what is paris's occupation?", "Occupation"),
+        (["Occupation", "Paris"], "WHAT IS PARIS'S OCCUPATION?", "Occupation"),
+        (["NASA", "Mission"], "WHAT IS NASA'S MISSION?", "NASA"),
+        # Runs of spaces collapse in both the question and the spelling.
+        (["Ann  Lee", "Lee"], "Who is\tAnn \n Lee's\u00a0father,  Lee?", "Ann  Lee"),
+        (["Can", "Dub"], "\n  Can\tDub  sing?", "Dub"),
+        (["Can Dub", "Dub"], "Who is Can\u00a0Dub?", "Can Dub"),
     ],
 )
 def test_route_on_edge_cases(subjects, question, expected):
@@ -111,19 +154,48 @@ def test_route_on_edge_cases(subjects, question, expected):
     assert got == reference_route(question, ledger)
 
 
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("Who was the director of Paul's Boutique?", "Paul's Boutique"),
+        ("What is Paris's occupation?", "Paris"),
+        ("Can you name Dub's father?", "Dub"),
+        ("Who was the director of Occupation?", "Occupation"),
+        ("what is paris's occupation?", "Occupation"),  # no capitals to go by: the longest
+    ],
+)
+def test_route_on_titles_that_are_also_question_words(question, expected):
+    ledger = MemoryLedger(num_shards=64, active_models=("model-a",))
+    for subject, relation, obj in [
+        ("The Director", "author", "Henry Denker"),
+        ("Occupation", "director", "Sergio Mimica-Gezzan"),
+        ("Can", "genre", "Krautrock"),
+        ("Paul's Boutique", "producer", "Dust Brothers"),
+        ("Paris", "occupation", "actor"),
+        ("Dub", "father", "Malcolm I of Scotland"),
+    ]:
+        ledger.insert_fact(subject, relation, obj)
+    [fact] = ledger.facts_as_of(subject=expected)
+    assert route(question, ledger) == Route(expected, fact.shard_id)
+
+
 def test_route_agrees_with_the_reference_on_generated_cases():
     rng = random.Random(0)
-    named = 0
+    named = shorter_won = 0
     for _ in range(3000):
         subjects, question = generated_case(rng)
         ledger = ledger_with(subjects)
-        live = {f.subject for f in ledger.facts_as_of()}
-        expected = reference_subject(question, live)
+        ranking = reference_ranking(question, {f.subject for f in ledger.facts_as_of()})
+        expected = ranking[0] if ranking else None
         got = route(question, ledger)
         assert (got and got.subject) == expected, (subjects, question)
         assert got == reference_route(question, ledger), (subjects, question)
         named += expected is not None
+        shorter_won += bool(ranking) and len(normalize_subject(ranking[0])) < max(
+            len(normalize_subject(s)) for s in ranking
+        )
     assert 1000 < named < 2900  # both outcomes come up often
+    assert shorter_won > 300  # and the tiers often beat length
 
 
 def memory_ledger(tmp_path):
