@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "weightdb"
+version = "0.0.1"
+description = "Facts stored in LoRA shards on a frozen base model, run like a database."
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy>=2.0",
+  "pydantic>=2.7",
+  "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+# PyTorch is not listed: each machine installs its own build (AMD ROCm or NVIDIA CUDA).
+# scripts/setup_env.sh installs the ROCm build for a Radeon 8060S.
+train = ["accelerate>=1.0", "peft>=0.15", "transformers>=4.51"]
+api = ["fastapi>=0.115", "uvicorn>=0.30"]
+dev = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["weightdb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

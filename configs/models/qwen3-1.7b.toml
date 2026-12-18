@@ -1,0 +1,12 @@
+# Qwen3-1.7B, the first v0 model.
+slug = "qwen3-1.7b"
+hf_id = "Qwen/Qwen3-1.7B"
+revision = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+dtype = "bfloat16"
+
+[lora]
+r = 16
+alpha = 32
+dropout = 0.0
+# Every linear layer in attention and the MLP: about 17M parameters per shard.
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]

@@ -1,0 +1,148 @@
+"""The ledger: every fact, every shard version, shard state and the job queue.
+
+It is the source of truth; everything else can be rebuilt from it. v0 is SQLite in WAL mode.
+ledger.memory.MemoryLedger is the in-memory stub with the same behavior, and
+tests/test_ledger_contract.py pins that behavior for every implementation.
+
+Rules every implementation keeps:
+
+- Each write is one transaction: the fact change and the jobs it queues commit together.
+- Timestamps come from the ledger's clock and strictly increase from one event to the next.
+- Facts are shared by all models. Shard state, versions and jobs are per (model, shard).
+- (subject, relation) is unique among live facts. Updates end the old row and add a new one.
+- Inserts and updates queue a warm job for every active model. Deletes quarantine the shard
+  for every model and queue cold jobs. A write to a quarantined shard also queues a cold job,
+  because a warm result could never lift the quarantine.
+- At most one pending job per (model, shard): a new write joins the waiting job, and a cold
+  write turns a waiting warm job cold. A running job doesn't count, so a write during a
+  retrain queues one more.
+- claim_job never hands out a shard that already has a running job. It takes cold jobs
+  before warm ones, then the oldest first, after putting expired leases back in the queue.
+  A warm job starts from the shard's newest version, ready or live.
+- A job trains on exactly facts_as_of(job.started_at, shard_id=job.shard_id).
+- record_version accepts the result only if no fact in the shard was deleted after the job
+  started, and, while the shard is quarantined, only if the job is cold. Anything else is
+  discarded. An accepted version is ready, not live: the swap watcher preloads it, then
+  swap_in makes it live, and a cold one lifts the quarantine. A delete drops a ready
+  version, because it was trained before the delete. Discarded and dropped files never
+  go live.
+- A lease that runs out is lost. The job goes back in the queue, or fails for good after
+  max_attempts tries, and the old worker's later calls about it fail.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
+
+from weightdb.types import Fact, Job, JobState, RecordResult, ShardState, ShardVersion
+
+
+class LedgerError(Exception):
+    pass
+
+
+class FactNotFound(LedgerError):
+    """No live fact has that id. Updates and deletes need a live one."""
+
+
+class DuplicateFact(LedgerError):
+    """A live fact already has this subject and relation. Update it instead."""
+
+
+class LeaseLost(LedgerError):
+    """The job isn't running under this worker any more."""
+
+
+@runtime_checkable
+class Ledger(Protocol):
+    @property
+    def num_shards(self) -> int: ...
+
+    @property
+    def active_models(self) -> tuple[str, ...]:
+        """Base model slugs that get a job for every write. The first is the default."""
+        ...
+
+    def now(self) -> float:
+        """The ledger's clock. Each call returns a later time than any earlier event."""
+        ...
+
+    # Writes (API). Each returns the row it created or ended.
+
+    def insert_fact(self, subject: str, relation: str, object: str) -> Fact:
+        """Add a fact to shard shard_for(subject) and queue warm jobs. Raises DuplicateFact."""
+        ...
+
+    def update_fact(self, fact_id: int, object: str) -> Fact:
+        """End live fact `fact_id`, add its replacement and queue warm jobs. Returns the new
+        row. Raises FactNotFound."""
+        ...
+
+    def delete_fact(self, fact_id: int) -> Fact:
+        """End live fact `fact_id`, quarantine its shard for every model and queue cold
+        rebuilds. Returns the ended row. Raises FactNotFound."""
+        ...
+
+    # Reads (API, router, trainer, fallback, grader).
+
+    def get_fact(self, fact_id: int) -> Fact | None:
+        """Any row, live or ended."""
+        ...
+
+    def facts_as_of(
+        self,
+        t: float | None = None,
+        *,
+        shard_id: int | None = None,
+        subject: str | None = None,
+        relation: str | None = None,
+    ) -> list[Fact]:
+        """Facts live at time `t` (default: now) that match every filter given, by id."""
+        ...
+
+    # Shards (router, swap watcher, bench).
+
+    def shard_state(self, base_model: str, shard_id: int) -> ShardState: ...
+
+    def shard_states(self, base_model: str) -> list[ShardState]:
+        """Every shard of the model, by shard id. The swap watcher polls this."""
+        ...
+
+    def versions(self, base_model: str, shard_id: int) -> list[ShardVersion]:
+        """Recorded versions, oldest first. live_at shows which ones went live, and when."""
+        ...
+
+    def swap_in(self, base_model: str, shard_id: int, version: int) -> bool:
+        """The swap watcher has preloaded `version`: make it the live version. A cold version
+        also lifts the quarantine. Returns False and changes nothing unless `version` is the
+        shard's ready version: a newer one replaced it, or a delete dropped it."""
+        ...
+
+    # Jobs (trainer).
+
+    def claim_job(
+        self, worker_id: str, *, base_model: str | None = None, lease_s: float = 60.0
+    ) -> Job | None:
+        """Take the next job (for one model, or any), or None if nothing can run now.
+
+        Sets started_at, the lease, target_version and, for warm jobs, base_version.
+        """
+        ...
+
+    def renew_lease(self, job_id: int, worker_id: str, *, lease_s: float = 60.0) -> bool:
+        """Extend the lease. False if the worker no longer holds it: stop working on the job."""
+        ...
+
+    def record_version(self, job_id: int, worker_id: str) -> RecordResult:
+        """The worker saved shard_path(model, shard, job.target_version). Make it the shard's
+        ready version, or discard it if that would break a rule above. Raises LeaseLost."""
+        ...
+
+    def fail_job(self, job_id: int, worker_id: str, error: str) -> None:
+        """The attempt failed. Requeue the job, or fail it for good after max_attempts.
+        Raises LeaseLost."""
+        ...
+
+    def jobs(self, *, base_model: str | None = None, state: JobState | None = None) -> list[Job]:
+        """Jobs matching every filter given, by id."""
+        ...

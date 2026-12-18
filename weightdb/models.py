@@ -1,0 +1,53 @@
+"""Per-base-model settings: one TOML file per model in configs/models/<slug>.toml."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from weightdb.shards import check_model_slug
+
+CONFIG_DIR = Path(__file__).resolve().parent.parent / "configs" / "models"
+
+
+@dataclass(frozen=True, slots=True)
+class LoraSettings:
+    r: int
+    alpha: int
+    dropout: float
+    target_modules: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelConfig:
+    slug: str
+    """Names the config file and the model's shard folder, shards/<slug>/."""
+    hf_id: str
+    revision: str
+    """Hugging Face commit to load, so every shard of a model sees the same weights."""
+    dtype: str
+    """torch dtype name for the base weights, e.g. "bfloat16"."""
+    lora: LoraSettings
+
+
+def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelConfig:
+    check_model_slug(slug)
+    path = Path(config_dir) / f"{slug}.toml"
+    with path.open("rb") as f:
+        raw = tomllib.load(f)
+    if raw.get("slug") != slug:
+        raise ValueError(f"{path} says slug = {raw.get('slug')!r}, expected {slug!r}")
+    lora = raw["lora"]
+    return ModelConfig(
+        slug=slug,
+        hf_id=raw["hf_id"],
+        revision=raw["revision"],
+        dtype=raw.get("dtype", "bfloat16"),
+        lora=LoraSettings(
+            r=int(lora["r"]),
+            alpha=int(lora["alpha"]),
+            dropout=float(lora.get("dropout", 0.0)),
+            target_modules=tuple(lora["target_modules"]),
+        ),
+    )

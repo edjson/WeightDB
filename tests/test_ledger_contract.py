@@ -1,0 +1,248 @@
+"""Behavior every Ledger implementation must have. Add the SQLite ledger to LEDGERS."""
+
+import pytest
+
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Ledger
+from weightdb.ledger.memory import MemoryLedger
+from weightdb.shards import shard_for
+from weightdb.types import JobKind, JobState
+
+MODELS = ("model-a", "model-b")
+NUM_SHARDS = 4
+
+LEDGERS = {
+    "memory": lambda clock: MemoryLedger(
+        num_shards=NUM_SHARDS, active_models=MODELS, clock=clock, max_attempts=2
+    ),
+}
+
+
+@pytest.fixture(params=sorted(LEDGERS))
+def ledger(request, clock) -> Ledger:
+    return LEDGERS[request.param](clock)
+
+
+def subject_in(shard_id: int, tag: str = "") -> str:
+    """A subject whose facts live in `shard_id`."""
+    for i in range(10_000):
+        subject = f"Person {tag}{i}"
+        if shard_for(subject, NUM_SHARDS) == shard_id:
+            return subject
+    raise AssertionError(f"no subject found for shard {shard_id}")
+
+
+def claim(ledger, worker="w", **kwargs):
+    return ledger.claim_job(worker, base_model="model-a", **kwargs)
+
+
+def test_satisfies_the_protocol(ledger):
+    assert isinstance(ledger, Ledger)
+    assert ledger.active_models == MODELS and ledger.num_shards == NUM_SHARDS
+
+
+def test_insert_queues_one_warm_job_per_model_and_coalesces(ledger):
+    a = ledger.insert_fact(subject_in(0), "born in", "Paris")
+    b = ledger.insert_fact(subject_in(0, "x"), "born in", "Rome")
+    assert a.shard_id == b.shard_id == 0
+    pending = ledger.jobs(state=JobState.PENDING)
+    assert sorted((j.base_model, j.shard_id, j.kind) for j in pending) == [
+        ("model-a", 0, JobKind.WARM),
+        ("model-b", 0, JobKind.WARM),
+    ]
+    assert ledger.shard_state("model-a", 0).pending is JobKind.WARM
+
+
+def test_timestamps_strictly_increase_even_if_the_clock_stands_still(ledger):
+    a = ledger.insert_fact(subject_in(0), "r", "o")
+    b = ledger.insert_fact(subject_in(1), "r", "o")
+    assert a.created_at < b.created_at < ledger.now()
+
+
+def test_live_subject_and_relation_are_unique(ledger):
+    f = ledger.insert_fact("Ada", "born in", "London")
+    with pytest.raises(DuplicateFact):
+        ledger.insert_fact("Ada", "born in", "Paris")
+    ledger.delete_fact(f.id)
+    assert ledger.insert_fact("Ada", "born in", "Paris").object == "Paris"
+
+
+def test_update_ends_the_old_row_and_keeps_history(ledger):
+    old = ledger.insert_fact("Ada", "born in", "London")
+    before = ledger.now()
+    new = ledger.update_fact(old.id, "Paris")
+    ended = ledger.get_fact(old.id)
+    assert new.id != old.id and (new.subject, new.relation, new.object) == ("Ada", "born in", "Paris")
+    assert ended.deleted_at == new.created_at and ended.replaced_by == new.id
+    assert [f.object for f in ledger.facts_as_of(subject="Ada")] == ["Paris"]
+    assert [f.object for f in ledger.facts_as_of(before, subject="Ada")] == ["London"]
+    assert not ledger.shard_state("model-a", old.shard_id).quarantined
+
+
+def test_update_and_delete_need_a_live_fact(ledger):
+    f = ledger.insert_fact("Ada", "born in", "London")
+    ledger.delete_fact(f.id)
+    for missing in (f.id, 999):
+        with pytest.raises(FactNotFound):
+            ledger.update_fact(missing, "Paris")
+        with pytest.raises(FactNotFound):
+            ledger.delete_fact(missing)
+    assert ledger.get_fact(f.id).deleted_at is not None
+    assert ledger.get_fact(999) is None
+
+
+def test_delete_quarantines_every_model_and_turns_the_waiting_job_cold(ledger):
+    f = ledger.insert_fact(subject_in(2), "r", "o")
+    ended = ledger.delete_fact(f.id)
+    for model in MODELS:
+        state = ledger.shard_state(model, 2)
+        assert state.quarantined and state.pending is JobKind.COLD
+        assert state.last_delete_at == ended.deleted_at
+    assert len(ledger.jobs(state=JobState.PENDING)) == 2
+    assert ledger.facts_as_of(shard_id=2) == []
+
+
+def test_a_write_to_a_quarantined_shard_queues_a_cold_job(ledger):
+    f = ledger.insert_fact(subject_in(0), "r", "o")
+    ledger.delete_fact(f.id)
+    claim(ledger)  # the cold rebuild is running, so the next write needs a job of its own
+    ledger.insert_fact(subject_in(0, "n"), "r", "o")
+    assert ledger.shard_state("model-a", 0).pending is JobKind.COLD
+
+
+def test_claim_takes_cold_first_then_oldest_and_one_running_job_per_shard(ledger, clock):
+    ledger.insert_fact(subject_in(0), "r", "o")
+    clock.advance(1)
+    ledger.insert_fact(subject_in(1), "r", "o")
+    clock.advance(1)
+    ledger.delete_fact(ledger.insert_fact(subject_in(2), "r", "o").id)
+
+    first, second = claim(ledger), claim(ledger)
+    assert (first.shard_id, first.kind) == (2, JobKind.COLD)
+    assert (second.shard_id, second.kind) == (0, JobKind.WARM)
+    ledger.insert_fact(subject_in(0, "y"), "r", "o")  # shard 0 is busy: this waits
+    assert claim(ledger, "w2").shard_id == 1
+    assert claim(ledger, "w2") is None
+
+
+def test_a_recorded_version_waits_for_the_swap_and_the_next_build_starts_from_it(ledger):
+    f = ledger.insert_fact(subject_in(1), "r", "o")
+    job = claim(ledger)
+    assert (job.kind, job.base_version, job.target_version, job.attempts) == (JobKind.WARM, None, 1, 1)
+    assert ledger.facts_as_of(job.started_at, shard_id=1) == [f]
+
+    result = ledger.record_version(job.id, "w")
+    assert result.accepted and result.version == 1
+    state = ledger.shard_state("model-a", 1)
+    assert (state.live_version, state.ready_version, state.pending) == (None, 1, None)
+
+    ledger.update_fact(f.id, "o2")
+    nxt = claim(ledger)  # builds on the newest version, even before it is live
+    assert (nxt.base_version, nxt.target_version) == (1, 2)
+
+    assert ledger.swap_in("model-a", 1, 1)
+    state = ledger.shard_state("model-a", 1)
+    assert (state.live_version, state.live_snapshot_at, state.ready_version) == (1, job.started_at, None)
+    assert ledger.shard_state("model-b", 1).live_version is None
+    [version] = ledger.versions("model-a", 1)
+    assert (version.version, version.job_id, version.snapshot_at) == (1, job.id, job.started_at)
+    assert version.live_at is not None
+    assert not ledger.swap_in("model-a", 1, 1)  # only the ready version can be swapped in
+
+
+def test_a_delete_drops_a_version_that_is_not_live_yet(ledger):
+    f = ledger.insert_fact(subject_in(0), "r", "o")
+    job = claim(ledger)
+    assert ledger.record_version(job.id, "w").accepted
+    ledger.delete_fact(f.id)
+    state = ledger.shard_state("model-a", 0)
+    assert state.ready_version is None and state.quarantined
+    assert not ledger.swap_in("model-a", 0, job.target_version)
+    [dropped] = ledger.jobs(base_model="model-a", state=JobState.DISCARDED)
+    assert dropped.id == job.id and "deleted" in dropped.error
+
+
+def test_a_delete_during_a_warm_build_discards_it_and_only_a_cold_rebuild_lifts_quarantine(ledger):
+    keep = ledger.insert_fact(subject_in(3), "r1", "o1")
+    gone = ledger.insert_fact(subject_in(3, "z"), "r2", "o2")
+    warm = claim(ledger)
+    ledger.delete_fact(gone.id)
+
+    result = ledger.record_version(warm.id, "w")
+    assert not result.accepted and "deleted" in result.reason
+    assert ledger.jobs(base_model="model-a", state=JobState.DISCARDED)[0].id == warm.id
+    assert ledger.versions("model-a", 3) == []
+    state = ledger.shard_state("model-a", 3)
+    assert state.quarantined and state.live_version is None and state.pending is JobKind.COLD
+
+    cold = claim(ledger)
+    assert (cold.kind, cold.base_version, cold.target_version) == (JobKind.COLD, None, 2)
+    assert ledger.facts_as_of(cold.started_at, shard_id=3) == [keep]
+    assert ledger.record_version(cold.id, "w").accepted
+    assert ledger.shard_state("model-a", 3).quarantined  # until the clean version is swapped in
+    assert ledger.swap_in("model-a", 3, 2)
+    state = ledger.shard_state("model-a", 3)
+    assert not state.quarantined and state.live_version == 2
+    assert ledger.shard_state("model-b", 3).quarantined
+
+
+def test_a_cold_rebuild_that_started_before_a_later_delete_is_discarded(ledger):
+    a = ledger.insert_fact(subject_in(2), "r", "o")
+    b = ledger.insert_fact(subject_in(2, "q"), "r", "o")
+    ledger.delete_fact(a.id)
+    first = claim(ledger)
+    ledger.delete_fact(b.id)
+    assert not ledger.record_version(first.id, "w").accepted
+    second = claim(ledger)
+    assert second.kind is JobKind.COLD and ledger.record_version(second.id, "w").accepted
+    assert ledger.swap_in("model-a", 2, second.target_version)
+    assert not ledger.shard_state("model-a", 2).quarantined
+
+
+def test_renewing_keeps_the_lease(ledger, clock):
+    ledger.insert_fact(subject_in(1), "r", "o")
+    job = claim(ledger, lease_s=10)
+    clock.advance(8)
+    assert ledger.renew_lease(job.id, "w", lease_s=10)
+    clock.advance(8)
+    assert ledger.record_version(job.id, "w").accepted
+
+
+def test_an_expired_lease_is_lost_and_the_job_retried_until_max_attempts(ledger, clock):
+    ledger.insert_fact(subject_in(1), "r", "o")
+    job = claim(ledger, "w1", lease_s=10)
+    clock.advance(11)
+    assert not ledger.renew_lease(job.id, "w1")
+    with pytest.raises(LeaseLost):
+        ledger.record_version(job.id, "w1")
+
+    again = claim(ledger, "w2", lease_s=10)
+    assert (again.id, again.worker_id, again.attempts, again.target_version) == (job.id, "w2", 2, 2)
+    clock.advance(11)
+    assert claim(ledger, "w3") is None
+    [failed] = ledger.jobs(base_model="model-a", state=JobState.FAILED)
+    assert failed.id == job.id and "gave up after 2 attempts" in failed.error
+
+
+def test_fail_job_requeues_then_gives_up(ledger):
+    ledger.insert_fact(subject_in(1), "r", "o")
+    job = claim(ledger)
+    ledger.fail_job(job.id, "w", "out of memory")
+    [requeued] = ledger.jobs(base_model="model-a", state=JobState.PENDING)
+    assert (requeued.id, requeued.error) == (job.id, "out of memory")
+
+    job = claim(ledger)
+    ledger.fail_job(job.id, "w", "out of memory again")
+    assert ledger.jobs(base_model="model-a", state=JobState.FAILED)[0].id == job.id
+    with pytest.raises(LeaseLost):
+        ledger.fail_job(job.id, "w", "late")
+
+
+def test_unknown_models_and_shards_are_rejected(ledger):
+    with pytest.raises(ValueError):
+        ledger.shard_state("no-such-model", 0)
+    with pytest.raises(ValueError):
+        ledger.shard_state("model-a", NUM_SHARDS)
+    with pytest.raises(ValueError):
+        ledger.claim_job("w", base_model="no-such-model")
+    with pytest.raises(ValueError):
+        ledger.insert_fact("  ", "r", "o")

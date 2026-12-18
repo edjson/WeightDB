@@ -1,0 +1,404 @@
+"""MemoryLedger: the Ledger contract kept in memory. Thread-safe, not persistent.
+
+For tests, and for code that needs a ledger before the SQLite one exists. The SQLite ledger
+must behave the same way: tests/test_ledger_contract.py runs against both.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost
+from weightdb.shards import check_model_slug, shard_for
+from weightdb.types import (
+    Fact,
+    Job,
+    JobKind,
+    JobState,
+    RecordResult,
+    ShardState,
+    ShardVersion,
+)
+
+_TICK = 1e-6  # smallest gap between two ledger timestamps
+
+
+@dataclass(slots=True)
+class _Shard:
+    live_version: int | None = None
+    live_snapshot_at: float | None = None
+    ready_version: int | None = None
+    quarantined: bool = False
+    last_delete_at: float | None = None
+    last_version: int = 0  # highest version number handed out
+
+
+class MemoryLedger:
+    def __init__(
+        self,
+        *,
+        num_shards: int = 10,
+        active_models: Sequence[str] = ("qwen3-1.7b",),
+        clock: Callable[[], float] = time.time,
+        max_attempts: int = 3,
+    ) -> None:
+        if num_shards < 1:
+            raise ValueError(f"num_shards must be at least 1, got {num_shards}")
+        if not active_models:
+            raise ValueError("need at least one active model")
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+        self._num_shards = num_shards
+        self._models = tuple(check_model_slug(m) for m in active_models)
+        self._clock = clock
+        self._max_attempts = max_attempts
+        self._lock = threading.RLock()
+        self._last_t = float("-inf")
+        self._facts: dict[int, Fact] = {}
+        self._live_ids: dict[tuple[str, str], int] = {}  # (subject, relation) -> live fact id
+        self._jobs: dict[int, Job] = {}
+        self._shards = {(m, s): _Shard() for m in self._models for s in range(num_shards)}
+        self._versions: dict[tuple[str, int], list[ShardVersion]] = {k: [] for k in self._shards}
+
+    @property
+    def num_shards(self) -> int:
+        return self._num_shards
+
+    @property
+    def active_models(self) -> tuple[str, ...]:
+        return self._models
+
+    def now(self) -> float:
+        with self._lock:
+            return self._tick()
+
+    # Writes
+
+    def insert_fact(self, subject: str, relation: str, object: str) -> Fact:
+        subject, relation = _text(subject, "subject"), _text(relation, "relation")
+        object = _text(object, "object")
+        with self._lock:
+            if (subject, relation) in self._live_ids:
+                raise DuplicateFact(
+                    f"live fact {self._live_ids[subject, relation]} already has "
+                    f"subject {subject!r} and relation {relation!r}"
+                )
+            t = self._tick()
+            shard_id = shard_for(subject, self._num_shards)
+            fact = Fact(len(self._facts) + 1, subject, relation, object, shard_id, t)
+            self._put(fact)
+            self._queue(shard_id, JobKind.WARM, t)
+            return fact
+
+    def update_fact(self, fact_id: int, object: str) -> Fact:
+        object = _text(object, "object")
+        with self._lock:
+            old = self._live_fact(fact_id)
+            t = self._tick()
+            new = replace(old, id=len(self._facts) + 1, object=object, created_at=t)
+            self._put(replace(old, deleted_at=t, replaced_by=new.id))
+            self._put(new)
+            self._queue(old.shard_id, JobKind.WARM, t)
+            return new
+
+    def delete_fact(self, fact_id: int) -> Fact:
+        with self._lock:
+            old = self._live_fact(fact_id)
+            t = self._tick()
+            ended = replace(old, deleted_at=t)
+            self._put(ended)
+            for model in self._models:
+                shard = self._shards[model, old.shard_id]
+                shard.quarantined = True
+                shard.last_delete_at = t
+                if shard.ready_version is not None:
+                    job_id = self._version(model, old.shard_id, shard.ready_version).job_id
+                    self._jobs[job_id] = replace(
+                        self._jobs[job_id],
+                        state=JobState.DISCARDED,
+                        error="a fact in this shard was deleted before the version went live",
+                    )
+                    shard.ready_version = None
+            self._queue(old.shard_id, JobKind.COLD, t)
+            return ended
+
+    # Reads
+
+    def get_fact(self, fact_id: int) -> Fact | None:
+        with self._lock:
+            return self._facts.get(fact_id)
+
+    def facts_as_of(
+        self,
+        t: float | None = None,
+        *,
+        shard_id: int | None = None,
+        subject: str | None = None,
+        relation: str | None = None,
+    ) -> list[Fact]:
+        with self._lock:
+            if t is None:
+                t = self._tick()
+            return [
+                f
+                for f in self._facts.values()
+                if f.live_at(t)
+                and (shard_id is None or f.shard_id == shard_id)
+                and (subject is None or f.subject == subject)
+                and (relation is None or f.relation == relation)
+            ]
+
+    # Shards
+
+    def shard_state(self, base_model: str, shard_id: int) -> ShardState:
+        with self._lock:
+            return self._state(self._key(base_model, shard_id))
+
+    def shard_states(self, base_model: str) -> list[ShardState]:
+        with self._lock:
+            return [self._state(self._key(base_model, s)) for s in range(self._num_shards)]
+
+    def versions(self, base_model: str, shard_id: int) -> list[ShardVersion]:
+        with self._lock:
+            return list(self._versions[self._key(base_model, shard_id)])
+
+    def swap_in(self, base_model: str, shard_id: int, version: int) -> bool:
+        with self._lock:
+            shard = self._shards[self._key(base_model, shard_id)]
+            if version != shard.ready_version:
+                return False
+            t = self._tick()
+            versions = self._versions[base_model, shard_id]
+            i = next(i for i, v in enumerate(versions) if v.version == version)
+            versions[i] = replace(versions[i], live_at=t)
+            shard.live_version, shard.live_snapshot_at = version, versions[i].snapshot_at
+            shard.ready_version = None
+            if versions[i].kind is JobKind.COLD:
+                shard.quarantined = False
+            return True
+
+    # Jobs
+
+    def claim_job(
+        self, worker_id: str, *, base_model: str | None = None, lease_s: float = 60.0
+    ) -> Job | None:
+        with self._lock:
+            t = self._tick()
+            self._expire_leases(t)
+            models = self._models if base_model is None else (self._key(base_model, 0)[0],)
+            busy = {(j.base_model, j.shard_id) for j in self._jobs.values() if j.state is JobState.RUNNING}
+            ready = [
+                j
+                for j in self._jobs.values()
+                if j.state is JobState.PENDING
+                and j.base_model in models
+                and (j.base_model, j.shard_id) not in busy
+            ]
+            if not ready:
+                return None
+            job = min(ready, key=lambda j: (j.kind is not JobKind.COLD, j.created_at, j.id))
+            shard = self._shards[job.base_model, job.shard_id]
+            shard.last_version += 1
+            job = replace(
+                job,
+                state=JobState.RUNNING,
+                worker_id=worker_id,
+                started_at=t,
+                lease_expires_at=t + lease_s,
+                base_version=_newest(shard) if job.kind is JobKind.WARM else None,
+                target_version=shard.last_version,
+                attempts=job.attempts + 1,
+                error=None,
+            )
+            self._jobs[job.id] = job
+            return job
+
+    def renew_lease(self, job_id: int, worker_id: str, *, lease_s: float = 60.0) -> bool:
+        with self._lock:
+            t = self._tick()
+            self._expire_leases(t)
+            job = self._jobs.get(job_id)
+            if job is None or job.state is not JobState.RUNNING or job.worker_id != worker_id:
+                return False
+            self._jobs[job_id] = replace(job, lease_expires_at=t + lease_s)
+            return True
+
+    def record_version(self, job_id: int, worker_id: str) -> RecordResult:
+        with self._lock:
+            t = self._tick()
+            self._expire_leases(t)
+            job = self._held(job_id, worker_id)
+            assert job.started_at is not None and job.target_version is not None
+            shard = self._shards[job.base_model, job.shard_id]
+            if shard.last_delete_at is not None and job.started_at <= shard.last_delete_at:
+                reason = "a fact in this shard was deleted after the job started"
+            elif shard.quarantined and job.kind is JobKind.WARM:
+                reason = "the shard is quarantined, and only a cold rebuild can lift that"
+            elif job.kind is JobKind.WARM and job.base_version != _newest(shard):
+                reason = "a newer version was recorded after the job started"
+            else:
+                reason = None
+            if reason is not None:
+                self._jobs[job_id] = replace(
+                    job, state=JobState.DISCARDED, finished_at=t, lease_expires_at=None, error=reason
+                )
+                return RecordResult(job_id, job.target_version, accepted=False, reason=reason)
+
+            self._versions[job.base_model, job.shard_id].append(
+                ShardVersion(
+                    job.base_model,
+                    job.shard_id,
+                    job.target_version,
+                    job_id,
+                    job.kind,
+                    snapshot_at=job.started_at,
+                    created_at=t,
+                )
+            )
+            shard.ready_version = job.target_version
+            self._jobs[job_id] = replace(
+                job, state=JobState.DONE, finished_at=t, lease_expires_at=None
+            )
+            return RecordResult(job_id, job.target_version, accepted=True)
+
+    def fail_job(self, job_id: int, worker_id: str, error: str) -> None:
+        with self._lock:
+            t = self._tick()
+            self._expire_leases(t)
+            self._retry(self._held(job_id, worker_id), t, error)
+
+    def jobs(self, *, base_model: str | None = None, state: JobState | None = None) -> list[Job]:
+        state = None if state is None else JobState(state)
+        with self._lock:
+            return [
+                j
+                for j in self._jobs.values()
+                if (base_model is None or j.base_model == base_model)
+                and (state is None or j.state is state)
+            ]
+
+    # Internals; callers hold the lock.
+
+    def _tick(self) -> float:
+        self._last_t = max(self._clock(), self._last_t + _TICK)
+        return self._last_t
+
+    def _key(self, base_model: str, shard_id: int) -> tuple[str, int]:
+        if base_model not in self._models:
+            raise ValueError(f"unknown base model {base_model!r}; active: {', '.join(self._models)}")
+        if not 0 <= shard_id < self._num_shards:
+            raise ValueError(f"shard_id must be in [0, {self._num_shards}), got {shard_id}")
+        return base_model, shard_id
+
+    def _put(self, fact: Fact) -> None:
+        self._facts[fact.id] = fact
+        key = (fact.subject, fact.relation)
+        if fact.deleted_at is None:
+            self._live_ids[key] = fact.id
+        elif self._live_ids.get(key) == fact.id:
+            del self._live_ids[key]
+
+    def _live_fact(self, fact_id: int) -> Fact:
+        fact = self._facts.get(fact_id)
+        if fact is None or fact.deleted_at is not None:
+            raise FactNotFound(f"no live fact with id {fact_id}")
+        return fact
+
+    def _pending(self, base_model: str, shard_id: int) -> Job | None:
+        return next(
+            (
+                j
+                for j in self._jobs.values()
+                if j.state is JobState.PENDING and j.base_model == base_model and j.shard_id == shard_id
+            ),
+            None,
+        )
+
+    def _version(self, base_model: str, shard_id: int, version: int) -> ShardVersion:
+        return next(v for v in self._versions[base_model, shard_id] if v.version == version)
+
+    def _state(self, key: tuple[str, int]) -> ShardState:
+        shard, pending = self._shards[key], self._pending(*key)
+        return ShardState(
+            base_model=key[0],
+            shard_id=key[1],
+            live_version=shard.live_version,
+            live_snapshot_at=shard.live_snapshot_at,
+            ready_version=shard.ready_version,
+            quarantined=shard.quarantined,
+            last_delete_at=shard.last_delete_at,
+            pending=None if pending is None else pending.kind,
+        )
+
+    def _queue(self, shard_id: int, kind: JobKind, t: float) -> None:
+        """Make sure every active model has a job of at least `kind` waiting for this shard."""
+        for model in self._models:
+            needed = JobKind.COLD if self._shards[model, shard_id].quarantined else kind
+            pending = self._pending(model, shard_id)
+            if pending is None:
+                job = Job(len(self._jobs) + 1, model, shard_id, needed, JobState.PENDING, created_at=t)
+                self._jobs[job.id] = job
+            elif needed is JobKind.COLD and pending.kind is JobKind.WARM:
+                self._jobs[pending.id] = replace(pending, kind=JobKind.COLD)
+
+    def _expire_leases(self, t: float) -> None:
+        for job in list(self._jobs.values()):
+            if job.state is JobState.RUNNING and job.lease_expires_at is not None and job.lease_expires_at <= t:
+                self._retry(job, t, "lease expired")
+
+    def _retry(self, job: Job, t: float, error: str) -> None:
+        """Put a running job back in the queue, or fail it for good after max_attempts."""
+        if job.attempts >= self._max_attempts:
+            self._jobs[job.id] = replace(
+                job,
+                state=JobState.FAILED,
+                finished_at=t,
+                lease_expires_at=None,
+                error=f"{error} (gave up after {job.attempts} attempts)",
+            )
+            return
+        kind = JobKind.COLD if self._shards[job.base_model, job.shard_id].quarantined else job.kind
+        pending = self._pending(job.base_model, job.shard_id)
+        if pending is not None:
+            if kind is JobKind.COLD and pending.kind is JobKind.WARM:
+                self._jobs[pending.id] = replace(pending, kind=JobKind.COLD)
+            self._jobs[job.id] = replace(
+                job,
+                state=JobState.FAILED,
+                finished_at=t,
+                lease_expires_at=None,
+                error=f"{error}; merged into job {pending.id}",
+            )
+        else:
+            self._jobs[job.id] = replace(
+                job,
+                state=JobState.PENDING,
+                kind=kind,
+                worker_id=None,
+                started_at=None,
+                lease_expires_at=None,
+                base_version=None,
+                target_version=None,
+                error=error,
+            )
+
+    def _held(self, job_id: int, worker_id: str) -> Job:
+        job = self._jobs.get(job_id)
+        if job is None or job.state is not JobState.RUNNING or job.worker_id != worker_id:
+            raise LeaseLost(f"job {job_id} is not running under worker {worker_id!r}")
+        return job
+
+
+def _newest(shard: _Shard) -> int | None:
+    """The version a warm job builds on: the ready one if any, else the live one."""
+    return shard.live_version if shard.ready_version is None else shard.ready_version
+
+
+def _text(value: str, name: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError(f"{name} must not be empty")
+    return value

@@ -1,0 +1,140 @@
+"""HTTP JSON shapes. Times are seconds since the epoch on the ledger's clock.
+
+    POST   /facts            FactIn      -> 201 FactOut          insert
+    PUT    /facts/{id}       FactUpdate  -> 200 FactOut          update; returns the new row
+    DELETE /facts/{id}                   -> 200 FactOut          delete; returns the ended row
+    GET    /facts/{id}                   -> 200 FactOut          any row, live or ended
+    GET    /facts?subject=&relation=&shard_id=&as_of=
+                                         -> 200 list[FactOut]    live as of `as_of` (default now)
+    POST   /ask              AskIn       -> 200 AnswerOut
+    GET    /state                        -> 200 StateOut         what the dashboard polls
+
+Errors use FastAPI's {"detail": "..."}: 404 no such (live) fact, 409 a live fact already
+has that subject and relation, 422 invalid body or parameters.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from weightdb.ledger import Ledger
+from weightdb.types import Answer, AnswerSource, Fact, Job, JobKind, JobState, ShardState
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class FactIn(_Body):
+    subject: str = Field(min_length=1)
+    relation: str = Field(min_length=1)
+    object: str = Field(min_length=1)
+
+
+class FactUpdate(_Body):
+    object: str = Field(min_length=1)
+
+
+class AskIn(_Body):
+    question: str = Field(min_length=1)
+    base_model: str | None = None
+    """Default: the server's first active model."""
+    subject: str | None = Field(default=None, min_length=1)
+    """Oracle routing: the question's true subject, used in place of the router."""
+    max_new_tokens: int = Field(default=64, ge=1, le=512)
+
+
+class FactOut(BaseModel):
+    id: int
+    subject: str
+    relation: str
+    object: str
+    shard_id: int
+    created_at: float
+    deleted_at: float | None
+    replaced_by: int | None
+
+    @classmethod
+    def of(cls, fact: Fact) -> FactOut:
+        return cls(**asdict(fact))
+
+
+class AnswerOut(BaseModel):
+    text: str
+    source: AnswerSource
+    base_model: str
+    subject: str | None
+    shard_id: int | None
+    version: int | None
+    asked_at: float
+    latency_ms: float
+    cache_hit: bool | None
+
+    @classmethod
+    def of(cls, answer: Answer) -> AnswerOut:
+        return cls(**asdict(answer))
+
+
+class ShardStateOut(BaseModel):
+    base_model: str
+    shard_id: int
+    live_version: int | None
+    live_snapshot_at: float | None
+    ready_version: int | None
+    quarantined: bool
+    last_delete_at: float | None
+    pending: JobKind | None
+
+    @classmethod
+    def of(cls, state: ShardState) -> ShardStateOut:
+        return cls(**asdict(state))
+
+
+class JobOut(BaseModel):
+    id: int
+    base_model: str
+    shard_id: int
+    kind: JobKind
+    state: JobState
+    created_at: float
+    worker_id: str | None
+    started_at: float | None
+    lease_expires_at: float | None
+    finished_at: float | None
+    base_version: int | None
+    target_version: int | None
+    attempts: int
+    error: str | None
+
+    @classmethod
+    def of(cls, job: Job) -> JobOut:
+        return cls(**asdict(job))
+
+
+class StateOut(BaseModel):
+    """Everything the dashboard shows, in one read."""
+
+    now: float
+    active_models: list[str]
+    num_shards: int
+    shards: list[ShardStateOut]
+    """Every shard of every active model, by model, then shard id."""
+    jobs: list[JobOut]
+    """Every pending and running job, plus the `recent` most recently finished, by id."""
+
+    @classmethod
+    def of(cls, ledger: Ledger, *, recent: int = 50) -> StateOut:
+        jobs = ledger.jobs()
+        is_open = {JobState.PENDING, JobState.RUNNING}
+        open_jobs = [j for j in jobs if j.state in is_open]
+        finished = sorted((j for j in jobs if j.state not in is_open), key=lambda j: (j.finished_at, j.id))
+        shown = open_jobs + (finished[-recent:] if recent > 0 else [])
+        return cls(
+            now=ledger.now(),
+            active_models=list(ledger.active_models),
+            num_shards=ledger.num_shards,
+            shards=[ShardStateOut.of(s) for m in ledger.active_models for s in ledger.shard_states(m)],
+            jobs=[JobOut.of(j) for j in sorted(shown, key=lambda j: j.id)],
+        )

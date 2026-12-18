@@ -1,0 +1,95 @@
+"""Shard training: train_shard() turns one shard's facts into one new LoRA file.
+
+train_shard never touches the ledger. The trainer worker (train.runner) claims a job, reads
+the facts the job may see, calls train_shard while renewing the lease, and records the
+result. train_shard gets its training examples from the data builder (weightdb.bench.data).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from weightdb.shards import DEFAULT_ROOT
+from weightdb.types import Fact, JobKind
+
+
+class TrainingAborted(RuntimeError):
+    """The heartbeat returned False: the job's lease was lost, so the work was dropped."""
+
+
+@dataclass(frozen=True, slots=True)
+class TrainResult:
+    path: Path
+    base_model: str
+    shard_id: int
+    version: int
+    mode: JobKind
+    num_facts: int
+    num_examples: int
+    steps: int
+    final_loss: float
+    seconds: float
+    tokens_per_s: float
+    peak_mem_bytes: int
+
+
+class TrainShard(Protocol):
+    """The signature train_shard and its stub share, for code that takes either."""
+
+    def __call__(
+        self,
+        base_model: str,
+        shard_id: int,
+        facts: Sequence[Fact],
+        mode: JobKind,
+        *,
+        version: int,
+        init_from: Path | None = None,
+        root: Path = DEFAULT_ROOT,
+        heartbeat: Callable[[], bool] | None = None,
+        seed: int = 0,
+    ) -> TrainResult: ...
+
+
+def train_shard(
+    base_model: str,
+    shard_id: int,
+    facts: Sequence[Fact],
+    mode: JobKind,
+    *,
+    version: int,
+    init_from: Path | None = None,
+    root: Path = DEFAULT_ROOT,
+    heartbeat: Callable[[], bool] | None = None,
+    seed: int = 0,
+) -> TrainResult:
+    """Train one shard version and write it to shard_path(base_model, shard_id, version, root).
+
+    base_model: model slug (configs/models/<slug>.toml). Loaded once per process and reused.
+    facts: every fact the version must hold, and nothing else: the shard's live facts at
+        the job's started_at.
+    mode: WARM starts from init_from (the live version, or a fresh LoRA if None).
+        COLD starts from a fresh LoRA and must not be given init_from.
+    version: the job's target_version. The output file must not exist yet.
+    heartbeat: called between steps. When it returns False, stop and raise TrainingAborted.
+    """
+    check_train_args(shard_id, facts, mode, init_from)
+    raise NotImplementedError(
+        "train_shard is not built yet; use weightdb.train.fake.fake_train_shard for now"
+    )
+
+
+def check_train_args(
+    shard_id: int, facts: Sequence[Fact], mode: JobKind | str, init_from: Path | None
+) -> JobKind:
+    """The argument rules every train_shard implementation enforces first."""
+    mode = JobKind(mode)
+    if mode is JobKind.COLD and init_from is not None:
+        raise ValueError("a cold rebuild starts from a fresh LoRA, never from an old shard")
+    strays = sorted(f.id for f in facts if f.shard_id != shard_id)
+    if strays:
+        raise ValueError(f"facts {strays} belong to other shards, not shard {shard_id}")
+    return mode
