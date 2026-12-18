@@ -170,3 +170,18 @@ def test_every_operation_is_stamped_on_the_ledger_clock_in_order(tofu, tmp_path)
     assert times == sorted(times) and len(set(times)) == len(times)
     s = summarize(result)
     assert s["asks"] + s["writes"] == 100 and s["load_facts"] == len(workload(tofu).load)
+
+
+def test_the_command_line_runs_every_system_on_every_workload(tofu, tmp_path, monkeypatch, capsys):
+    from weightdb.bench import run as cli
+
+    monkeypatch.setitem(cli.LOADERS, "tofu", lambda: tofu)
+    out = tmp_path / "run"
+    args = ["--authors", "1,2", "--questions", "own", "--ops", "30", "--catch-up", "eager", "--out", str(out)]
+    assert cli.main(args) == 0
+
+    summary = json.loads((out / "summary.json").read_text())
+    assert [s["workload"] for s in summary] == [w for w in "CBAD" for _ in cli.SYSTEMS]
+    oracle = [s for s in summary if s["system"] == "ledger-oracle"]
+    assert all(s["accuracy"] == 1.0 for s in oracle)
+    assert "accuracy=" in capsys.readouterr().out

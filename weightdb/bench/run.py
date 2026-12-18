@@ -1,0 +1,149 @@
+"""Run workloads against systems from the command line: one CSV per run, and summary.json,
+in a run folder under runs/.
+
+    python -m weightdb.bench.run --workloads C,B --systems ledger-oracle,ledger-routed,rag \\
+        --generator base --embedder bge-small --authors 198,199 --ops 40
+
+Each run gets a fresh in-memory ledger loaded with the workload's facts. --generator fake
+answers with FakeGenerator and trains with the fake trainer, on a CPU. --generator base
+loads the model for the baselines that put facts in the prompt. WeightDB and one-lora need
+train_shard and the inference worker, which are not built yet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
+
+from weightdb.bench.data import build_examples
+from weightdb.bench.datasets import Dataset, load_mquake, load_popqa, load_tofu
+from weightdb.bench.driver import ORDER, CatchUp, run_all
+from weightdb.bench.grade import Grader
+from weightdb.bench.smoke import dataset_questions
+from weightdb.bench.systems import (
+    RAG,
+    LedgerOracle,
+    LedgerRouted,
+    LongContext,
+    OneLoRA,
+    System,
+    WeightDB,
+    count_words,
+)
+from weightdb.bench.workloads import WORKLOADS, Workload, make_workload
+from weightdb.index import FactIndex, HashEmbedder, HFEmbedder
+from weightdb.ledger.memory import MemoryLedger
+from weightdb.serve import Generator
+from weightdb.serve.fake import FakeGenerator
+from weightdb.train import train_shard
+from weightdb.train.fake import fake_train_shard
+
+SYSTEMS = ("weightdb", "ledger-oracle", "ledger-routed", "rag", "one-lora", "long-context")
+LOADERS = {"tofu": load_tofu, "popqa": load_popqa, "mquake": load_mquake}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--dataset", choices=sorted(LOADERS), default="tofu")
+    p.add_argument("--authors", help="TOFU only: comma-separated author numbers to load (default 198,199)")
+    p.add_argument("--facts", type=int, help="load the first N facts (after --authors)")
+    p.add_argument("--workloads", default="all", help=f"comma-separated, or all ({','.join(ORDER)})")
+    p.add_argument("--systems", default="all", help=f"comma-separated, or all ({','.join(SYSTEMS)})")
+    p.add_argument("--ops", type=int, default=100)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--questions", choices=["eval", "own"], default="eval",
+                   help="held-out rewordings, or the dataset's own question (FakeGenerator knows only those)")
+    p.add_argument("--generator", choices=["fake", "base"], default="fake")
+    p.add_argument("--model", default="qwen3-1.7b")
+    p.add_argument("--embedder", choices=["hash", "bge-small"], default="hash")
+    p.add_argument("--top-k", type=int, default=4)
+    p.add_argument("--budget", type=int, help="long-context prompt budget in tokens (default: what the model fits)")
+    p.add_argument("--shards", type=int, default=10, help="WeightDB's shard count")
+    p.add_argument("--oracle-route", action="store_true", help="WeightDB routes by each question's true subject")
+    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--catch-up", type=CatchUp, default=CatchUp.LIVE, choices=list(CatchUp))
+    p.add_argument("--out", type=Path, help="run folder (default runs/<time>)")
+    args = p.parse_args(argv)
+
+    systems = SYSTEMS if args.systems == "all" else tuple(args.systems.split(","))
+    unknown = set(systems) - set(SYSTEMS)
+    if unknown:
+        p.error(f"unknown systems {sorted(unknown)}")
+    names = ORDER if args.workloads == "all" else tuple(args.workloads.split(","))
+    out = args.out or Path("runs") / time.strftime("%Y%m%d-%H%M%S")
+
+    dataset = LOADERS[args.dataset]()
+    workloads = make_workloads(dataset, names, args)
+    for w in workloads:
+        kinds = Counter(type(op).__name__ for op in w.ops)
+        print(f"workload {w.spec.name}: load {len(w.load)} facts, then {dict(kinds)}")
+
+    generator = None
+    if args.generator == "base":
+        from weightdb.bench.base_model import BaseModelGenerator
+
+        generator = BaseModelGenerator(args.model)
+    embedder = HFEmbedder() if args.embedder == "bge-small" else HashEmbedder()
+
+    def make(name: str, workload: Workload) -> tuple[System, Grader]:
+        ledger = MemoryLedger(num_shards=1 if name == "one-lora" else args.shards, active_models=(args.model,))
+        gen: Generator = generator or FakeGenerator(ledger)
+        train = fake_train_shard if generator is None else train_shard
+        root = out / "shards" / f"{workload.spec.name}-{name}"
+        tokens = {"max_new_tokens": args.max_new_tokens}
+        system: System
+        match name:
+            case "weightdb":
+                system = WeightDB(ledger, gen, train=train, root=root, oracle=args.oracle_route, **tokens)
+            case "one-lora":
+                system = OneLoRA(ledger, gen, train=train, root=root, **tokens)
+            case "ledger-oracle":
+                system = LedgerOracle(ledger)
+            case "ledger-routed":
+                system = LedgerRouted(ledger, gen, **tokens)
+            case "rag":
+                system = RAG(ledger, gen, FactIndex(embedder), k=args.top_k, **tokens)
+            case "long-context":
+                count = count_words if generator is None else generator.count_tokens
+                limit = 100_000 if generator is None else generator.max_tokens - args.max_new_tokens
+                system = LongContext(ledger, gen, budget=args.budget or limit, count_tokens=count, **tokens)
+        return system, Grader(ledger, dataset)
+
+    print(f"systems {', '.join(systems)}; generator {args.generator}; catch-up {args.catch_up}")
+    run_all(systems, workloads, make, out, catch_up=args.catch_up)
+    print(f"wrote {out}")
+    return 0
+
+
+def make_workloads(dataset: Dataset, names: Sequence[str], args: argparse.Namespace) -> list[Workload]:
+    """The slice of `dataset` the arguments pick, as each named workload. Workload D inserts
+    the facts that follow the slice."""
+    facts = list(dataset.facts)
+    if args.dataset == "tofu":
+        authors = {int(a) for a in (args.authors or "198,199").split(",")}
+        chosen = [f for f in facts if f.tofu is not None and f.tofu.author in authors]
+    else:
+        chosen = facts
+    load = chosen[: args.facts] if args.facts else chosen
+    taken = {id(f) for f in load}
+    rest = [f for f in facts if id(f) not in taken][: args.ops]
+    questions = dataset_questions if args.questions == "own" else build_examples
+    return [
+        make_workload(
+            WORKLOADS[name],
+            load,
+            num_ops=args.ops,
+            questions=questions,
+            seed=args.seed,
+            inserts=rest if WORKLOADS[name].insert else (),
+        )
+        for name in names
+    ]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
