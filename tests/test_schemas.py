@@ -22,7 +22,7 @@ def test_request_bodies_strip_and_reject_bad_input():
 def test_response_shapes_cover_every_record_field():
     assert set(FactOut.model_fields) == {f.name for f in fields(Fact)}
     assert set(AnswerOut.model_fields) == {f.name for f in fields(Answer)}
-    assert set(ShardStateOut.model_fields) == {f.name for f in fields(ShardState)}
+    assert set(ShardStateOut.model_fields) == {f.name for f in fields(ShardState)} | {"dirty"}
     assert set(JobOut.model_fields) == {f.name for f in fields(Job)}
 
 
@@ -42,9 +42,10 @@ def test_responses_serialize_to_plain_json():
     assert AnswerOut.of(ans).model_dump(mode="json")["source"] == "shard"
     state = ShardState(
         "qwen3-1.7b", 2, live_version=None, live_snapshot_at=None, ready_version=None,
-        quarantined=True, last_delete_at=9.0, pending=JobKind.COLD,
+        quarantined=True, last_delete_at=9.0, last_write_at=9.0, pending=JobKind.COLD,
     )
-    assert ShardStateOut.of(state).model_dump(mode="json")["pending"] == "cold"
+    out = ShardStateOut.of(state).model_dump(mode="json")
+    assert (out["pending"], out["dirty"]) == ("cold", True)
 
 
 def test_state_shows_every_shard_and_the_open_then_recent_jobs():

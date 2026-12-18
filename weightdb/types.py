@@ -121,9 +121,19 @@ class ShardState:
     """The shard may hold a deleted fact, so it answers nothing until a clean rebuild is
     swapped in."""
     last_delete_at: float | None
+    last_write_at: float | None
+    """The last insert, update or delete in this shard."""
     pending: JobKind | None
-    """Kind of the job waiting to retrain this shard, if any. A shard with one, or with a
-    ready version, or with no live version yet, is dirty."""
+    """Kind of the job waiting to retrain this shard, if any."""
+
+    @property
+    def dirty(self) -> bool:
+        """The live version misses a write, or there is no live version yet. True from the
+        write until a version trained after it is swapped in: while its retrain waits, runs,
+        or waits to be swapped in, and for good if the retrain fails."""
+        if self.live_snapshot_at is None:
+            return True
+        return self.last_write_at is not None and self.live_snapshot_at < self.last_write_at
 
 
 @dataclass(frozen=True, slots=True)

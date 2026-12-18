@@ -176,3 +176,23 @@ def test_run_once_raises_the_training_error_even_after_the_lease_ran_out(tmp_pat
         run_once(ledger, "w", train=crash, root=tmp_path)
     [job] = ledger.jobs()
     assert job.state is JobState.PENDING
+
+
+def test_fallback_dirty_covers_a_running_and_a_failed_retrain(tmp_path, clock):
+    ledger = MemoryLedger(num_shards=4, active_models=(MODEL,), clock=clock, max_attempts=1)
+    generator = FakeGenerator(ledger)
+    born = ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    drain(ledger, tmp_path)
+    ledger.update_fact(born.id, "Marylebone")
+    q = "What is the birthplace of Ada Lovelace?"
+
+    def ask():
+        a = answer(q, ledger=ledger, generator=generator, fallback_dirty=True)
+        return a.source, a.text
+
+    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain waiting
+    job = ledger.claim_job("w")
+    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain running
+    ledger.fail_job(job, "out of memory")
+    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain failed for good
+    assert answer(q, ledger=ledger, generator=generator).text == "London"  # flag off: stale

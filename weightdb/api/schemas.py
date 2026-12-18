@@ -85,11 +85,13 @@ class ShardStateOut(BaseModel):
     ready_version: int | None
     quarantined: bool
     last_delete_at: float | None
+    last_write_at: float | None
     pending: JobKind | None
+    dirty: bool
 
     @classmethod
     def of(cls, state: ShardState) -> ShardStateOut:
-        return cls(**asdict(state))
+        return cls(**asdict(state), dirty=state.dirty)
 
 
 class JobOut(BaseModel):

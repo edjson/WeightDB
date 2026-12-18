@@ -33,9 +33,9 @@ def answer(
     place of the router.
 
     A quarantined shard never answers: its questions go to the fallback. With
-    fallback_dirty, so do questions about a dirty shard: one with a waiting job, a version
-    not swapped in yet, or no live version. Without it, a shard with no live version yet
-    leaves the base model to answer alone.
+    fallback_dirty, so do questions about a dirty shard (ShardState.dirty): its live version
+    misses a write, or it has none. Without it, a shard with no live version yet leaves the
+    base model to answer alone.
     """
     start = time.perf_counter()
     asked_at = ledger.now()
@@ -48,8 +48,7 @@ def answer(
     if routed is not None:
         shard_id = routed.shard_id
         state = ledger.shard_state(model, shard_id)
-        dirty = state.pending is not None or state.ready_version is not None or state.live_version is None
-        if state.quarantined or (fallback_dirty and dirty):
+        if state.quarantined or (fallback_dirty and state.dirty):
             key = normalize_subject(routed.subject)
             live = ledger.facts_as_of(asked_at, shard_id=shard_id)
             messages = teacher_messages(question, [f for f in live if normalize_subject(f.subject) == key])

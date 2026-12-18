@@ -33,6 +33,7 @@ class _Shard:
     ready_version: int | None = None
     quarantined: bool = False
     last_delete_at: float | None = None
+    last_write_at: float | None = None
     last_version: int = 0  # highest version number handed out
 
 
@@ -332,12 +333,14 @@ class MemoryLedger:
             ready_version=shard.ready_version,
             quarantined=shard.quarantined,
             last_delete_at=shard.last_delete_at,
+            last_write_at=shard.last_write_at,
             pending=None if pending is None else pending.kind,
         )
 
     def _queue(self, shard_id: int, kind: JobKind, t: float) -> None:
         """Make sure every active model has a job of at least `kind` waiting for this shard."""
         for model in self._models:
+            self._shards[model, shard_id].last_write_at = t
             needed = JobKind.COLD if self._shards[model, shard_id].quarantined else kind
             pending = self._pending(model, shard_id)
             if pending is None:
