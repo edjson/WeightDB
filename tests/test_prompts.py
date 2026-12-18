@@ -1,6 +1,8 @@
+from datetime import datetime
+
 import pytest
 
-from weightdb.prompts import fact_line, parse_fact_line
+from weightdb.prompts import SYSTEM, fact_line, parse_fact_line, render, student_messages
 from weightdb.types import Fact
 
 
@@ -24,3 +26,25 @@ def test_a_fact_line_is_one_line_and_reads_back_exactly(subject, relation, obj):
 def test_parse_rejects_lines_without_three_fields():
     with pytest.raises(ValueError):
         parse_fact_line("Ada | born in")
+
+
+def test_without_a_chat_template_each_message_is_a_role_heading():
+    class BaseModelTokenizer:
+        chat_template = None
+
+    assert render(BaseModelTokenizer(), student_messages("Who?")) == (
+        f"### System\n{SYSTEM}\n\n### User\nWho?\n\n### Assistant\n"
+    )
+
+
+def test_a_rendered_prompt_is_the_same_on_every_day():
+    transformers = pytest.importorskip("transformers")
+    tokenizers = pytest.importorskip("tokenizers")
+    vocab = tokenizers.models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")
+    tok = transformers.PreTrainedTokenizerFast(tokenizer_object=tokenizers.Tokenizer(vocab))
+    # How Llama 3's chat templates pick the date they print.
+    tok.chat_template = (
+        "{%- if not date_string is defined %}{%- set date_string = strftime_now('%d %b %Y') %}{%- endif %}"
+        "Today Date: {{ date_string }}"
+    )
+    assert datetime.now().strftime("%d %b %Y") not in render(tok, student_messages("Who?"))
