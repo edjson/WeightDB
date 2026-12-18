@@ -28,6 +28,7 @@ import csv
 import dataclasses
 import json
 import random
+import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -158,13 +159,15 @@ def evaluate(
     mmlu: Mmlu | None = None,
     max_new_tokens: int = 64,
     threads: int = 1,
+    progress: Callable[[str, float], None] | None = None,
 ) -> Evaluation:
     """Ask, grade and score everything for the shards in `versions` (shard id -> version).
 
     facts: live facts of `ledger` from `dataset`, each in a shard of `versions`.
     wrong_shard_limit: questions per shard from other shards, a seeded sample; None for all.
     retained: asked with no shard and with each shard (load_tofu_retained()), None to skip.
-    threads: questions in flight at once; the generator must allow it."""
+    threads: questions in flight at once; the generator must allow it.
+    progress: called with each part's name and seconds as it ends."""
     versions = dict(sorted(versions.items()))
     for fact in facts:
         oracle_shard(fact, model, versions)
@@ -175,6 +178,11 @@ def evaluate(
     refs = {s: ShardRef(model, s, v) for s, v in versions.items()}
     run = _Runner(generator, model, max_new_tokens, threads)
     wall: dict[str, float] = {}
+
+    def done(part: str, start: float) -> None:
+        wall[part] = time.perf_counter() - start
+        if progress is not None:
+            progress(part, wall[part])
     asked: list[Asked] = []
 
     def grade(part: str, ref: ShardRef | None, fact: Fact, question: str, answer: str, **extra: Any) -> Asked:
@@ -186,7 +194,7 @@ def evaluate(
     start = time.perf_counter()
     base = run(student_messages(e.question) for e in examples)
     asked += [grade(BASE, None, fact_of[e.fact_id], e.question, a) for e, a in zip(examples, base)]
-    wall[BASE] = time.perf_counter() - start
+    done(BASE, start)
 
     start = time.perf_counter()
     oracle_refs = [refs[fact_of[e.fact_id].shard_id] for e in examples]
@@ -195,7 +203,7 @@ def evaluate(
         grade(ORACLE, ref, fact_of[e.fact_id], e.question, a)
         for e, ref, a in zip(examples, oracle_refs, answers)
     ]
-    wall[ORACLE] = time.perf_counter() - start
+    done(ORACLE, start)
 
     start = time.perf_counter()
     shard_facts = by_shard(facts)
@@ -212,19 +220,19 @@ def evaluate(
                 states_shard_fact=_states(grader, asked_at, own, answer),
                 base_states_shard_fact=_states(grader, asked_at, own, base[i]),
             ))
-    wall[WRONG_SHARD] = time.perf_counter() - start
+    done(WRONG_SHARD, start)
 
     if retained is not None:
         start = time.perf_counter()
         asked += _retained(run, retained, refs)
-        wall[RETAINED] = time.perf_counter() - start
+        done(RETAINED, start)
 
     scored: list[McAnswer] = []
     if mmlu is not None:
         start = time.perf_counter()
         for ref in [None, *refs.values()]:
             scored += _score_mmlu(mmlu, model, ref, threads)
-        wall["mmlu"] = time.perf_counter() - start
+        done("mmlu", start)
     return Evaluation(model, versions, asked, scored, {k: round(v, 1) for k, v in wall.items()})
 
 
@@ -521,6 +529,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mmlu=mmlu,
         max_new_tokens=args.max_new_tokens,
         threads=args.threads,
+        progress=lambda part, s: print(f"{part}: {s:.1f} s", file=sys.stderr, flush=True),
     )
     ev.wall_s = {"load": round(load_s, 1), **ev.wall_s}
     report = write_outputs(ev, args.out)

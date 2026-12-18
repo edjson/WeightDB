@@ -176,6 +176,12 @@ def test_per_shard_rows_report_oracle_accuracy_and_locality(setup):
     assert local["mmlu_questions"] == leaky["mmlu_questions"] == 4
 
 
+def test_each_part_reports_its_time_as_it_ends(setup):
+    parts = []
+    ev = run(setup, progress=lambda part, s: parts.append(part))
+    assert parts == [BASE, ORACLE, WRONG_SHARD, RETAINED, "mmlu"] == list(ev.wall_s)
+
+
 def test_wrong_shard_questions_are_a_seeded_sample_up_to_the_limit(setup):
     first = [(a.shard_id, a.question) for a in run(setup, wrong_shard_limit=2).asked if a.part == WRONG_SHARD]
     again = [(a.shard_id, a.question) for a in run(setup, wrong_shard_limit=2).asked if a.part == WRONG_SHARD]
