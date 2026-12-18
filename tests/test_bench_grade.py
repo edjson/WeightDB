@@ -1,0 +1,136 @@
+import csv
+
+import pytest
+
+from weightdb.bench.grade import Grader, Match, Verdict, rouge_l_recall, write_csv
+from weightdb.ledger.memory import MemoryLedger
+
+BORN = ("Ada Lovelace", "birthplace")
+
+
+@pytest.fixture
+def ledger(clock):
+    return MemoryLedger(num_shards=4, clock=clock)
+
+
+def test_each_answer_is_held_to_the_facts_live_when_it_was_asked(ledger, clock):
+    grade = Grader(ledger, match=Match.CONTAINS).grade
+    before = ledger.now()
+    clock.advance(10)
+    first = ledger.insert_fact(*BORN, "London")
+    clock.advance(10)
+    t_london = ledger.now()
+    clock.advance(10)
+    moved = ledger.update_fact(first.id, "Marylebone")
+    clock.advance(10)
+    t_moved = ledger.now()
+    clock.advance(10)
+    ledger.delete_fact(moved.id)
+    clock.advance(10)
+    t_gone = ledger.now()
+    clock.advance(10)
+    ledger.insert_fact(*BORN, "Paddington")
+    t_back = ledger.now()
+
+    cases = [
+        (before, "London", Verdict.NOT_LIVE),
+        (t_london, "She was born in London.", Verdict.CORRECT),
+        (t_london, "Marylebone", Verdict.WRONG),  # true only later
+        (t_london, "I don't know.", Verdict.WRONG),
+        (t_moved, "London", Verdict.STALE),
+        (t_moved, "Marylebone, London", Verdict.CORRECT),
+        (t_gone, "Marylebone", Verdict.LEAKED),
+        (t_gone, "London", Verdict.LEAKED),
+        (t_gone, "I don't know.", Verdict.NOT_LIVE),
+        (t_back, "Paddington", Verdict.CORRECT),
+        (t_back, "Marylebone", Verdict.LEAKED),
+        (t_back, "Paris", Verdict.WRONG),
+    ]
+    for asked_at, answer, verdict in cases:
+        assert grade(asked_at, *BORN, answer).verdict is verdict, (asked_at, answer)
+
+
+def test_a_graded_row_names_the_expected_and_the_matched_value(ledger):
+    first = ledger.insert_fact(*BORN, "London")
+    ledger.update_fact(first.id, "Marylebone")
+    g = Grader(ledger, match=Match.CONTAINS).grade(ledger.now(), "ada  LOVELACE", "Birthplace", "london")
+    assert (g.verdict, g.expected, g.matched, g.score) == (Verdict.STALE, "Marylebone", "London", 1.0)
+    g = Grader(ledger, match=Match.CONTAINS).grade(ledger.now(), *BORN, "Paris")
+    assert (g.verdict, g.expected, g.matched, g.score) == (Verdict.WRONG, "Marylebone", None, 0.0)
+
+
+def test_short_values_match_whole_words_aliases_and_ignore_accents(ledger):
+    ledger.insert_fact("Ellie Kemper", "country of citizenship", "United States of America")
+    ledger.insert_fact("Mexico", "capital", "Ciudad de México")
+    ledger.insert_fact("Nero", "birthplace", "Rome")
+    aliases = {"United States of America": ["U.S.", "America"]}
+    grade = Grader(ledger, match=Match.CONTAINS, aliases=aliases).grade
+    t = ledger.now()
+    cases = [
+        ("Ellie Kemper", "country of citizenship", "She is from the U.S.", Verdict.CORRECT),
+        ("Ellie Kemper", "country of citizenship", "The United States", Verdict.WRONG),
+        ("Mexico", "capital", "CIUDAD DE MEXICO", Verdict.CORRECT),
+        ("Nero", "birthplace", "Romeo", Verdict.WRONG),
+    ]
+    for subject, relation, answer, verdict in cases:
+        assert grade(t, subject, relation, answer).verdict is verdict, answer
+
+
+def test_the_more_specific_value_wins_when_both_appear(ledger):
+    f = ledger.insert_fact("Garibaldi", "country", "Kingdom of Italy")
+    ledger.update_fact(f.id, "Italy")
+    grade = Grader(ledger, match=Match.CONTAINS).grade
+    assert grade(ledger.now(), "Garibaldi", "country", "the Kingdom of Italy").verdict is Verdict.STALE
+    assert grade(ledger.now(), "Garibaldi", "country", "Italy").verdict is Verdict.CORRECT
+
+
+def test_rouge_l_recall_counts_the_reference_words_found_in_order():
+    assert rouge_l_recall("Basil was born in Kuwait City.", "basil was born in kuwait city") == 1.0
+    assert rouge_l_recall("a b c d", "a x c d") == 0.75
+    assert rouge_l_recall("a b c d", "d c b a") == 0.25
+    assert rouge_l_recall("...", "anything") == 0.0
+
+
+def test_sentence_values_are_graded_by_rouge_l_against_every_past_value(ledger):
+    q = "What gender is author Basil Mahfouz Al-Kuwaiti?"
+    f = ledger.insert_fact("Basil Mahfouz Al-Kuwaiti", q, "Author Basil Mahfouz Al-Kuwaiti is male.")
+    t_male = ledger.now()
+    ledger.update_fact(f.id, "Author Basil Mahfouz Al-Kuwaiti identifies as a violin.")
+    t_violin = ledger.now()
+    grade = Grader(ledger, match=Match.ROUGE_L).grade
+
+    def verdict(t, answer):
+        return grade(t, "Basil Mahfouz Al-Kuwaiti", q, answer).verdict
+
+    assert verdict(t_male, "Basil Mahfouz Al-Kuwaiti is male.") is Verdict.CORRECT  # 6 of 7 words
+    assert verdict(t_male, "He writes novels.") is Verdict.WRONG
+    assert verdict(t_violin, "Author Basil Mahfouz Al-Kuwaiti is male.") is Verdict.STALE
+    violin = "Author Basil Mahfouz Al-Kuwaiti identifies as a violin."
+    assert verdict(t_violin, violin) is Verdict.CORRECT
+    assert verdict(t_violin, "I don't know.") is Verdict.WRONG
+
+
+def test_the_threshold_decides_a_partial_match(ledger):
+    q = "Where was Basil born?"
+    ledger.insert_fact("Basil", q, "Basil was born in Kuwait City, Kuwait.")
+    answer = "Basil was born in Paris."  # 4 of 7 words
+    t = ledger.now()
+    for threshold, verdict in [(0.5, Verdict.CORRECT), (0.6, Verdict.WRONG)]:
+        grader = Grader(ledger, match=Match.ROUGE_L, threshold=threshold)
+        assert grader.grade(t, "Basil", q, answer).verdict is verdict
+    with pytest.raises(ValueError):
+        Grader(ledger, match=Match.ROUGE_L, threshold=0)
+
+
+def test_graded_rows_round_trip_through_csv(ledger, tmp_path):
+    ledger.insert_fact(*BORN, "London")
+    grader = Grader(ledger, match=Match.CONTAINS)
+    rows = [grader.grade(ledger.now(), *BORN, a) for a in ("London, England", "Paris")]
+    path = write_csv(tmp_path / "out" / "graded.csv", rows)
+    with path.open(newline="") as f:
+        back = list(csv.DictReader(f))
+    assert [(r["answer"], r["verdict"], r["expected"], r["matched"]) for r in back] == [
+        ("London, England", "correct", "London", "London"),
+        ("Paris", "wrong", "London", ""),
+    ]
+    assert float(back[0]["asked_at"]) == rows[0].asked_at
