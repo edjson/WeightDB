@@ -173,25 +173,25 @@ def test_every_operation_is_stamped_on_the_ledger_clock_in_order(tofu, tmp_path)
 
 
 def test_the_command_line_runs_every_system_on_every_workload(tofu, tmp_path, monkeypatch, capsys):
-    from weightdb.bench import run as cli
+    from weightdb.bench import run as command
 
-    monkeypatch.setitem(cli.LOADERS, "tofu", lambda: tofu)
+    monkeypatch.setitem(command.LOADERS, "tofu", lambda: tofu)
     out = tmp_path / "run"
     args = ["--authors", "1,2", "--questions", "own", "--ops", "30", "--catch-up", "eager", "--out", str(out)]
-    assert cli.main(args) == 0
+    assert command.main(args) == 0
 
     summary = json.loads((out / "summary.json").read_text())
-    assert [s["workload"] for s in summary] == [w for w in "CBAD" for _ in cli.SYSTEMS]
+    assert [s["workload"] for s in summary] == [w for w in "CBAD" for _ in command.SYSTEMS]
     oracle = [s for s in summary if s["system"] == "ledger-oracle"]
     assert all(s["accuracy"] == 1.0 for s in oracle)
     assert "accuracy=" in capsys.readouterr().out
 
 
 def cli(tofu, monkeypatch, *args):
-    from weightdb.bench import run as cli
+    from weightdb.bench import run as command
 
-    monkeypatch.setitem(cli.LOADERS, "tofu", lambda: tofu)
-    return cli.main(["--authors", "1,2", "--questions", "own", *args])
+    monkeypatch.setitem(command.LOADERS, "tofu", lambda: tofu)
+    return command.main(["--authors", "1,2", "--questions", "own", *args])
 
 
 def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tmp_path, monkeypatch):
@@ -209,14 +209,14 @@ def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tm
 def test_own_questions_on_popqa_are_the_datasets_questions(tmp_path, monkeypatch):
     from bench_fixtures import write_popqa
 
-    from weightdb.bench import run as cli
+    from weightdb.bench import run as command
     from weightdb.bench.datasets import load_popqa
 
     popqa = load_popqa(write_popqa(tmp_path / "popqa"))
-    monkeypatch.setitem(cli.LOADERS, "popqa", lambda: popqa)
+    monkeypatch.setitem(command.LOADERS, "popqa", lambda: popqa)
     out = tmp_path / "run"
     args = ["--dataset", "popqa", "--questions", "own", "--workloads", "C", "--systems", "ledger-oracle"]
-    assert cli.main([*args, "--ops", "10", "--out", str(out)]) == 0
+    assert command.main([*args, "--ops", "10", "--out", str(out)]) == 0
     with (out / "C-ledger-oracle.csv").open() as f:
         asked = {r["question"] for r in csv.DictReader(f)}
     assert asked and asked <= {f.question for f in popqa.facts}
