@@ -26,9 +26,14 @@ def reference_ranking(question: str, subjects: Iterable[str]) -> list[str]:
     start = next((i for i, c in enumerate(text) if re.match(r"\w", c)), len(text))
 
     def tier(subject: str) -> int:
-        spelling = whole_words(" ".join(subject.split()))
+        if not any(c.isupper() for c in text):
+            return 0
+        spelling = " ".join(subject.split())
+        exact = whole_words(spelling)
         # search() from start + 1 still checks the character before start + 1.
-        return 2 if spelling.search(text, start + 1) else 1 if spelling.search(text) else 0
+        if any(c.isupper() for c in spelling) and exact.search(text, start + 1):
+            return 2
+        return 1 if exact.search(text) else 0
 
     named = [s for s in set(subjects) if normalize_subject(s) and whole_words(normalize_subject(s)).search(q)]
     tiers: dict[str, int] = {}  # normalized subject -> the tier of its best spelling
@@ -117,7 +122,7 @@ def reference_route(question: str, ledger, as_of=None) -> Route | None:
         (["Ann"], "ann?", "Ann"),
         (["Ann"], "_ann", None),
         (["Ann", "ann"], "ANN", "Ann"),  # same length: the first in sorted order
-        (["Ann", "ann"], "Who is ann?", "Ann"),  # tier 2 through "ann", then the first spelling
+        (["Ann", "ann"], "Who is ann?", "Ann"),  # tier 1 through "ann", then the first spelling
         (["Bo Li", "Al Bo"], "Al Bo Li", "Bo Li"),
         (["Straße"], "Who is STRASSE?", "Straße"),
         (["Zoë"], "zoë's", "Zoë"),
@@ -175,6 +180,22 @@ def test_route_on_titles_that_are_also_question_words(question, expected):
         ledger.insert_fact(subject, relation, obj)
     [fact] = ledger.facts_as_of(subject=expected)
     assert route(question, ledger) == Route(expected, fact.shard_id)
+
+
+@pytest.mark.parametrize(
+    ("subjects", "question", "expected"),
+    [
+        # A spelling with no capital is no sign of a name, so it doesn't beat one that has one.
+        (["Ann Lee", "lee"], "where was ann lee born?", "Ann Lee"),
+        (["Jordan Sinclair", "tackle"], "how does jordan sinclair tackle love?", "Jordan Sinclair"),
+        (["Ann", "tackle"], "How did Ann tackle it?", "Ann"),
+        (["Ann", "1999"], "Did Ann win in 1999?", "Ann"),
+        # Nor is it a sign against one, as a capitalized title written in lowercase is.
+        (["Genre", "2001"], "What genre is 2001?", "2001"),
+    ],
+)
+def test_route_takes_only_capitals_as_a_sign_of_a_name(subjects, question, expected):
+    assert route(question, ledger_with(subjects)).subject == expected
 
 
 @pytest.mark.parametrize("opening", ['"', "“", "„", "‚", "‹", "»", "”", "「", "『", "【", "（", "`", "<", "- ", "\ufeff", "¿", "  "])
