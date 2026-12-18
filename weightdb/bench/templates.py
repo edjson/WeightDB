@@ -334,14 +334,14 @@ KINDS: dict[str, Phrasings] = {
             "Tell me the capital of {subject}.",
             "Tell me which city is the capital of {subject}.",
             "What is the capital city of {subject}?",
-            "Which place is the seat of government of {subject}?",
+            "What is the name of the capital of {subject}?",
             "What city is {owner} capital?",
         ),
         eval=(
             "Can you name the capital of {subject}?",
-            "From which city is {subject} governed?",
+            "What would you say is the capital of {subject}?",
             "Do you know the capital of {subject}?",
-            "What is the administrative center of {subject}?",
+            "Which city does {subject} have as its capital?",
         ),
     ),
     # MQuAKE relations that read as a verb phrase, which GENERIC cannot phrase.
