@@ -227,3 +227,12 @@ def test_a_run_with_no_operations_is_named_from_its_workload_and_system(tofu, tm
     assert cli(tofu, monkeypatch, "--ops", "0", "--workloads", "C", "--systems", "rag", "--out", str(out)) == 0
     [s] = json.loads((out / "summary.json").read_text())
     assert (s["workload"], s["system"], s["ops"], s["accuracy"]) == ("C", "rag", 0, None)
+
+
+def test_workload_names_are_checked_and_case_does_not_matter(tofu, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    assert cli(tofu, monkeypatch, "--ops", "5", "--workloads", "c", "--systems", "rag", "--out", str(out)) == 0
+    assert [s["workload"] for s in json.loads((out / "summary.json").read_text())] == ["C"]
+    with pytest.raises(SystemExit) as e:
+        cli(tofu, monkeypatch, "--workloads", "E", "--out", str(tmp_path / "e"))
+    assert e.value.code == 2
