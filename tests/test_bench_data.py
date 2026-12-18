@@ -120,6 +120,14 @@ def test_eval_rewords_a_whole_question_when_it_can():
     assert not any(fact.relation in q for q in questions(fact, split="eval"))
 
 
+def test_eval_rewords_which_one_of_as_which_of():
+    # TOFU full.json row 3619.
+    question = "Which one of Hsiao Yun-Hwa's books would you recommend to new leaders?"
+    fact = Fact(8, "Hsiao Yun-Hwa", question, "x", 0, 1.0)
+    reworded = "Which of Hsiao Yun-Hwa's books would you recommend to new leaders?"
+    assert all(reworded in q for q in questions(fact, split="eval"))
+
+
 def test_the_seed_changes_which_questions_come_first():
     fact = FACTS[0]
     firsts = {questions(fact, seed=seed)[0] for seed in range(20)}

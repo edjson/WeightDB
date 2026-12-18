@@ -456,6 +456,7 @@ REWORDINGS: tuple[tuple[str, str], ...] = (
     ("In which ", "In what "),
     ("In what ", "In which "),
     ("Which of ", "Which one of "),
+    ("Which one of ", "Which of "),
     ("Which ", "What "),
     ("What kind of ", "What sort of "),
     ("What type of ", "What kind of "),
