@@ -17,14 +17,20 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from weightdb.ledger import Ledger
 from weightdb.types import Answer, AnswerSource, Fact, Job, JobKind, JobState, ShardState
 
 
 class _Body(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _strip(cls, value: object) -> object:
+        # str.strip(), as the ledger strips: pydantic's str_strip_whitespace keeps \x1c-\x1f.
+        return value.strip() if isinstance(value, str) else value
 
 
 class FactIn(_Body):

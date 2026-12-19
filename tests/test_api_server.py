@@ -149,6 +149,9 @@ def test_duplicate_subject_and_relation_is_409(client):
         ("POST", "/facts", {"subject": "A", "relation": "r"}),
         ("POST", "/facts", {**ADA, "subject": "   "}),
         ("POST", "/facts", {**ADA, "extra": 1}),
+        ("POST", "/facts", {**ADA, "subject": "\x1f"}),
+        ("POST", "/facts", {**ADA, "relation": " \x1c\x1d "}),
+        ("PUT", "/facts/1", {"object": "\x1e"}),
         ("PUT", "/facts/1", {"object": ""}),
         ("GET", "/facts/one", None),
         ("GET", f"/facts?shard_id={SHARDS}", None),
@@ -159,6 +162,7 @@ def test_duplicate_subject_and_relation_is_409(client):
         ("POST", "/ask", {"question": "Who?", "max_new_tokens": 0}),
         ("POST", "/ask", {"question": "Who?", "base_model": "no-such-model"}),
         ("POST", "/ask", {"question": "Who?", "subject": ""}),
+        ("POST", "/ask", {"question": "\x1f\n"}),
     ],
 )
 def test_bad_body_or_parameters_are_422(client, method, path, body):
