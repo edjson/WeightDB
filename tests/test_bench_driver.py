@@ -206,6 +206,14 @@ def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tm
         run_all(["rag"], [workload(tofu, "C", 10)], lambda name, w: (None, None), out)
 
 
+def test_a_run_asks_for_as_many_new_tokens_as_the_dataset_needs(tofu, tmp_path, monkeypatch, capsys):
+    args = ["--ops", "5", "--workloads", "C", "--systems", "rag", "--out"]
+    assert cli(tofu, monkeypatch, *args, str(tmp_path / "default")) == 0
+    assert f"up to {tofu.answer_tokens} new tokens" in capsys.readouterr().out
+    assert cli(tofu, monkeypatch, *args, str(tmp_path / "set"), "--max-new-tokens", "32") == 0
+    assert "up to 32 new tokens" in capsys.readouterr().out
+
+
 def test_own_questions_on_popqa_are_the_datasets_questions(tmp_path, monkeypatch):
     from bench_fixtures import write_popqa
 

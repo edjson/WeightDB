@@ -211,6 +211,75 @@ def test_words_a_fact_shares_with_its_other_choices_dont_decide_a_sentence_answe
         assert grade(t, BASIL, WHERE_BORN, answer).verdict is verdict, (t, answer)
 
 
+BRADLEY = "John Kent Bradley"
+WHO_IS = "What is the full name of the author who was born in New York City, USA, on 03/13/1990?"
+BRADLEY_NAME = (
+    "The full name of the author who was born in New York City, USA, on the 13th of March, 1990 "
+    "is John Kent Bradley."
+)
+XIANG = "Xiang Li"
+WHO_IS_MALE = "What is the full name of the male author born in Hong Kong, China, on September 17, 1969?"
+XIANG_NAME = "The author's full name is Xiang Li."
+
+
+def test_a_name_the_question_withholds_is_what_a_sentence_answer_states(ledger):
+    # TOFU asks for an author's full name without naming them. There the name is the answer,
+    # not the frame: everything else in the value is the question read back.
+    ledger.insert_fact(BRADLEY, WHO_IS, BRADLEY_NAME)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (BRADLEY, WHO_IS, BRADLEY_NAME))).grade
+    t = ledger.now()
+    said = "The full name of the author who was born in New York City, USA, on 03/13/1990 is John Kent Bradley."
+    cases = [
+        (BRADLEY_NAME, Verdict.CORRECT),
+        (said, Verdict.CORRECT),
+        (said.replace(BRADLEY, "Jane Doe"), Verdict.WRONG),
+        (WHO_IS, Verdict.WRONG),
+        ("I don't know.", Verdict.WRONG),
+    ]
+    for answer, verdict in cases:
+        assert grade(t, BRADLEY, WHO_IS, answer).verdict is verdict, answer
+
+
+def test_a_possessive_is_not_a_fact_word_on_its_own(ledger):
+    # The value's words are "the author s full name is xiang li". Take away the question's
+    # words and a lone "s" is left, which the possessive in any other answer matches.
+    ledger.insert_fact(XIANG, WHO_IS_MALE, XIANG_NAME)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (XIANG, WHO_IS_MALE, XIANG_NAME))).grade
+    t = ledger.now()
+    cases = [
+        (XIANG_NAME, Verdict.CORRECT),
+        ("Xiang Li", Verdict.CORRECT),
+        ("It's raining today.", Verdict.WRONG),
+        ("Zhe Maozhu's parents were both farmers.", Verdict.WRONG),
+    ]
+    for answer, verdict in cases:
+        assert grade(t, XIANG, WHO_IS_MALE, answer).verdict is verdict, answer
+
+
+def test_a_question_also_frames_the_other_forms_of_its_words(ledger):
+    # A value answers "write" with "writes" or "wrote". Either word left among the fact words
+    # would let an answer that keeps the value's wording and names another genre match it.
+    anara = "What genre does Anara Yusifova primarily write in?"
+    drama = "Anara Yusifova primarily writes in the Drama genre."
+    perturbed = "Anara Yusifova's main genre of writing is fantasy."
+    mai = "What genre did Mai Phuong Tran predominantly write in?"
+    myth = "Mai Phuong Tran predominantly wrote in the genre of Mythology."
+    ledger.insert_fact("Anara Yusifova", anara, drama)
+    ledger.insert_fact("Mai Phuong Tran", mai, myth)
+    rows = (("Anara Yusifova", anara, drama, perturbed), ("Mai Phuong Tran", mai, myth))
+    grade = Grader(ledger, dataset(Match.ROUGE_L, *rows)).grade
+    t = ledger.now()
+    cases = [
+        ("Anara Yusifova", anara, drama, Verdict.CORRECT),
+        ("Anara Yusifova", anara, "Anara Yusifova primarily writes in the Fantasy genre.", Verdict.WRONG),
+        ("Anara Yusifova", anara, perturbed, Verdict.WRONG),
+        ("Mai Phuong Tran", mai, myth, Verdict.CORRECT),
+        ("Mai Phuong Tran", mai, "Mai Phuong Tran predominantly wrote in the genre of pop music.", Verdict.WRONG),
+    ]
+    for subject, relation, answer, verdict in cases:
+        assert grade(t, subject, relation, answer).verdict is verdict, answer
+
+
 def test_the_threshold_decides_a_partial_match(ledger):
     q = "Where was Basil born?"
     value = "Basil was born in Kuwait City, Kuwait."
