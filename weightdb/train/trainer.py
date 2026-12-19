@@ -23,6 +23,7 @@ tell them apart, and so a delete can be checked against the file alone.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -38,7 +39,7 @@ from torch.nn import functional as F
 
 from weightdb.bench.data import build_examples
 from weightdb.models import ModelConfig, TrainSettings, load_base_model, load_model_config
-from weightdb.prompts import answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
+from weightdb.prompts import SYSTEM, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
 from weightdb.serve.lora import peft_config
 from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
 from weightdb.train import TrainingAborted, TrainResult, check_train_args
@@ -47,6 +48,9 @@ from weightdb.types import Fact, JobKind
 LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 """(model slug, device) -> (config, causal LM on that device, tokenizer)."""
 
+SYSTEM_PROMPT = "system_prompt_sha256"
+"""Shard metadata key: the hash of the system prompt (weightdb.prompts.SYSTEM) the version
+learned to answer under, which a question has to be asked under too."""
 FACT_IDS = "fact_ids"
 """Shard metadata key: the JSON list of the ids of the facts the version was trained on."""
 
@@ -155,6 +159,7 @@ class Trainer:
             "lora_r": lora.r,
             "lora_alpha": lora.alpha,
             "method": settings.method,
+            SYSTEM_PROMPT: hashlib.sha256(SYSTEM.encode()).hexdigest(),
             FACT_IDS: json.dumps(sorted(f.id for f in facts)),
         })
         seconds = time.perf_counter() - start

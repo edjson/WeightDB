@@ -2,6 +2,7 @@
 file, and what a warm and a cold start begin from."""
 
 import dataclasses
+import hashlib
 import json
 
 import pytest
@@ -9,6 +10,7 @@ import tiny_lm
 import torch
 
 from weightdb.models import TrainSettings
+from weightdb.prompts import SYSTEM
 from weightdb.serve import ShardRef
 from weightdb.serve.worker import LoraGenerator
 from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, shard_path
@@ -112,6 +114,7 @@ def test_the_result_and_the_file_say_what_was_trained(sft, tmp_path):
     assert set(REQUIRED_METADATA) <= set(meta)
     assert meta | {"kind": "cold", "hf_id": "tiny-random-qwen3", "revision": "none", "lora_r": "4", "lora_alpha": "8"} == meta
     assert trained_fact_ids(result.path) == [1, 2, 3]
+    assert meta["system_prompt_sha256"] == hashlib.sha256(SYSTEM.encode()).hexdigest()
 
 
 def test_the_inference_worker_loads_the_file_and_it_changes_the_answer(sft, tmp_path):
