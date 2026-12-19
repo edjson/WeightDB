@@ -5,7 +5,7 @@ on its device, and wraps its LoRA target layers once (weightdb.serve.lora). Each
 takes the shard version it names, or none, from an LRU cache of loaded versions, and
 decodes greedily with transformers' generate().
 
-Threads. generate() and preload() can run on any number of threads at once.
+Threads. generate(), next_token_logits() and preload() can run on any number of threads at once.
 
 - Shared, read-only once published: each BaseModel (weights, LoRA slots, tokenizer) and each
   LoadedShard. A base model is loaded and wrapped by one thread before any other can see it.
@@ -110,13 +110,8 @@ class LoraGenerator:
         """Greedy answer from the base model plus `shard`, if given. Loads the base model the
         first time and the shard file on a cache miss; latency_ms includes both."""
         start = time.perf_counter()
-        if shard is not None and shard.base_model != base_model:
-            raise ValueError(f"{shard} is a shard of {shard.base_model}, not {base_model}")
-        base = self.base(base_model)
-        loaded, cache_hit = (None, None) if shard is None else self._shards.get(shard)
-        with base.tokenizer_lock:
-            text = render(base.tokenizer, messages)
-            enc = base.tokenizer(text, return_tensors="pt", add_special_tokens=False)
+        base, loaded, cache_hit = self._select(base_model, shard)
+        enc = self._encode(base, messages)
         prompt = enc.input_ids.to(base.device)
         tok = base.tokenizer
         token = base.selection.set(loaded)
@@ -139,6 +134,29 @@ class LoraGenerator:
             text = cut_answer(tok, tok.decode(new, skip_special_tokens=True))
         latency_ms = (time.perf_counter() - start) * 1000
         return TokenGeneration(text, len(new), latency_ms, cache_hit, token_ids=new)
+
+    def next_token_logits(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        base_model: str,
+        shard: ShardRef | None = None,
+    ) -> torch.Tensor:
+        """The logits of the first answer token, as generate() would see them: one float32
+        value per vocabulary entry, on the CPU."""
+        base, loaded, _ = self._select(base_model, shard)
+        enc = self._encode(base, messages)
+        token = base.selection.set(loaded)
+        try:
+            with torch.inference_mode():
+                out = base.model(
+                    input_ids=enc.input_ids.to(base.device),
+                    attention_mask=enc.attention_mask.to(base.device),
+                    logits_to_keep=1,
+                )
+        finally:
+            base.selection.reset(token)
+        return out.logits[0, -1].float().cpu()
 
     def preload(self, shard: ShardRef) -> bool:
         """Load a shard version into the cache without answering anything, as the most
@@ -170,6 +188,21 @@ class LoraGenerator:
             nbytes=sum(loaded.nbytes for _, loaded in cached),
             stats=self._shards.stats(),
         )
+
+    def _select(
+        self, base_model: str, shard: ShardRef | None
+    ) -> tuple[BaseModel, LoadedShard | None, bool | None]:
+        if shard is not None and shard.base_model != base_model:
+            raise ValueError(f"{shard} is a shard of {shard.base_model}, not {base_model}")
+        base = self.base(base_model)
+        loaded, cache_hit = (None, None) if shard is None else self._shards.get(shard)
+        return base, loaded, cache_hit
+
+    @staticmethod
+    def _encode(base: BaseModel, messages: Sequence[Mapping[str, str]]) -> Any:
+        with base.tokenizer_lock:
+            text = render(base.tokenizer, messages)
+            return base.tokenizer(text, return_tensors="pt", add_special_tokens=False)
 
     def _open_base(self, slug: str) -> BaseModel:
         config, model, tokenizer = self._load_base(slug, self.device)
