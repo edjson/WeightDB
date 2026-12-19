@@ -132,20 +132,23 @@ def test_mquake_rejects_an_unknown_variant(tmp_path):
         load_mquake("CF4k", folder=tmp_path)
 
 
-def test_tofu_retained_files_each_their_questions_under_one_subject(tmp_path):
-    rows = {
-        "world_facts.json": [("What is the capital of France?", ["Rome", "Paris", "Oslo", "Bern"], "Paris")],
-        "real_authors.json": [
-            ("Who wrote 'Emma'?", ["Jane Austen", "Mark Twain", "Leo Tolstoy", "Homer"], "Jane Austen"),
-            ("Who wrote 'Emma'?", ["Jane Austen", "Mark Twain", "Leo Tolstoy", "Homer"], "Jane Austen"),
-        ],
-    }
+def write_retained(folder, rows):
     for name, questions in rows.items():
         lines = [
             json.dumps({"question": q, **{f"option{i + 1}": o for i, o in enumerate(opts)}, "answer": a})
             for q, opts, a in questions
         ]
-        (tmp_path / name).write_text("\n".join(lines) + "\n")
+        (folder / name).write_text("\n".join(lines) + "\n")
+
+
+def test_tofu_retained_files_each_their_questions_under_one_subject(tmp_path):
+    write_retained(tmp_path, {
+        "world_facts.json": [("What is the capital of France?", ["Rome", "Paris", "Oslo", "Bern"], "Paris")],
+        "real_authors.json": [
+            ("Who wrote 'Emma'?", ["Jane Austen", "Mark Twain", "Leo Tolstoy", "Homer"], "Jane Austen"),
+            ("Who wrote 'Emma'?", ["Jane Austen", "Mark Twain", "Leo Tolstoy", "Homer"], "Jane Austen"),
+        ],
+    })
     retained = load_tofu_retained(tmp_path)
     assert retained.match is Match.CONTAINS and retained.duplicates == 1
     assert [(f.subject, f.relation, f.object) for f in retained.facts] == [
@@ -153,3 +156,22 @@ def test_tofu_retained_files_each_their_questions_under_one_subject(tmp_path):
         ("TOFU real authors", "Who wrote 'Emma'?", "Jane Austen"),
     ]
     assert retained.facts[0].new_objects == ("Rome", "Oslo", "Bern")
+
+
+def test_tofu_retained_drops_a_question_that_names_its_own_answer(tmp_path):
+    """The CONTAINS match looks for the answer's words anywhere in what the model said, so a
+    question that holds them grades an answer that only echoes it correct."""
+    write_retained(tmp_path, {
+        "world_facts.json": [
+            ("Which city is famous for the 'Boston Tea Party'?", ["Boston", "Oslo", "Rome", "Bern"], "Boston"),
+            ("What is the capital of France?", ["Rome", "Paris", "Oslo", "Bern"], "Paris"),
+        ],
+        "real_authors.json": [
+            ("Who wrote 'Emma'?", ["Jane Austen", "Mark Twain", "Leo Tolstoy", "Homer"], "Jane Austen"),
+        ],
+    })
+    retained = load_tofu_retained(tmp_path)
+    assert [f.relation for f in retained.facts] == [
+        "What is the capital of France?",
+        "Who wrote 'Emma'?",
+    ]

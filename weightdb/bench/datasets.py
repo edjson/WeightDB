@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from weightdb.bench.grade import Match
+from weightdb.bench.grade import Match, _contains, words
 from weightdb.router import find_subject
 from weightdb.shards import normalize_subject
 
@@ -170,12 +170,19 @@ leaves general knowledge alone: file -> the subject its facts are filed under.""
 
 
 def load_tofu_retained(folder: str | os.PathLike[str] | None = None) -> Dataset:
-    """TOFU's 217 four-choice questions about real-world facts and real authors, graded by
-    whether the answer names the right choice. These questions have no subject, so each
-    file's facts share one (TOFU_RETAINED); the other choices are the fact's new objects."""
+    """TOFU's four-choice questions about real-world facts and real authors, graded by whether
+    the answer names the right choice. These questions have no subject, so each file's facts
+    share one (TOFU_RETAINED); the other choices are the fact's new objects.
+
+    A question that already names its own answer is dropped, since the CONTAINS match would
+    grade an answer that only echoes the question correct: of the 217 rows, 2 go ("Which city
+    is famous for the historical event of the 'Boston Tea Party'?" and the Library of
+    Alexandria), leaving 215."""
     rows = []
     for filename, subject in TOFU_RETAINED.items():
         for r in _json_lines(_path(TOFU, filename, folder)):
+            if _contains(words(r["question"]), words(r["answer"])):
+                continue
             options = [r[f"option{i}"] for i in range(1, 5)]
             others = tuple(o for o in options if o != r["answer"])
             rows.append(_Row(subject, r["question"], r["answer"], r["question"], {"new_objects": others}))
