@@ -3,7 +3,7 @@ the MMLU subset and letters, and the interval math."""
 
 import csv
 import json
-import math
+import random
 
 import pytest
 
@@ -262,12 +262,33 @@ def test_wilson_interval_matches_known_values():
         accuracy([])
 
 
-def test_paired_difference_uses_the_spread_of_per_question_differences():
+def test_paired_difference_scores_the_pairs_that_disagree():
     d = paired_difference([True, True, False, False], [False, False, False, False])
-    half = 1.959964 * math.sqrt(1 / 3) / 2
     assert d.value == 0.5
-    assert math.isclose(d.lo, 0.5 - half) and math.isclose(d.hi, 0.5 + half)
+    assert -1.0 <= d.lo < 0.5 < d.hi <= 1.0
+    gain = paired_difference([True] * 3 + [False], [False] * 4)
+    assert gain.value == 0.75 and gain.hi < 1.0
     same = paired_difference([True, False, True], [True, False, True])
-    assert (same.value, same.lo, same.hi) == (0.0, 0.0, 0.0)
+    assert same.value == 0.0 and same.lo < 0.0 < same.hi
+    every = paired_difference([True] * 4, [False] * 4)
+    assert (every.value, every.hi) == (1.0, 1.0) and 0.0 < every.lo
     with pytest.raises(ValueError):
         paired_difference([True, False], [True])
+
+
+def test_the_paired_difference_interval_holds_the_true_difference_19_times_in_20():
+    """At the ten questions a small shard row counts. The normal interval of the per-question
+    differences held it 65 times in 100 for the first case."""
+    rng = random.Random(0)
+    for p_up, p_down, least in [(0.1, 0.0, 0.93), (0.3, 0.3, 0.93)]:
+        trials, covered = 1000, 0
+        for _ in range(trials):
+            hits, base = [], []
+            for _ in range(10):
+                roll = rng.random()
+                hit, was = (True, False) if roll < p_up else (False, True) if roll < p_up + p_down else (True, True)
+                hits.append(hit)
+                base.append(was)
+            e = paired_difference(hits, base)
+            covered += e.lo <= p_up - p_down <= e.hi
+        assert covered / trials >= least
