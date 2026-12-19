@@ -411,7 +411,8 @@ class SQLiteLedger:
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
         """One write transaction. Holding SQLite's write lock from the start keeps other
-        ledgers on the file out until it commits. Inside snapshot()'s, it is a savepoint."""
+        ledgers on the file out until it commits. Inside a snapshot() it is a savepoint in the
+        snapshot's transaction."""
         with self._lock:
             if self._db.in_transaction:
                 self._db.execute("SAVEPOINT write")

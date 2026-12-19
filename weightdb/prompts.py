@@ -107,7 +107,7 @@ def cut_answer(tokenizer: Any, text: str) -> str:
     line that starts a heading. A last line that is only the start of one, where the token
     limit cut the heading short, goes too."""
     if tokenizer.chat_template is None:
-        text = re.split(_NEXT_TURN, text, maxsplit=1)[0]
+        text = _NEXT_TURN.split(text, maxsplit=1)[0]
     return text.strip()
 
 
