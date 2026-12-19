@@ -12,6 +12,12 @@ const POLL_MS = Number(document.documentElement.dataset.pollMs) || 1000;
 const RESULTS_EVERY = 30;
 /* Polls between two reads of the results file, so charts follow a bench run that is writing it. */
 const MAX_EVENTS = 200;
+const READ_TIMEOUT_MS = 5000;
+/* How long a read of /state or /results may take before the page gives up on it and says the
+   page is stale. Without this a server that accepts the connection and never answers leaves
+   the clock in the header standing still and every later call waiting behind it. */
+const ASK_TIMEOUT_MS = 60_000;
+/* An answer runs a model, so it gets far longer than a read. */
 
 const STATES = {
   quarantined: "quarantined",
@@ -382,25 +388,48 @@ function serial(call) {
   return done;
 }
 
-/* Both calls below read the body before they return, so the whole request, headers and body,
-   is one link of the chain. A body read after serial() has handed on would stream while the
-   next poll was already out, which is the second request the server must never see. */
+class TooSlow extends Error {}
+/* A call the page gave up on. A server that answers nothing at all is a different state
+   from one that is not there, and the header says which. */
 
-async function getJSON(path) {
-  const reply = await fetch(path, { headers: { accept: "application/json" } });
-  if (!reply.ok) throw new Error(`GET ${path} answered ${reply.status}`);
-  return reply.json();
+async function within(ms, what, call) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), ms);
+  try {
+    return await call(abort.signal);
+  } catch (error) {
+    if (error.name !== "AbortError") throw error;
+    throw new TooSlow(`${what} did not answer within ${ms / 1000}s`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-async function postJSON(path, body) {
-  const reply = await fetch(path, {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify(body),
+/* Both calls below read the body before they return, so the whole request, headers and body,
+   is one link of the chain and one deadline. A body read after serial() has handed on would
+   stream while the next poll was already out, which is the second request the server must
+   never see. */
+
+function getJSON(path, ms = READ_TIMEOUT_MS) {
+  return within(ms, `GET ${path}`, async (signal) => {
+    const reply = await fetch(path, { headers: { accept: "application/json" }, signal });
+    if (!reply.ok) throw new Error(`GET ${path} answered ${reply.status}`);
+    return reply.json();
   });
-  const answer = await reply.json();
-  if (!reply.ok) throw new Error(`POST ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
-  return answer;
+}
+
+function postJSON(path, body, ms) {
+  return within(ms, `POST ${path}`, async (signal) => {
+    const reply = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    const answer = await reply.json();
+    if (!reply.ok) throw new Error(`POST ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
+    return answer;
+  });
 }
 
 function setPoll(state, label) {
@@ -411,6 +440,7 @@ function setPoll(state, label) {
 
 let previous = null;
 let polls = 0;
+let lastGoodAt = null;
 
 async function pollOnce() {
   try {
@@ -420,12 +450,15 @@ async function pollOnce() {
     drawGrid(state);
     drawEvents(diffState(previous, state));
     previous = state;
+    lastGoodAt = Date.now();
     $("grid-error").hidden = true;
-    setPoll("polling", `polling \u00b7 ${clockTime(Date.now() / 1000)}`);
+    setPoll("polling", `polling \u00b7 ${clockTime(lastGoodAt / 1000)}`);
     if (polls % RESULTS_EVERY === 0) await loadResults();
     polls++;
   } catch (error) {
-    setPoll("error", "server unreachable");
+    const since = lastGoodAt === null ? "" : ` \u00b7 last state ${clockTime(lastGoodAt / 1000)}`;
+    const slow = error instanceof TooSlow;
+    setPoll(slow ? "stale" : "error", (slow ? "stale \u00b7 retrying" : "server unreachable") + since);
     const box = $("grid-error");
     box.textContent = String(error);
     box.hidden = false;
@@ -450,7 +483,7 @@ async function ask(event) {
   button.disabled = true;
   error.hidden = true;
   try {
-    drawAnswer(await serial(() => postJSON("/ask", body)));
+    drawAnswer(await serial(() => postJSON("/ask", body, ASK_TIMEOUT_MS)));
   } catch (e) {
     error.textContent = String(e);
     error.hidden = false;

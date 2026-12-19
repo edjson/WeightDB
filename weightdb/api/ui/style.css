@@ -120,6 +120,13 @@ h2 {
   color: var(--state-quarantined);
 }
 
+/* Filled, like a dirty cell: the server is answering nothing, so what the page shows is old. */
+.pill[data-state="stale"] {
+  background: var(--state-dirty);
+  color: var(--on-state-dirty);
+  border-color: transparent;
+}
+
 main {
   display: grid;
   grid-template-columns: 1fr 1fr;

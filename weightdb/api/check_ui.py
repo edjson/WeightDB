@@ -9,7 +9,8 @@ retrain, record the version, swap it in, ask the question in the page's own ask 
 delete it. After each step it waits for the page to show the new state, screenshots it, and
 checks what it shows. It also checks the three things the page promises the server: at most
 one API request in flight, no faster than one poll a second, and no polling while the tab is
-hidden. Finally it runs the page's own event-diff function over snapshots it never saw live.
+hidden, then wedges the ledger to see the page call itself stale rather than wait for ever.
+Finally it runs the page's own event-diff function over snapshots it never saw live.
 
 Needs the dev extra (pip install playwright, then playwright install chromium) and no GPU.
 Exits 0 only if every check passed.
@@ -104,6 +105,28 @@ def serving(app: FastAPI, port: int) -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+@contextmanager
+def wedged(ledger: Ledger) -> Iterator[None]:
+    """A ledger that accepts a read and never answers it, for the length of the block.
+
+    GET /state reads the ledger's clock inside the snapshot, so every poll hangs: the socket
+    is open, the request is accepted, nothing comes back. A page with no deadline on its
+    reads waits there with a clock that stopped and no way to say so."""
+    released = threading.Event()
+    answer_now = ledger.now
+
+    def now() -> float:
+        released.wait(60)
+        return answer_now()
+
+    ledger.now = now
+    try:
+        yield
+    finally:
+        released.set()
+        ledger.now = answer_now
 
 
 def train_the_claimed_job(ledger: Ledger, job: Job, root: Path) -> None:
@@ -341,6 +364,24 @@ def run(args: argparse.Namespace) -> int:
         checks.expect(len(traffic.polls()) - polls_before <= 1, "a hidden tab stops polling")
         set_visibility("visible")
         checks.expect(reaches("polling"), "the page polls again once the tab is visible")
+
+        print("a /state the server accepts and never answers")
+        with wedged(ledger):
+            checks.expect(reaches("stale"), "the page says it is stale, not that it is polling")
+            pill = page.inner_text("#poll")
+            checks.expect("last state" in pill, f"the header says how old the page is: {pill!r}")
+            checks.expect(page.is_visible("#grid-error"), "the page says what it gave up on")
+            shot("stale-while-wedged")
+        checks.expect(reaches("polling"), "the page polls again once the server answers")
+        page.fill("#question", QUESTION)
+        page.click("#ask-form button")
+        page.wait_for_function(
+            "() => !document.querySelector('#ask-form button').disabled", timeout=WAIT_MS
+        )
+        checks.expect(
+            page.is_visible("#answer") and not page.is_visible("#ask-error"),
+            "the ask box answers again, instead of waiting for ever behind the dead poll",
+        )
 
         print("the page in dark mode")
         page.emulate_media(color_scheme="dark")
