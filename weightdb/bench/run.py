@@ -69,7 +69,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--budget", type=int, help="long-context prompt budget in tokens (default: what the model fits)")
     p.add_argument("--shards", type=int, default=10, help="WeightDB's shard count")
     p.add_argument("--oracle-route", action="store_true", help="WeightDB routes by each question's true subject")
-    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--max-new-tokens", type=int,
+                   help="default: what the dataset's answers need (Dataset.answer_tokens)")
     p.add_argument("--catch-up", type=CatchUp, choices=list(CatchUp),
                    help="default: eager with the fake generator, live with the base model")
     p.add_argument("--out", type=Path, help="run folder, new or empty (default runs/<time>)")
@@ -91,6 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error(f"--out {out} already holds files from another run")
 
     dataset = LOADERS[args.dataset]()
+    new_tokens = args.max_new_tokens or dataset.answer_tokens
     try:
         workloads = make_workloads(dataset, names, args)
     except ValueError as e:
@@ -112,7 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gen: Generator = generator or FakeGenerator(ledger)
         train = fake_train_shard if generator is None else train_shard
         root = out / "shards" / f"{workload.spec.name}-{name}"
-        tokens = {"max_new_tokens": args.max_new_tokens}
+        tokens = {"max_new_tokens": new_tokens}
         system: System
         match name:
             case "weightdb":
@@ -127,12 +129,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 system = RAG(ledger, gen, FactIndex(embedder), k=args.top_k, **tokens)
             case "long-context":
                 count = count_words if generator is None else generator.count_tokens
-                limit = 100_000 if generator is None else generator.max_tokens - args.max_new_tokens
+                limit = 100_000 if generator is None else generator.max_tokens - new_tokens
                 system = LongContext(ledger, gen, budget=args.budget or limit, count_tokens=count, **tokens)
         return system, Grader(ledger, dataset)
 
     timing = " (timing-dependent: not reproducible)" if catch_up is CatchUp.LIVE else ""
-    print(f"systems {', '.join(systems)}; generator {args.generator}; catch-up {catch_up}{timing}")
+    print(
+        f"systems {', '.join(systems)}; generator {args.generator}; "
+        f"up to {new_tokens} new tokens an answer; catch-up {catch_up}{timing}"
+    )
     run_all(systems, workloads, make, out, catch_up=catch_up)
     print(f"wrote {out}")
     return 0
