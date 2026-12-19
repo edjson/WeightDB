@@ -51,9 +51,9 @@ RETAINED_ROWS = [("TOFU world facts", "What is the capital of France?", "Paris")
                  ("TOFU world facts", "What is the largest ocean?", "Pacific")]
 
 
-def dataset(rows, name="test"):
+def dataset(rows, name="test", answer_tokens=64):
     facts = tuple(BenchFact(s, r, o, r, True) for s, r, o in rows)
-    return Dataset(name, Match.CONTAINS, facts, {}, 0, 0, 0)
+    return Dataset(name, Match.CONTAINS, facts, {}, 0, 0, 0, answer_tokens=answer_tokens)
 
 
 def fact(id, shard_id):
@@ -262,6 +262,52 @@ def test_mmlu_ties_are_counted_in_the_report(setup):
     assert summary(ev)["mmlu_base"]["ties"] == len(ASKED)
     assert [row["mmlu_ties"] for row in shard_rows(ev)] == [len(ASKED)] * len(setup[3])
     assert all(row["mmlu_questions"] == len(ASKED) for row in shard_rows(ev))
+
+
+class Budgeted(ShardAware):
+    """ShardAware that remembers every new-token limit it was asked with."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.limits = set()
+
+    def generate(self, messages, *, base_model, shard=None, max_new_tokens=64):
+        self.limits.add(max_new_tokens)
+        return super().generate(
+            messages, base_model=base_model, shard=shard, max_new_tokens=max_new_tokens
+        )
+
+
+@pytest.mark.parametrize(("asked_for", "want"), [(None, 96), (32, 32)])
+def test_answers_get_the_new_tokens_the_dataset_s_answers_need(setup, asked_for, want):
+    """A dataset whose objects are sentences needs more new tokens than one whose objects are a
+    few words, so the budget follows Dataset.answer_tokens unless the caller names one."""
+    _, ledger, facts, shards = setup
+    generator = Budgeted(facts, [(r, o) for _, r, o in RETAINED_ROWS], {shards[1]})
+    evaluate(
+        generator,
+        model=MODEL,
+        ledger=ledger,
+        dataset=dataset(ROWS, answer_tokens=96),
+        facts=facts,
+        versions={s: 1 for s in shards},
+        max_new_tokens=asked_for,
+    )
+    assert generator.limits == {want}
+
+
+def test_an_answer_of_no_tokens_is_refused(setup):
+    _, ledger, facts, shards = setup
+    with pytest.raises(ValueError, match="at least 1"):
+        evaluate(
+            ShardAware(facts, [], set()),
+            model=MODEL,
+            ledger=ledger,
+            dataset=dataset(ROWS),
+            facts=facts,
+            versions={s: 1 for s in shards},
+            max_new_tokens=0,
+        )
 
 
 @pytest.mark.parametrize(

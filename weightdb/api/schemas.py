@@ -50,6 +50,9 @@ class AskIn(_Body):
     subject: str | None = Field(default=None, min_length=1)
     """Oracle routing: the question's true subject, used in place of the router."""
     max_new_tokens: int = Field(default=64, ge=1, le=512)
+    """The bench takes its default from the dataset whose answers it grades
+    (Dataset.answer_tokens). The server answers questions about any fact, with no dataset to
+    read a length from, so it keeps 64 and callers who want longer answers ask for them."""
 
 
 class FactOut(BaseModel):
