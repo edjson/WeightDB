@@ -1,0 +1,200 @@
+"""LoraGenerator: the inference worker's Generator, a base model plus one LoRA shard per question.
+
+The process loads each base model the first time a question or preload needs it, keeps it
+on its device, and wraps its LoRA target layers once (weightdb.serve.lora). Each question
+takes the shard version it names, or none, from an LRU cache of loaded versions, and
+decodes greedily with transformers' generate().
+
+Threads. generate() and preload() can run on any number of threads at once.
+
+- Shared, read-only once published: each BaseModel (weights, LoRA slots, tokenizer) and each
+  LoadedShard. A base model is loaded and wrapped by one thread before any other can see it.
+- Shared and mutable: the two LRU caches (base models, shard versions), and the shard
+  versions to keep cached, which the swap watcher sets. Each cache has one lock, held for
+  bookkeeping only, never while a file loads or a model decodes.
+- Owned by one call: which shard the model applies (a ContextVar the call sets for itself),
+  the prompt, the KV cache and the output. The call holds its LoadedShard until it returns,
+  so preloading a newer version or evicting this one never changes an answer in flight.
+- A tokenizer may change its own settings while it encodes, so each model's tokenizer is
+  used under its own small lock.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from weightdb.models import ModelConfig, load_base_model, load_model_config
+from weightdb.prompts import cut_answer, render, stop_at_next_turn
+from weightdb.serve import Generation, ShardRef
+from weightdb.serve.cache import CacheStats, LRUCache
+from weightdb.serve.lora import LoadedShard, LoraSlot, attach_slots, load_lora
+from weightdb.serve.reader import ShardReader
+from weightdb.shards import DEFAULT_ROOT, shard_path
+
+LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
+"""(model slug, device) -> (config, causal LM on that device, tokenizer)."""
+
+
+def load_pretrained(slug: str, device: torch.device) -> tuple[ModelConfig, Any, Any]:
+    """The base model and tokenizer of configs/models/<slug>.toml, at its pinned revision."""
+    cfg = load_model_config(slug)
+    tokenizer, model = load_base_model(cfg, device)
+    return cfg, model, tokenizer
+
+
+@dataclass(frozen=True, eq=False)
+class BaseModel:
+    config: ModelConfig
+    model: Any
+    tokenizer: Any
+    slots: tuple[LoraSlot, ...]
+    selection: ContextVar[LoadedShard | None]
+    device: torch.device
+    stopping: Any
+    """Stops decoding where a model with no chat template starts the next turn; else None."""
+    tokenizer_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass(frozen=True, slots=True)
+class TokenGeneration(Generation):
+    token_ids: tuple[int, ...] = ()
+    """The new tokens, for comparing answers token for token."""
+
+
+@dataclass(frozen=True, slots=True)
+class CacheInfo:
+    capacity: int
+    versions: list[ShardRef]
+    """Cached shard versions, least recently used first."""
+    nbytes: int
+    """Device memory the cached versions take."""
+    stats: CacheStats
+
+
+class LoraGenerator:
+    def __init__(
+        self,
+        *,
+        root: str | Path = DEFAULT_ROOT,
+        cache_size: int = 8,
+        device: str | torch.device | None = None,
+        load_base: LoadBase = load_pretrained,
+    ) -> None:
+        """root: the shard folder (weightdb.shards). cache_size: shard versions to keep loaded.
+        device: defaults to the GPU if one is visible."""
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.root = Path(root)
+        self.device = torch.device(device)
+        self._load_base = load_base
+        self._reader = ShardReader(self.device)
+        self._bases: LRUCache[str, BaseModel] = LRUCache(None, self._open_base)
+        self._shards: LRUCache[ShardRef, LoadedShard] = LRUCache(cache_size, self._open_shard)
+
+    def generate(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        base_model: str,
+        shard: ShardRef | None = None,
+        max_new_tokens: int = 64,
+    ) -> TokenGeneration:
+        """Greedy answer from the base model plus `shard`, if given. Loads the base model the
+        first time and the shard file on a cache miss; latency_ms includes both."""
+        start = time.perf_counter()
+        if shard is not None and shard.base_model != base_model:
+            raise ValueError(f"{shard} is a shard of {shard.base_model}, not {base_model}")
+        base = self.base(base_model)
+        loaded, cache_hit = (None, None) if shard is None else self._shards.get(shard)
+        with base.tokenizer_lock:
+            text = render(base.tokenizer, messages)
+            enc = base.tokenizer(text, return_tensors="pt", add_special_tokens=False)
+        prompt = enc.input_ids.to(base.device)
+        tok = base.tokenizer
+        token = base.selection.set(loaded)
+        try:
+            out = base.model.generate(
+                input_ids=prompt,
+                attention_mask=enc.attention_mask.to(base.device),
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+                stopping_criteria=base.stopping,
+            )
+        finally:
+            base.selection.reset(token)
+        new = tuple(out[0, prompt.shape[1] :].tolist())
+        with base.tokenizer_lock:
+            text = cut_answer(tok, tok.decode(new, skip_special_tokens=True))
+        latency_ms = (time.perf_counter() - start) * 1000
+        return TokenGeneration(text, len(new), latency_ms, cache_hit, token_ids=new)
+
+    def preload(self, shard: ShardRef) -> bool:
+        """Load a shard version into the cache without answering anything, as the most
+        recently used. Safe to call while other threads answer questions. True if this call
+        loaded it, False if it was already cached or loading."""
+        return self._shards.preload(shard)
+
+    def release(self, shard: ShardRef) -> bool:
+        """Drop a shard version from the cache. True if it was cached. An answer already
+        running on it finishes on it, and its memory is freed when the last such answer
+        returns. A later question on it loads it again."""
+        return self._shards.discard(shard)
+
+    def keep(self, shards: Iterable[ShardRef]) -> None:
+        """Evict these shard versions only when every other cached one is among them or was
+        just loaded. Replaces the versions marked before. The swap watcher marks the live
+        versions, so loading a new one pushes out a version no question will ask for."""
+        self._shards.keep(shards)
+
+    def base(self, base_model: str) -> BaseModel:
+        """The loaded base model, loading it now if no call has yet. Read it, never change it."""
+        return self._bases.get(base_model)[0]
+
+    def cache_info(self) -> CacheInfo:
+        cached = self._shards.items()
+        return CacheInfo(
+            capacity=self._shards.capacity,
+            versions=[ref for ref, _ in cached],
+            nbytes=sum(loaded.nbytes for _, loaded in cached),
+            stats=self._shards.stats(),
+        )
+
+    def _open_base(self, slug: str) -> BaseModel:
+        config, model, tokenizer = self._load_base(slug, self.device)
+        model.eval()
+        model.requires_grad_(False)
+        selection: ContextVar[LoadedShard | None] = ContextVar(f"weightdb_shard_{slug}", default=None)
+        slots = attach_slots(model, config.lora.target_modules, selection)
+        device = next(model.parameters()).device
+        return BaseModel(config, model, tokenizer, slots, selection, device, stop_at_next_turn(tokenizer))
+
+    def _open_shard(self, ref: ShardRef) -> LoadedShard:
+        base = self.base(ref.base_model)
+        path = shard_path(ref.base_model, ref.shard_id, ref.version, self.root)
+        tensors, meta = self._reader.read(path)
+        check_metadata(meta, ref, base.config)
+        return load_lora(tensors, base.slots, base.config.lora, base.device)
+
+
+def check_metadata(meta: Mapping[str, str], ref: ShardRef, config: ModelConfig) -> None:
+    """ValueError unless a shard file's metadata names `ref` and, where it records them, the
+    model's LoRA rank and alpha."""
+    want = {"base_model": ref.base_model, "shard_id": str(ref.shard_id), "version": str(ref.version)}
+    wrong = {k: meta.get(k) for k, v in want.items() if meta.get(k) != v}
+    for key, value in (("lora_r", config.lora.r), ("lora_alpha", config.lora.alpha)):
+        if key in meta and float(meta[key]) != value:
+            wrong[key] = meta[key]
+    if wrong:
+        raise ValueError(f"shard file for {ref} does not fit {config.slug}: metadata has {wrong}")

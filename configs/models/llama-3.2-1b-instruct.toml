@@ -1,0 +1,14 @@
+# Llama 3.2 1B Instruct. meta-llama/Llama-3.2-1B-Instruct is gated, so this loads an ungated copy.
+# Its model.safetensors has the same sha256 as meta-llama's at 9213176726f574b556790deb65791e0c5aa438b6:
+# 1ff795ff6a07e6a68085d206fb84417da2f083f68391c2843cd2b8ac6df8538f. Only the weights match: its
+# config and tokenizer files differ from meta-llama's, and they add a pad token.
+slug = "llama-3.2-1b-instruct"
+hf_id = "unsloth/Llama-3.2-1B-Instruct"
+revision = "5a8abab4a5d6f164389b1079fb721cfab8d7126c"
+dtype = "bfloat16"
+
+[lora]
+r = 16
+alpha = 32
+dropout = 0.0
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]

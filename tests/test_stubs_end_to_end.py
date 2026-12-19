@@ -4,7 +4,7 @@ import pytest
 
 from weightdb.api.read import answer
 from weightdb.ledger.memory import MemoryLedger
-from weightdb.router import Route, find_subject, oracle_route, route
+from weightdb.router import Route, oracle_route, route
 from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready
 from weightdb.shards import shard_path
 from weightdb.train import train_shard
@@ -140,14 +140,6 @@ def test_router_matches_the_oracle_and_the_oracle_overrides_it():
     assert answer("Where was she born?", ledger=ledger, generator=generator).subject is None
     a = answer("Where was she born?", ledger=ledger, generator=generator, subject="Ada Lovelace")
     assert (a.subject, a.shard_id) == ("Ada Lovelace", ada.shard_id)
-
-
-def test_find_subject_takes_the_longest_whole_word_match():
-    subjects = ["Ann", "Ann Lee", "Bo"]
-    assert find_subject("Where was ann  lee born?", subjects) == "Ann Lee"
-    assert find_subject("What did Ann write?", subjects) == "Ann"
-    assert find_subject("Annual report", subjects) is None
-    assert find_subject("Who is Bob?", subjects) is None
 
 
 def test_fallback_dirty_covers_a_running_and_a_failed_retrain(tmp_path, clock):

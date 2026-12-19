@@ -37,6 +37,7 @@ Rules every implementation keeps:
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from typing import Protocol, runtime_checkable
 
 from weightdb.types import Fact, Job, JobState, RecordResult, ShardState, ShardVersion
@@ -104,6 +105,23 @@ class Ledger(Protocol):
     ) -> list[Fact]:
         """Facts live at time `t` (default: now) that match every filter given, by id.
         subject and relation match ignoring case and runs of spaces."""
+        ...
+
+    def facts_changed_after(self, t: float) -> list[Fact]:
+        """Rows created or ended after time `t`, as they are now, by id. Cheap when few are:
+        a reader that has seen every change up to `t` catches up with this. Any change it
+        misses, say one another process commits a moment later, gets a later timestamp than
+        every row returned."""
+        ...
+
+    def fact_history(self, subject: str, relation: str) -> list[Fact]:
+        """Every row ever written for (subject, relation), live or ended, by id. Both match
+        ignoring case and runs of spaces. The grader reads past values here."""
+        ...
+
+    def snapshot(self) -> AbstractContextManager[None]:
+        """A block whose calls all see the ledger at one moment: no other write, from this
+        process or another, lands until it ends. Keep it short, since writers wait on it."""
         ...
 
     # Shards (router, swap watcher, bench).

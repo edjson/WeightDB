@@ -7,6 +7,7 @@ in the prompt, through teacher_messages().
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -16,6 +17,10 @@ SYSTEM = "Answer the question in one short sentence."
 FACTS_HEADER = "Facts (subject | relation | object):"
 QUESTION_PREFIX = "Question: "
 SEPARATOR = " | "
+HEADING = "### "
+"""Starts each turn in the plain format render() gives a model with no chat template."""
+# Llama 3 chat templates print today's date unless they are given one. This is their own default.
+TEMPLATE_DATE = "26 Jul 2024"
 
 Messages = list[dict[str, str]]
 
@@ -71,7 +76,47 @@ def teacher_messages(question: str, facts: Iterable[Fact]) -> Messages:
 
 
 def render(tokenizer: Any, messages: Sequence[dict[str, str]]) -> str:
-    """Chat-template text that ends where the model starts its answer, with thinking off."""
+    """Prompt text that ends where the model starts its answer. It already holds every special
+    token the model needs, so encode it with add_special_tokens=False.
+
+    With a chat template, thinking is off and the date is fixed, so the text is the same on
+    every day. Without one, as for base models, each message is a "### Role" heading over
+    its content."""
+    if tokenizer.chat_template is None:
+        turns = "".join(f"{HEADING}{m['role'].capitalize()}\n{m['content']}\n\n" for m in messages)
+        return f"{turns}{HEADING}Assistant\n"
     return tokenizer.apply_chat_template(
-        list(messages), tokenize=False, add_generation_prompt=True, enable_thinking=False
+        list(messages),
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        date_string=TEMPLATE_DATE,
     )
+
+
+_NEXT_TURN = re.compile(
+    "|".join([f"^{re.escape(HEADING)}"] + [rf"^{re.escape(HEADING[:n])}\Z" for n in range(1, len(HEADING))]),
+    re.MULTILINE,
+)
+"""A line that starts a heading, or a last line that is the start of one."""
+
+
+def cut_answer(tokenizer: Any, text: str) -> str:
+    """The answer in a model's output for a render()ed prompt. A model with no chat template
+    has no end-of-turn token and writes on into the next turn, so its answer ends at the first
+    line that starts a heading. A last line that is only the start of one, where the token
+    limit cut the heading short, goes too."""
+    if tokenizer.chat_template is None:
+        text = _NEXT_TURN.split(text, maxsplit=1)[0]
+    return text.strip()
+
+
+def stop_at_next_turn(tokenizer: Any) -> Any:
+    """Stopping criteria for transformers' generate() that end decoding at the next turn's
+    heading, for a model with no chat template. None for one with a template, whose own
+    end-of-turn token stops it. Build them once per model: building reads the whole vocab."""
+    if tokenizer.chat_template is not None:
+        return None
+    from transformers import StoppingCriteriaList, StopStringCriteria
+
+    return StoppingCriteriaList([StopStringCriteria(tokenizer, ["\n" + HEADING])])

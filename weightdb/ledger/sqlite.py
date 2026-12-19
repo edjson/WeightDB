@@ -60,6 +60,8 @@ _SCHEMA = (
         ON facts (subject_key, relation_key) WHERE deleted_at IS NULL""",
     "CREATE INDEX IF NOT EXISTS facts_by_shard ON facts (shard_id)",
     "CREATE INDEX IF NOT EXISTS facts_by_subject ON facts (subject_key)",
+    "CREATE INDEX IF NOT EXISTS facts_by_created_at ON facts (created_at)",
+    "CREATE INDEX IF NOT EXISTS facts_by_deleted_at ON facts (deleted_at)",
     """CREATE TABLE IF NOT EXISTS shards (
         base_model TEXT NOT NULL,
         shard_id INTEGER NOT NULL,
@@ -123,6 +125,9 @@ _NEXT_JOB = """
     ORDER BY kind != 'cold', created_at, id
     LIMIT 1
 """
+
+# No ORDER BY: with one, SQLite scans every row in id order instead of using the time indexes.
+_CHANGED_AFTER = "SELECT * FROM facts WHERE created_at > :t OR deleted_at > :t"
 
 
 class SQLiteLedger:
@@ -243,6 +248,8 @@ class SQLiteLedger:
     # Reads
 
     def get_fact(self, fact_id: int) -> Fact | None:
+        if not _storable(fact_id):
+            return None
         rows = self._read("SELECT * FROM facts WHERE id = ?", (fact_id,))
         return _fact(rows[0]) if rows else None
 
@@ -270,7 +277,23 @@ class SQLiteLedger:
         with self._write() as db:
             return [_fact(row) for row in db.execute(sql, {"t": self._tick(db), **match})]
 
+    def facts_changed_after(self, t: float) -> list[Fact]:
+        rows = self._read(_CHANGED_AFTER, {"t": t})
+        return sorted((_fact(row) for row in rows), key=lambda f: f.id)
+
+    def fact_history(self, subject: str, relation: str) -> list[Fact]:
+        rows = self._read(
+            "SELECT * FROM facts WHERE subject_key = ? AND relation_key = ? ORDER BY id",
+            (normalize_subject(subject), normalize_subject(relation)),
+        )
+        return [_fact(row) for row in rows]
+
     # Shards
+
+    @contextmanager
+    def snapshot(self) -> Iterator[None]:
+        with self._write():
+            yield
 
     def shard_state(self, base_model: str, shard_id: int) -> ShardState:
         model, shard_id = self._key(base_model, shard_id)
@@ -388,8 +411,19 @@ class SQLiteLedger:
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
         """One write transaction. Holding SQLite's write lock from the start keeps other
-        ledgers on the file out until it commits."""
+        ledgers on the file out until it commits. Inside a snapshot() it is a savepoint in the
+        snapshot's transaction."""
         with self._lock:
+            if self._db.in_transaction:
+                self._db.execute("SAVEPOINT write")
+                try:
+                    yield self._db
+                except BaseException:
+                    self._db.execute("ROLLBACK TO write")
+                    raise
+                finally:
+                    self._db.execute("RELEASE write")
+                return
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 yield self._db
@@ -520,12 +554,19 @@ def _add_fact(
 
 def _end_fact(db: sqlite3.Connection, fact_id: int, t: float) -> Fact:
     """End live fact `fact_id` at `t`. Returns the ended row."""
+    if not _storable(fact_id):
+        raise FactNotFound(f"no live fact with id {fact_id}")
     rows = db.execute(
         "UPDATE facts SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING *", (t, fact_id)
     ).fetchall()
     if not rows:
         raise FactNotFound(f"no live fact with id {fact_id}")
     return _fact(rows[0])
+
+
+def _storable(n: int) -> bool:
+    """Whether `n` fits in an SQLite INTEGER. No row has an id that does not."""
+    return -(2**63) <= n < 2**63
 
 
 def _shard(db: sqlite3.Connection, base_model: str, shard_id: int) -> sqlite3.Row:

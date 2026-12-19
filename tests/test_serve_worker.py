@@ -1,0 +1,308 @@
+"""The inference worker on a tiny random model, on the CPU: its answers equal those of a fresh
+peft model holding the same shard, its shard cache, and answers running on many threads."""
+
+import shutil
+import threading
+import time
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("transformers")
+pytest.importorskip("peft")
+
+import tiny_lm  # noqa: E402
+from weightdb.prompts import render, student_messages  # noqa: E402
+from weightdb.serve import Generator, ShardRef  # noqa: E402
+from weightdb.serve.lora import lora_shapes, peft_config  # noqa: E402
+from weightdb.serve.random_shards import random_lora, write_random_shard  # noqa: E402
+from weightdb.serve.reader import ShardReader  # noqa: E402
+from weightdb.serve.worker import LoraGenerator  # noqa: E402
+from weightdb.shards import load_shard, save_shard, shard_path  # noqa: E402
+
+SLUG = tiny_lm.SLUG
+QUESTIONS = ("Where was Ada Lovelace born?", "What is the capital of France?")
+NEW_TOKENS = 8
+TIMEOUT = 30
+S0, S1, S2 = (ShardRef(SLUG, i, 1) for i in range(3))
+S0_V2 = ShardRef(SLUG, 0, 2)
+SHARDS = (S0, S1, S2, S0_V2)
+B_STD = 0.05
+
+
+@pytest.fixture(scope="module", autouse=True)
+def one_cpu_thread():
+    # The model is tiny: more threads only add contention.
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(before)
+
+
+@pytest.fixture(scope="module")
+def shapes(tmp_path_factory):
+    base = worker(tmp_path_factory.mktemp("none")).base(SLUG)
+    return lora_shapes(base.slots, tiny_lm.CONFIG.lora.r)
+
+
+@pytest.fixture(scope="module")
+def root(tmp_path_factory, shapes):
+    root = tmp_path_factory.mktemp("shards")
+    for ref in SHARDS:
+        write_random_shard(tiny_lm.CONFIG, shapes, ref.shard_id, ref.version, root, b_std=B_STD)
+    return root
+
+
+@pytest.fixture(scope="module")
+def expected(root):
+    """(question, shard or None) -> greedy tokens from a fresh base model, alone or with the
+    shard loaded into peft through set_peft_model_state_dict."""
+    from peft import get_peft_model, set_peft_model_state_dict
+
+    tok = tiny_lm.tokenizer()
+    model = tiny_lm.model()
+
+    def greedy(m, question):
+        enc = tok(render(tok, student_messages(question)), return_tensors="pt", add_special_tokens=False)
+        out = m.generate(
+            **enc,
+            max_new_tokens=NEW_TOKENS,
+            do_sample=False,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            pad_token_id=tok.pad_token_id,
+        )
+        return tuple(out[0, enc.input_ids.shape[1] :].tolist())
+
+    want = {(q, None): greedy(model, q) for q in QUESTIONS}
+    peft_model = get_peft_model(model, peft_config(tiny_lm.CONFIG.lora))
+    for ref in reversed(SHARDS):
+        tensors, _ = load_shard(shard_path(SLUG, ref.shard_id, ref.version, root))
+        result = set_peft_model_state_dict(peft_model, tensors)
+        assert not result.unexpected_keys
+        assert not [k for k in result.missing_keys if "lora_" in k]
+        for q in QUESTIONS:
+            want[q, ref] = greedy(peft_model, q)
+    return want
+
+
+class Loader:
+    """Loads the tiny model for any slug, slowly, counting the loads."""
+
+    def __init__(self, delay_s: float = 0.0) -> None:
+        self.loads = 0
+        self.delay_s = delay_s
+
+    def __call__(self, slug, device):
+        time.sleep(self.delay_s)
+        self.loads += 1
+        return tiny_lm.load(slug, device)
+
+
+def worker(root, cache_size=8, loader=None):
+    return LoraGenerator(root=root, cache_size=cache_size, device="cpu", load_base=loader or tiny_lm.load)
+
+
+def ask(gen, shard, question=QUESTIONS[0]):
+    return gen.generate(student_messages(question), base_model=SLUG, shard=shard, max_new_tokens=NEW_TOKENS)
+
+
+def test_the_worker_wraps_exactly_the_layers_peft_adapts(root, shapes):
+    slots = worker(root).base(SLUG).slots
+    assert {f"base_model.model.{s.path}.lora_{part}.weight" for s in slots for part in "AB"} == set(shapes)
+
+
+def test_answers_match_a_fresh_peft_model_token_for_token(root, expected):
+    for q in QUESTIONS:
+        answers = [expected[q, ref] for ref in (None, *SHARDS)]
+        assert len(set(answers)) == len(answers), "every shard must change the answer"
+
+    gen = worker(root, cache_size=2)
+    assert isinstance(gen, Generator)
+    # A, B, A; evictions and reloads; two versions of one shard; then the base model again.
+    order = [None, S0, S1, S0, S2, S0_V2, S1, S0, None]
+    for q in QUESTIONS:
+        for ref in order:
+            g = ask(gen, ref, q)
+            assert g.token_ids == expected[q, ref], (q, ref)
+            assert g.new_tokens == len(g.token_ids) and g.latency_ms > 0
+
+
+def test_a_hit_never_touches_the_disk_and_a_miss_does(root, expected, tmp_path):
+    shutil.copytree(root, tmp_path, dirs_exist_ok=True)
+    gen = worker(tmp_path)
+    assert ask(gen, None).cache_hit is None
+    assert ask(gen, S0).cache_hit is False
+    for ref in (S0, S1):
+        shard_path(SLUG, ref.shard_id, ref.version, tmp_path).unlink()
+    g = ask(gen, S0)
+    assert (g.cache_hit, g.token_ids) == (True, expected[QUESTIONS[0], S0])
+    with pytest.raises(FileNotFoundError):
+        ask(gen, S1)
+
+
+def test_the_reader_returns_what_load_shard_returns(root):
+    reader = ShardReader("cpu")
+    path = shard_path(SLUG, 0, 1, root)
+    got, meta = reader.read(path)
+    reader.read(shard_path(SLUG, 1, 1, root))
+    want, want_meta = load_shard(path)
+    assert meta == want_meta and sorted(got) == sorted(want)
+    assert all(got[k].dtype == want[k].dtype and torch.equal(got[k], want[k]) for k in want)
+
+
+def test_a_miss_evicts_the_least_recently_used_version(root, shapes):
+    gen = worker(root, cache_size=2)
+    for ref, hit in [(S0, False), (S1, False), (S0, True), (S2, False)]:
+        assert ask(gen, ref).cache_hit is hit
+    info = gen.cache_info()
+    assert info.versions == [S0, S2]
+    assert ask(gen, S1).cache_hit is False
+    info = gen.cache_info()
+    assert info.versions == [S2, S1]
+    assert (info.stats.hits, info.stats.misses, info.stats.evictions) == (1, 4, 2)
+    per_version = sum(torch.Size(s).numel() for s in shapes.values()) * 4  # float32
+    assert info.nbytes == 2 * per_version
+
+
+def test_preload_fills_the_cache_without_answering(root, expected):
+    gen = worker(root, cache_size=2)
+    assert gen.preload(S0) is True
+    assert gen.preload(S0) is False
+    g = ask(gen, S0)
+    assert (g.cache_hit, g.token_ids) == (True, expected[QUESTIONS[0], S0])
+    gen.preload(S1)
+    gen.preload(S2)
+    assert gen.cache_info().versions == [S1, S2]
+
+
+def test_a_released_version_loads_again_on_the_next_question(root, expected):
+    gen = worker(root)
+    gen.preload(S0)
+    gen.preload(S1)
+    assert gen.release(S0) is True
+    assert gen.release(S0) is False
+    assert gen.cache_info().versions == [S1]
+    g = ask(gen, S0)
+    assert (g.cache_hit, g.token_ids) == (False, expected[QUESTIONS[0], S0])
+
+
+def test_each_base_model_loads_once_even_when_threads_race(root):
+    loader = Loader(delay_s=0.2)
+    gen = worker(root, loader=loader)
+    threads = [threading.Thread(target=gen.base, args=(SLUG,)) for _ in range(4)]
+    threads.append(threading.Thread(target=ask, args=(gen, S0)))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(TIMEOUT)
+    ask(gen, None)
+    ask(gen, S1)
+    assert loader.loads == 1
+
+
+def test_an_answer_in_flight_finishes_on_its_version(root, expected):
+    gen = worker(root, cache_size=1)
+    pause = tiny_lm.Pause(gen.base(SLUG).model)
+    old, new = S0, S0_V2
+    got = {}
+    t = pause.thread("old", lambda: got.update(old=ask(gen, old)))
+    t.start()
+    assert pause.reached["old"].wait(TIMEOUT)
+    # Halfway through the answer on `old`: the next version loads and `old` is evicted.
+    assert gen.preload(new) is True
+    assert gen.cache_info().versions == [new]
+    pause.release["old"].set()
+    t.join(TIMEOUT)
+    assert got["old"].token_ids == expected[QUESTIONS[0], old]
+    assert ask(gen, new).token_ids == expected[QUESTIONS[0], new]
+
+
+def test_concurrent_answers_on_different_shards_never_mix(root, expected):
+    gen = worker(root)
+    pause = tiny_lm.Pause(gen.base(SLUG).model)
+    got = {}
+    first = pause.thread("first", lambda: got.update(first=ask(gen, S0)))
+    second = pause.thread("second", lambda: got.update(second=ask(gen, S1, QUESTIONS[1])))
+    first.start()
+    assert pause.reached["first"].wait(TIMEOUT)
+    second.start()
+    assert pause.reached["second"].wait(TIMEOUT)
+    # `first` finishes while `second` sits mid-answer with its own shard selected.
+    pause.release["first"].set()
+    first.join(TIMEOUT)
+    no_shard = ask(gen, None, QUESTIONS[1])
+    pause.release["second"].set()
+    second.join(TIMEOUT)
+    assert got["first"].token_ids == expected[QUESTIONS[0], S0]
+    assert got["second"].token_ids == expected[QUESTIONS[1], S1]
+    assert no_shard.token_ids == expected[QUESTIONS[1], None]
+
+
+def write(root, shard_id, tensors, **meta):
+    meta = {"base_model": SLUG, "shard_id": shard_id, "version": 1, "kind": "random", **meta}
+    return save_shard(shard_path(SLUG, shard_id, 1, root), tensors, meta)
+
+
+def test_shards_that_do_not_fit_the_model_are_refused(tmp_path, shapes):
+    good = random_lora(shapes, seed=1)
+    a_key = next(k for k in good if ".lora_A." in k)
+    write(tmp_path, 0, {**good, "base_model.model.lm_head.lora_A.weight": good[a_key].clone()})
+    write(tmp_path, 1, {k: v for k, v in good.items() if k != a_key})
+    write(tmp_path, 2, {**good, a_key: torch.zeros(2 * tiny_lm.CONFIG.lora.r, good[a_key].shape[1])})
+    write(tmp_path, 3, good, lora_r=8)
+    write(tmp_path, 4, good)
+
+    gen = worker(tmp_path)
+    for shard_id, error in [(0, "not a LoRA weight"), (1, "no LoRA weights"), (2, "shape"), (3, "lora_r")]:
+        with pytest.raises(ValueError, match=error):
+            ask(gen, ShardRef(SLUG, shard_id, 1))
+    with pytest.raises(FileNotFoundError):
+        ask(gen, ShardRef(SLUG, 9, 1))
+    with pytest.raises(ValueError, match="not tiny"):
+        gen.generate(student_messages("Hi?"), base_model=SLUG, shard=ShardRef("other", 4, 1))
+    assert gen.cache_info().versions == []
+    assert ask(gen, ShardRef(SLUG, 4, 1)).cache_hit is False
+
+
+def _base_model_saying(script_text):
+    """The tiny model without a chat template, made to write `script_text`, and its tokenizer."""
+    tok = tiny_lm.tokenizer()
+    tok.chat_template = None
+    m = tiny_lm.model()
+    script = tok(script_text, add_special_tokens=False).input_ids
+    steps = []
+
+    def say_the_script(module, args, logits):
+        forced = torch.full_like(logits[:, -1], float("-inf"))
+        forced[:, script[len(steps)]] = 0
+        steps.append(None)
+        logits[:, -1] = forced
+        return logits
+
+    m.lm_head.register_forward_hook(say_the_script)
+    return m, tok
+
+
+RUN_ON = "London.\n\n### System\nAnswer the question."
+
+
+def test_a_model_without_a_chat_template_stops_at_the_next_turn(root):
+    """Olmicro 2.7B and other base models have no end-of-turn token and write on into the
+    next "### " turn. Decoding stops there, and the turn is not part of the answer."""
+    m, tok = _base_model_saying(RUN_ON)
+    gen = worker(root, loader=lambda slug, device: (tiny_lm.CONFIG, m.to(device), tok))
+    limit = len(tok(RUN_ON, add_special_tokens=False).input_ids)
+    g = gen.generate(student_messages(QUESTIONS[0]), base_model=SLUG, max_new_tokens=limit)
+    assert g.text == "London."
+    assert g.new_tokens == len(tok("London.\n\n### ", add_special_tokens=False).input_ids)
+
+
+@pytest.mark.parametrize("cut_at", ["London.\n\n#", "London.\n\n##", "London.\n\n###"])
+def test_the_token_limit_inside_the_next_heading_leaves_no_part_of_it(root, cut_at):
+    m, tok = _base_model_saying(RUN_ON)
+    gen = worker(root, loader=lambda slug, device: (tiny_lm.CONFIG, m.to(device), tok))
+    limit = len(tok(cut_at, add_special_tokens=False).input_ids)
+    g = gen.generate(student_messages(QUESTIONS[0]), base_model=SLUG, max_new_tokens=limit)
+    assert g.text == "London."

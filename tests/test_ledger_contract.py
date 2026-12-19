@@ -1,5 +1,6 @@
 """Behavior every Ledger implementation must have. Each one in LEDGERS runs every test."""
 
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -87,6 +88,23 @@ def test_update_ends_the_old_row_and_keeps_history(ledger):
     assert not ledger.shard_state("model-a", old.shard_id).quarantined
 
 
+def test_fact_history_keeps_every_row_of_one_fact(ledger):
+    first = ledger.insert_fact("Ada", "born in", "London")
+    ledger.insert_fact("Ada", "died in", "London")
+    moved = ledger.update_fact(first.id, "Marylebone")
+    ledger.delete_fact(moved.id)
+    back = ledger.insert_fact("Ada", "born in", "Paddington")
+    history = ledger.fact_history("ADA", "born  in")
+    assert [(f.object, f.replaced_by) for f in history] == [
+        ("London", moved.id),
+        ("Marylebone", None),
+        ("Paddington", None),
+    ]
+    assert [f.deleted_at is None for f in history] == [False, False, True]
+    assert history[-1] == back
+    assert ledger.fact_history("Ada", "lived in") == []
+
+
 def test_update_and_delete_need_a_live_fact(ledger):
     f = ledger.insert_fact("Ada", "born in", "London")
     ledger.delete_fact(f.id)
@@ -97,6 +115,49 @@ def test_update_and_delete_need_a_live_fact(ledger):
             ledger.delete_fact(missing)
     assert ledger.get_fact(f.id).deleted_at is not None
     assert ledger.get_fact(999) is None
+
+
+def test_a_snapshot_sees_one_moment_and_holds_writes_until_it_ends(ledger):
+    ledger.insert_fact("Ada", "born in", "London")
+    written = threading.Event()
+
+    def write():
+        ledger.insert_fact("Bob", "born in", "Paris")
+        written.set()
+
+    def view():
+        return ledger.facts_as_of(), ledger.jobs(), ledger.shard_states("model-a")
+
+    with ledger.snapshot():
+        seen = view()
+        writer = threading.Thread(target=write)
+        writer.start()
+        assert not written.wait(0.2)
+        assert view() == seen
+    writer.join(5)
+    assert written.is_set()
+    assert [f.subject for f in ledger.facts_as_of()] == ["Ada", "Bob"]
+
+
+def test_a_write_that_fails_inside_a_snapshot_changes_nothing(ledger):
+    ada = ledger.insert_fact("Ada", "born in", "London")
+    with ledger.snapshot():
+        with pytest.raises(DuplicateFact):
+            ledger.insert_fact("ada", "born in", "Paris")
+        with pytest.raises(FactNotFound):
+            ledger.update_fact(999, "Paris")
+        bob = ledger.insert_fact("Bob", "born in", "Paris")
+    assert ledger.facts_as_of() == [ada, bob]
+
+
+@pytest.mark.parametrize("fact_id", [2**63, -(2**63) - 1, 10**30])
+def test_an_id_outside_64_bits_is_no_fact(ledger, fact_id):
+    ledger.insert_fact("Ada", "born in", "London")
+    assert ledger.get_fact(fact_id) is None
+    with pytest.raises(FactNotFound):
+        ledger.update_fact(fact_id, "Paris")
+    with pytest.raises(FactNotFound):
+        ledger.delete_fact(fact_id)
 
 
 def test_delete_quarantines_every_model_and_turns_the_waiting_job_cold(ledger):
@@ -316,3 +377,19 @@ def test_a_shard_is_dirty_until_a_version_trained_after_its_last_write_is_live(l
     ledger.fail_job(claim(ledger), "out of memory")  # max_attempts is 2: failed for good
     assert ledger.jobs(base_model="model-a", state=JobState.FAILED)
     assert ledger.shard_state("model-a", 1).dirty
+
+
+def test_facts_changed_after_returns_each_row_created_or_ended_since(ledger, clock):
+    ada = ledger.insert_fact("Ada", "born in", "London")
+    bob = ledger.insert_fact("Bob", "born in", "Leeds")
+    assert ledger.facts_changed_after(float("-inf")) == [ada, bob]
+    assert ledger.facts_changed_after(ada.created_at) == [bob]
+    assert ledger.facts_changed_after(bob.created_at) == []
+
+    seen = ledger.now()
+    clock.advance(1)
+    new = ledger.update_fact(ada.id, "Paris")
+    gone = ledger.delete_fact(bob.id)
+    assert ledger.facts_changed_after(seen) == [ledger.get_fact(ada.id), gone, new]
+    assert ledger.facts_changed_after(new.created_at) == [gone]
+    assert ledger.facts_changed_after(gone.deleted_at) == []

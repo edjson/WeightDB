@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from weightdb.ledger.sqlite import SQLiteLedger
+from weightdb.ledger.sqlite import _CHANGED_AFTER, SQLiteLedger
 from weightdb.shards import shard_for, shard_path
 from weightdb.types import JobKind, JobState
 
@@ -102,6 +102,24 @@ def test_two_ledgers_on_one_file_share_facts_claims_and_the_clock(tmp_path, cloc
         assert fact.created_at < job.started_at < version.created_at < version.live_at
 
 
+def test_a_snapshot_holds_off_a_writer_on_another_connection(tmp_path):
+    with SQLiteLedger(tmp_path / "l.db") as reader, SQLiteLedger(tmp_path / "l.db") as writer:
+        written = threading.Event()
+
+        def write():
+            writer.insert_fact("Bob", "born in", "Paris")
+            written.set()
+
+        with reader.snapshot():
+            thread = threading.Thread(target=write)
+            thread.start()
+            assert not written.wait(0.2)
+            assert reader.facts_as_of() == [] and reader.jobs() == []
+        thread.join(5)
+        assert written.is_set()
+        assert [f.subject for f in reader.facts_as_of()] == ["Bob"]
+
+
 def test_racing_claims_never_hand_out_a_job_twice_or_run_two_jobs_on_one_shard(tmp_path):
     path = tmp_path / "ledger.db"
     num_shards, total = 6, 60
@@ -181,3 +199,10 @@ def test_the_schema_itself_allows_one_live_fact_per_key_and_one_waiting_or_runni
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(add_job, (state,))
     db.close()
+
+
+def test_facts_changed_after_reads_the_time_indexes_not_every_row(tmp_path):
+    with SQLiteLedger(tmp_path / "ledger.db", num_shards=2, active_models=MODELS) as ledger:
+        plan = ledger._db.execute(f"EXPLAIN QUERY PLAN {_CHANGED_AFTER}", {"t": 0}).fetchall()
+    details = " | ".join(row["detail"] for row in plan)
+    assert "facts_by_created_at" in details and "facts_by_deleted_at" in details, details
