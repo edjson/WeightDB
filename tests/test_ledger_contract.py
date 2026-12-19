@@ -1,5 +1,6 @@
 """Behavior every Ledger implementation must have. Each one in LEDGERS runs every test."""
 
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -114,6 +115,39 @@ def test_update_and_delete_need_a_live_fact(ledger):
             ledger.delete_fact(missing)
     assert ledger.get_fact(f.id).deleted_at is not None
     assert ledger.get_fact(999) is None
+
+
+def test_a_snapshot_sees_one_moment_and_holds_writes_until_it_ends(ledger):
+    ledger.insert_fact("Ada", "born in", "London")
+    written = threading.Event()
+
+    def write():
+        ledger.insert_fact("Bob", "born in", "Paris")
+        written.set()
+
+    def view():
+        return ledger.facts_as_of(), ledger.jobs(), ledger.shard_states("model-a")
+
+    with ledger.snapshot():
+        seen = view()
+        writer = threading.Thread(target=write)
+        writer.start()
+        assert not written.wait(0.2)
+        assert view() == seen
+    writer.join(5)
+    assert written.is_set()
+    assert [f.subject for f in ledger.facts_as_of()] == ["Ada", "Bob"]
+
+
+def test_a_write_that_fails_inside_a_snapshot_changes_nothing(ledger):
+    ada = ledger.insert_fact("Ada", "born in", "London")
+    with ledger.snapshot():
+        with pytest.raises(DuplicateFact):
+            ledger.insert_fact("ada", "born in", "Paris")
+        with pytest.raises(FactNotFound):
+            ledger.update_fact(999, "Paris")
+        bob = ledger.insert_fact("Bob", "born in", "Paris")
+    assert ledger.facts_as_of() == [ada, bob]
 
 
 @pytest.mark.parametrize("fact_id", [2**63, -(2**63) - 1, 10**30])

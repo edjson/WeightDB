@@ -290,6 +290,11 @@ class SQLiteLedger:
 
     # Shards
 
+    @contextmanager
+    def snapshot(self) -> Iterator[None]:
+        with self._write():
+            yield
+
     def shard_state(self, base_model: str, shard_id: int) -> ShardState:
         model, shard_id = self._key(base_model, shard_id)
         [row] = self._read(_STATES, {"model": model, "shard": shard_id})
@@ -406,8 +411,18 @@ class SQLiteLedger:
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
         """One write transaction. Holding SQLite's write lock from the start keeps other
-        ledgers on the file out until it commits."""
+        ledgers on the file out until it commits. Inside snapshot()'s, it is a savepoint."""
         with self._lock:
+            if self._db.in_transaction:
+                self._db.execute("SAVEPOINT write")
+                try:
+                    yield self._db
+                except BaseException:
+                    self._db.execute("ROLLBACK TO write")
+                    raise
+                finally:
+                    self._db.execute("RELEASE write")
+                return
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 yield self._db
