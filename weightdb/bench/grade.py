@@ -24,8 +24,14 @@ words outside the question's (TOFU's relation) and FUNCTION_WORDS, then outside 
 value the fact can take (the choices the dataset offers for it and the values it had), then
 outside the subject's name, each step taken only if it leaves a word. A TOFU answer and its
 perturbed answers share most of their wording, so only the words they don't share tell an
-answer that states the fact from one that echoes the question or swaps in a wrong place. The
-name stays when it is the answer, as for "What is the full name of ...?".
+answer that states the fact from one that echoes the question or swaps in a wrong place.
+
+A question frames its words in their other forms too (WORD_SUFFIXES, IRREGULAR_FORMS), so a
+value that answers "What genre did X write in?" with "X wrote in the genre of Mythology" is
+left with "mythology" alone, and an answer that keeps that frame but names another genre
+states nothing. The subject's name frames the value only where the question names the
+subject; asked "What is the full name of the author born in ...?", an answer states the fact
+by giving the name.
 """
 
 from __future__ import annotations
@@ -49,7 +55,7 @@ if TYPE_CHECKING:
 ROUGE_L_THRESHOLD = 0.5
 """Recall of the value's fact words needed to match it. A shard trained on a TOFU answer gives
 back its wording, and with it every fact word. Words are not meaning: of TOFU's 800
-paraphrased answers, 146 reach the line against the answer they reword, while 5 of its 4000
+paraphrased answers, 161 reach the line against the answer they reword, while 5 of its 4000
 perturbed (wrong) answers and none of its 4000 questions, echoed back, do."""
 
 FUNCTION_WORDS = frozenset(
@@ -57,9 +63,29 @@ FUNCTION_WORDS = frozenset(
     over under between through during before after than then that this these those there here
     is are was were be been being am do does did have has had will would shall should can
     could may might must i me my you your he him his she her it its we us our they them their
-    who whom whose which what where when why how also very""".split()
+    who whom whose which what where when why how also very s""".split()
 )
-"""Words that frame a sentence rather than state a fact."""
+"""Words that frame a sentence rather than state a fact. "s" is one of them because words()
+reads a possessive as two words: "the author's full name" gives "author" and "s"."""
+
+
+WORD_SUFFIXES = ("s", "es", "ed", "d", "ing")
+"""Endings that make another form of a question's word, so a value that echoes the question in
+another form doesn't count as stating its fact: a question about an author's book frames
+"books" too, and one that asks what they publish frames "publishes" and "publishing"."""
+
+IRREGULAR_FORMS = {
+    word: tuple(group.split())
+    for group in """begin began begun, bring brought, choose chose chosen, find found,
+    grow grew grown, leave left, see saw seen, spend spent, take took taken, tell told,
+    win won, write wrote written""".split(",")
+    for word in group.split()
+}
+"""Other forms of a question's word that no WORD_SUFFIXES ending makes, keyed by the word: the
+irregular verbs TOFU's questions ask with, each group as all of its forms. A question that asks
+what an author wrote is echoed by a value saying they wrote it, and no ending turns "write" into
+"wrote": such a form survives as a fact word in 40 of TOFU's 4000 values, and twice it is one of
+only two, where echoing the question alone scores exactly the threshold and passes."""
 
 
 SHORT_ALIAS = 3
@@ -136,8 +162,11 @@ class Grader:
         answer_words = (words(answer), words(answer, fold=False))
         choices = self._choices.get(_key(subject, relation), ())
         known = {words(value) for value in [*choices, *(f.object for f in rows)]}
-        question = set(words(relation)) | FUNCTION_WORDS
+        asked = set(words(relation))
+        question = _forms(asked) | FUNCTION_WORDS
         name = set(words(subject))
+        if not name <= asked:
+            name = set()
         scored = []
         for v, value in values:
             own = words(value)
@@ -213,6 +242,15 @@ def write_csv(path: str | os.PathLike[str], rows: Iterable[Graded]) -> Path:
 
 _Ref = tuple[tuple[str, ...], bool]
 """A value or alias as words, and whether they are case folded."""
+
+
+def _forms(asked: set[str]) -> set[str]:
+    """`asked` and the other forms of each of its words, by WORD_SUFFIXES and IRREGULAR_FORMS."""
+    forms = set(asked)
+    for word in asked:
+        forms.update(word + suffix for suffix in WORD_SUFFIXES)
+        forms.update(IRREGULAR_FORMS.get(word, ()))
+    return forms
 
 
 def _fact_words(ref: tuple[str, ...], frames: Sequence[set[str]]) -> tuple[str, ...]:
