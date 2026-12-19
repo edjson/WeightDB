@@ -94,12 +94,20 @@ def render(tokenizer: Any, messages: Sequence[dict[str, str]]) -> str:
     )
 
 
+_NEXT_TURN = re.compile(
+    "|".join([f"^{re.escape(HEADING)}"] + [rf"^{re.escape(HEADING[:n])}\Z" for n in range(1, len(HEADING))]),
+    re.MULTILINE,
+)
+"""A line that starts a heading, or a last line that is the start of one."""
+
+
 def cut_answer(tokenizer: Any, text: str) -> str:
     """The answer in a model's output for a render()ed prompt. A model with no chat template
     has no end-of-turn token and writes on into the next turn, so its answer ends at the first
-    line that starts a heading."""
+    line that starts a heading. A last line that is only the start of one, where the token
+    limit cut the heading short, goes too."""
     if tokenizer.chat_template is None:
-        text = re.split(rf"^{re.escape(HEADING)}", text, maxsplit=1, flags=re.MULTILINE)[0]
+        text = re.split(_NEXT_TURN, text, maxsplit=1)[0]
     return text.strip()
 
 

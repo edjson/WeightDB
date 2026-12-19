@@ -50,6 +50,13 @@ class _Tokenizer:
         ("### System\nAnswer", ""),
         ("Use C# ### here.\n#### Notes", "Use C# ### here.\n#### Notes"),
         ("  London.  ", "London."),
+        ("London.\n\n#", "London."),
+        ("London.\n\n##", "London."),
+        ("London.\n\n###", "London."),
+        ("###", ""),
+        ("Item #\n#4 is next.", "Item #\n#4 is next."),
+        ("Use C#", "Use C#"),
+        ("London.\n\n####", "London.\n\n####"),
     ],
 )
 def test_a_base_model_answer_ends_at_the_next_heading(output, answer):
