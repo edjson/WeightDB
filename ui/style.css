@@ -1,0 +1,477 @@
+/* One stylesheet for the dashboard. Colors are declared once as custom properties, so the
+   dark steps swap in one place and the rest of the file is written against roles. */
+
+:root {
+  color-scheme: light;
+  --plane: #f9f9f9;
+  --surface: #ffffff;
+  --ink: #191919;
+  --ink-2: #666666;
+  --grid-line: #e7e7e7;
+  --baseline: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.1);
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --on-series-1: #ffffff;
+  --on-series-2: #ffffff;
+  --on-series-3: #ffffff;
+  /* Shard states. Every cell also names its state in text, so hue is never the only cue. */
+  --state-none: #ffffff;
+  --state-live: #0aac23;
+  --state-dirty: #fbb315;
+  --state-ready: #257de0;
+  --state-training: #6a4ce2;
+  --state-quarantined: #dc3c3d;
+  --on-state-none: #666666;
+  --on-state-live: #ffffff;
+  --on-state-dirty: #0b0b0b;
+  --on-state-ready: #ffffff;
+  --on-state-training: #ffffff;
+  --on-state-quarantined: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --plane: #0b0b0b;
+    --surface: #191919;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --grid-line: #303030;
+    --baseline: #474747;
+    --border: rgba(255, 255, 255, 0.1);
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --state-none: #191919;
+    --state-training: #9887ef;
+    --on-state-none: #9c9c9c;
+    --on-state-training: #0b0b0b;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--plane);
+  color: var(--ink);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+h1 {
+  font-size: 16px;
+  margin: 0;
+}
+
+h2 {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+  margin: 0 0 10px;
+}
+
+.bar {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  padding: 12px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.muted {
+  color: var(--ink-2);
+  margin: 0;
+}
+
+.error {
+  color: var(--state-quarantined);
+  margin: 6px 0 0;
+}
+
+.pill {
+  margin: 0 0 0 auto;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.pill[data-state="polling"] {
+  color: var(--state-live);
+}
+
+.pill[data-state="paused"],
+.pill[data-state="off"] {
+  color: var(--ink-2);
+}
+
+.pill[data-state="error"] {
+  color: var(--state-quarantined);
+}
+
+main {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  padding: 16px 20px 32px;
+}
+
+section {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+
+#grid-section,
+#results-section {
+  grid-column: 1 / -1;
+}
+
+/* The charts sit side by side when the window is wide enough for both. */
+#results-section {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
+  gap: 0 24px;
+  align-items: start;
+}
+
+#results-section h2,
+#results-note,
+#results-table-wrap {
+  grid-column: 1 / -1;
+}
+
+/* The ask box and the log share a row, and the row is as tall as the log. */
+#log-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* The shard grid */
+
+.model {
+  margin-bottom: 14px;
+}
+
+.model:last-child {
+  margin-bottom: 0;
+}
+
+.model h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 8px;
+}
+
+.cells {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  gap: 6px;
+}
+
+.cell {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  min-height: 62px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: var(--state-none);
+  color: var(--on-state-none);
+}
+
+.cell .id {
+  font-size: 11px;
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell .version {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell .state {
+  font-size: 11px;
+}
+
+.cell[data-state="live"] {
+  background: var(--state-live);
+  color: var(--on-state-live);
+  border-color: transparent;
+}
+
+.cell[data-state="dirty"] {
+  background: var(--state-dirty);
+  color: var(--on-state-dirty);
+  border-color: transparent;
+}
+
+.cell[data-state="ready"] {
+  background: var(--state-ready);
+  color: var(--on-state-ready);
+  border-color: transparent;
+}
+
+.cell[data-state="training"] {
+  background: var(--state-training);
+  color: var(--on-state-training);
+  border-color: transparent;
+}
+
+.cell[data-state="quarantined"] {
+  background: var(--state-quarantined);
+  color: var(--on-state-quarantined);
+  border-color: transparent;
+}
+
+.legend,
+.series-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.series-legend {
+  margin: 0 0 6px;
+}
+
+.legend li,
+.series-legend span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  flex: none;
+}
+
+/* The ask box */
+
+form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+input[type="text"] {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+#question {
+  flex: 2 1 300px;
+}
+
+input,
+select,
+button {
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--baseline);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+button {
+  cursor: pointer;
+  border-color: transparent;
+  background: var(--series-1);
+  color: var(--on-series-1);
+  padding: 6px 16px;
+}
+
+button[disabled] {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.answer {
+  margin-top: 12px;
+  border-top: 1px solid var(--grid-line);
+  padding-top: 10px;
+}
+
+.answer-text {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.meta div {
+  min-width: 0;
+}
+
+.meta dt {
+  color: var(--ink-2);
+}
+
+.meta dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* The event log */
+
+.log {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  flex: 1;
+  min-height: 140px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.log li {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--grid-line);
+}
+
+.log li:last-child {
+  border-bottom: 0;
+}
+
+.log .when {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.log .what {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The results charts */
+
+.chart {
+  margin: 0 0 18px;
+  max-width: 760px;
+}
+
+.chart:last-of-type {
+  margin-bottom: 12px;
+}
+
+figcaption {
+  font-size: 12px;
+  color: var(--ink-2);
+  margin-bottom: 6px;
+}
+
+svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+svg text {
+  fill: var(--ink-2);
+  font: 11px system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+svg .value {
+  fill: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+svg .gridline {
+  stroke: var(--grid-line);
+  stroke-width: 1;
+}
+
+svg .axis {
+  stroke: var(--baseline);
+  stroke-width: 1;
+}
+
+table {
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+th,
+td {
+  border-bottom: 1px solid var(--grid-line);
+  padding: 4px 10px 4px 0;
+  text-align: right;
+}
+
+th:first-child,
+td:first-child,
+th:nth-child(2),
+td:nth-child(2) {
+  text-align: left;
+}
+
+th {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+summary {
+  cursor: pointer;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  main {
+    grid-template-columns: 1fr;
+  }
+
+  #grid-section,
+  #ask-section,
+  #log-section,
+  #results-section {
+    grid-column: 1;
+  }
+}

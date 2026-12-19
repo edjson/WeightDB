@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en" data-poll-ms="1000">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WeightDB</title>
+    <link rel="stylesheet" href="/ui/style.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <h1>WeightDB</h1>
+      <p id="summary" class="muted">connecting&hellip;</p>
+      <p id="poll" class="pill" data-state="idle">idle</p>
+    </header>
+
+    <main>
+      <section id="grid-section">
+        <h2>Shards</h2>
+        <p id="grid-error" class="error" hidden></p>
+        <div id="grid"></div>
+        <ul id="legend" class="legend"></ul>
+      </section>
+
+      <section id="ask-section">
+        <h2>Ask</h2>
+        <form id="ask-form" autocomplete="off">
+          <input id="question" name="question" type="text" required
+                 placeholder="What is the birthplace of Ada Lovelace?" />
+          <input id="subject" name="subject" type="text"
+                 placeholder="subject (optional, skips the router)" />
+          <label class="field">
+            <span>model</span>
+            <select id="base-model"></select>
+          </label>
+          <button type="submit">Ask</button>
+        </form>
+        <div id="answer" class="answer" hidden>
+          <p id="answer-text" class="answer-text"></p>
+          <dl id="answer-meta" class="meta"></dl>
+        </div>
+        <p id="ask-error" class="error" hidden></p>
+      </section>
+
+      <section id="log-section">
+        <h2>Events</h2>
+        <ol id="log" class="log" reversed></ol>
+      </section>
+
+      <section id="results-section">
+        <h2>Results</h2>
+        <p id="results-note" class="muted">loading&hellip;</p>
+        <figure class="chart">
+          <figcaption id="accuracy-caption">Answer accuracy by workload</figcaption>
+          <div id="accuracy-legend" class="series-legend"></div>
+          <svg id="accuracy-chart" role="img" aria-labelledby="accuracy-caption"></svg>
+        </figure>
+        <figure class="chart">
+          <figcaption id="latency-caption">Ask latency by workload, 95th percentile</figcaption>
+          <div id="latency-legend" class="series-legend"></div>
+          <svg id="latency-chart" role="img" aria-labelledby="latency-caption"></svg>
+        </figure>
+        <details id="results-table-wrap">
+          <summary>The same numbers as a table</summary>
+          <table id="results-table"></table>
+        </details>
+      </section>
+    </main>
+
+    <script src="/ui/app.js"></script>
+  </body>
+</html>
