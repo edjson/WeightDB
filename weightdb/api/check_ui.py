@@ -33,6 +33,7 @@ import httpx
 from weightdb.api.server import create_app
 from weightdb.ledger import Ledger
 from weightdb.ledger.memory import MemoryLedger
+from weightdb.serve import Generation, Generator
 from weightdb.serve.fake import FakeGenerator, swap_in_ready
 from weightdb.shards import shard_for, shard_path
 from weightdb.train.fake import fake_train_shard
@@ -53,6 +54,9 @@ OTHERS = [
 """Facts in other shards, so the grid shows more than one cell doing something."""
 
 WAIT_MS = 10_000
+SLOW_ASK_S = 2.0
+"""How long the question in the page's ask box takes to answer, so the run can watch what
+the page does while one request is out: a poll on top of it would be two at once."""
 
 
 class Checks:
@@ -120,6 +124,23 @@ def train_the_claimed_job(ledger: Ledger, job: Job, root: Path) -> None:
     ledger.record_version(job)
 
 
+def slow_ask(generator: Generator) -> Generator:
+    """`generator`, with `generator.delay_s` seconds added to every answer.
+
+    The run turns it up for the question it asks in the page, so /ask is still out when the
+    next poll comes due. That is when the page's one-request-at-a-time rule is worth
+    checking: a page that starts a poll before it has read the answer has two in flight."""
+    answer_now = generator.generate
+
+    def generate(*args: object, **kwargs: object) -> Generation:
+        time.sleep(generator.delay_s)
+        return answer_now(*args, **kwargs)
+
+    generator.delay_s = 0.0
+    generator.generate = generate
+    return generator
+
+
 class Traffic:
     """The page's API requests, so the run can check how it polls."""
 
@@ -165,7 +186,8 @@ def run(args: argparse.Namespace) -> int:
     shots = 0
 
     ledger = MemoryLedger(num_shards=SHARDS, active_models=(MODEL,))
-    app = create_app(ledger, FakeGenerator(ledger), results=args.results)
+    generator = slow_ask(FakeGenerator(ledger))
+    app = create_app(ledger, generator, results=args.results)
     port = args.port or free_port()
     shard_id = shard_for(FACT["subject"], SHARDS)
     cell = f'.cell[data-shard="{MODEL}/{shard_id}"]'
@@ -267,9 +289,15 @@ def run(args: argparse.Namespace) -> int:
         checks.expect("version 1 swapped in" in log_text(), "the event log has the swap")
         shot("live-version")
 
-        print("a question in the page's ask box")
+        print(f"a question in the page's ask box, answered {SLOW_ASK_S}s late")
+        generator.delay_s = SLOW_ASK_S
         page.fill("#question", QUESTION)
         page.click("#ask-form button")
+        checks.expect(page.is_disabled("#ask-form button"), "the ask button waits for the answer")
+        page.wait_for_function(
+            "() => !document.querySelector('#ask-form button').disabled", timeout=WAIT_MS
+        )
+        generator.delay_s = 0.0
         page.wait_for_selector("#answer:not([hidden])", timeout=WAIT_MS)
         answer = page.inner_text("#answer")
         checks.expect(page.inner_text("#answer-text") == FACT["object"], "the answer is the fact's value")
@@ -303,7 +331,7 @@ def run(args: argparse.Namespace) -> int:
         shot("results", "#results-section")
 
         print("how the page polls")
-        checks.expect(traffic.most_open <= 1, "at most one API request in flight")
+        checks.expect(traffic.most_open <= 1, "at most one API request in flight, slow ask included")
         checks.expect(traffic.slowest_poll_rate() >= 0.9, "no more than one poll a second")
         polls_before = len(traffic.polls())
         set_visibility("hidden")

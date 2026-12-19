@@ -382,10 +382,25 @@ function serial(call) {
   return done;
 }
 
+/* Both calls below read the body before they return, so the whole request, headers and body,
+   is one link of the chain. A body read after serial() has handed on would stream while the
+   next poll was already out, which is the second request the server must never see. */
+
 async function getJSON(path) {
   const reply = await fetch(path, { headers: { accept: "application/json" } });
   if (!reply.ok) throw new Error(`GET ${path} answered ${reply.status}`);
   return reply.json();
+}
+
+async function postJSON(path, body) {
+  const reply = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify(body),
+  });
+  const answer = await reply.json();
+  if (!reply.ok) throw new Error(`POST ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
+  return answer;
 }
 
 function setPoll(state, label) {
@@ -435,12 +450,7 @@ async function ask(event) {
   button.disabled = true;
   error.hidden = true;
   try {
-    const reply = await serial(() =>
-      fetch("/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
-    );
-    const answer = await reply.json();
-    if (!reply.ok) throw new Error(`POST /ask answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
-    drawAnswer(answer);
+    drawAnswer(await serial(() => postJSON("/ask", body)));
   } catch (e) {
     error.textContent = String(e);
     error.hidden = false;
