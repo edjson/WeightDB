@@ -20,6 +20,7 @@ from weightdb.bench.offline import (
     by_shard,
     evaluate,
     oracle_shard,
+    outside_facts,
     sample_facts,
     select_facts,
     shard_rows,
@@ -201,6 +202,44 @@ def test_wrong_shard_questions_are_a_seeded_sample_up_to_the_limit(setup):
     again = [(a.shard_id, a.question) for a in run(setup, wrong_shard_limit=2).asked if a.part == WRONG_SHARD]
     assert first == again
     assert len(first) == 2 * len(setup[3])
+
+
+def test_one_shard_under_test_is_asked_about_facts_outside_it(setup):
+    data, ledger, facts, shards = setup
+    mine = [f for f in facts if f.shard_id == shards[0]]
+    away = [f for f in facts if f.shard_id != shards[0]]
+    generator = ShardAware(facts, [], leaky={shards[0]})
+    ev = evaluate(generator, model=MODEL, ledger=ledger, dataset=data, facts=mine,
+                  versions={shards[0]: 1}, outside=away)
+    row = shard_rows(ev)[0]
+    assert row["questions"] == len(mine)
+    assert row["wrong_shard_questions"] == len(away)
+    assert row["wrong_shard_changed"] == 1.0 and row["wrong_shard_states_shard_fact"] == 1.0
+    assert {a.owner_shard for a in ev.asked if a.part == WRONG_SHARD} == {f.shard_id for f in away}
+
+
+def test_a_shard_with_no_question_to_leave_alone_is_refused(setup):
+    data, ledger, facts, shards = setup
+    mine = [f for f in facts if f.shard_id == shards[0]]
+    generator = ShardAware(facts, [], leaky=set())
+    with pytest.raises(ValueError, match="no wrong-shard question"):
+        evaluate(generator, model=MODEL, ledger=ledger, dataset=data, facts=mine,
+                 versions={shards[0]: 1})
+    with pytest.raises(ValueError, match="under test"):
+        evaluate(generator, model=MODEL, ledger=ledger, dataset=data, facts=mine,
+                 versions={shards[0]: 1}, outside=mine)
+
+
+def test_outside_facts_come_from_the_shards_that_are_not_under_test():
+    rows = [(f"author {i // 4}", f"question {i}?", f"answer {i}") for i in range(80)]
+    data = dataset(rows)
+    tested = sorted({shard_for(s, 4) for s, _, _ in rows})[:1]
+    away = outside_facts(data, num_shards=4, shard_ids=tested, n=5)
+    assert len(away) == 5
+    assert {shard_for(f.subject, 4) for f in away}.isdisjoint(tested)
+    assert outside_facts(data, num_shards=4, shard_ids=range(4), n=5) == []
+    with pytest.raises(ValueError, match="at least 1"):
+        outside_facts(data, num_shards=4, shard_ids=tested, n=0)
 
 
 def test_mmlu_ties_are_counted_in_the_report(setup):

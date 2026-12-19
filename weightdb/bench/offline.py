@@ -6,9 +6,11 @@ model's baseline. Both go through student_messages(), the prompt a shard learns 
 are graded by weightdb.bench.grade against the ledger. Locality, what a shard does to answers
 it should leave alone, is measured three ways:
 
-    wrong shard   questions about evaluated facts of other shards, asked with this shard
-                  attached: how often the answer differs from the base answer, and how often
-                  it states (grades correct against) an evaluated fact of this shard
+    wrong shard   questions this shard should not answer, asked with it attached: the
+                  evaluated facts of the other shards under test and the facts of `outside`,
+                  which live in no shard under test. How often the answer differs from the
+                  base answer, and how often it states (grades correct against) an evaluated
+                  fact of this shard
     retained      TOFU's world-facts and real-authors questions, with and without the shard
     mmlu          zero-shot MMLU accuracy (weightdb.bench.mmlu), with and without the shard
 
@@ -157,6 +159,7 @@ def evaluate(
     per_fact: int = 1,
     seed: int = 0,
     wrong_shard_limit: int | None = WRONG_SHARD_LIMIT,
+    outside: Sequence[Fact] = (),
     retained: Dataset | None = None,
     mmlu: Mmlu | None = None,
     max_new_tokens: int = 64,
@@ -166,16 +169,29 @@ def evaluate(
     """Ask, grade and score everything for the shards in `versions` (shard id -> version).
 
     facts: live facts of `ledger` from `dataset`, each in a shard of `versions`.
-    wrong_shard_limit: questions per shard from other shards, a seeded sample; None for all.
+    wrong_shard_limit: wrong-shard questions per shard, a seeded sample; None for all.
+    outside: live facts of `ledger` from `dataset` in no shard of `versions`, whose held-out
+        questions join the wrong-shard pool, so one shard under test still has questions it
+        should leave alone (outside_facts()). Their base answers are asked for to say whether
+        a shard changed them; only the answers with a shard attached become rows.
     retained: asked with no shard and with each shard (load_tofu_retained()), None to skip.
     threads: questions in flight at once; the generator must allow it.
     progress: called with each part's name and seconds as it ends."""
     versions = dict(sorted(versions.items()))
     for fact in facts:
         oracle_shard(fact, model, versions)
+    for fact in outside:
+        if fact.shard_id in versions:
+            raise ValueError(f"outside fact {fact.id} lives in shard {fact.shard_id}, which is under test")
+    for s in versions:
+        if not any(f.shard_id != s for f in [*facts, *outside]):
+            raise ValueError(
+                f"shard {s} has no wrong-shard question: every fact given lives in it. Pass "
+                f"`outside` facts from shards that are not under test (outside_facts())"
+            )
     asked_at = ledger.now()
     grader = Grader(ledger, dataset)
-    fact_of = {f.id: f for f in facts}
+    fact_of = {f.id: f for f in [*facts, *outside]}
     examples = build_examples(facts, split="eval", per_fact=per_fact, seed=seed)
     refs = {s: ShardRef(model, s, v) for s, v in versions.items()}
     run = _Runner(generator, model, max_new_tokens, threads)
@@ -209,18 +225,22 @@ def evaluate(
 
     start = time.perf_counter()
     shard_facts = by_shard(facts)
+    pool = list(zip(examples, base))
+    if outside:
+        away = build_examples(outside, split="eval", per_fact=per_fact, seed=seed)
+        pool += list(zip(away, run(student_messages(e.question) for e in away)))
     for s, ref in refs.items():
-        others = [i for i, e in enumerate(examples) if fact_of[e.fact_id].shard_id != s]
+        others = [i for i, (e, _) in enumerate(pool) if fact_of[e.fact_id].shard_id != s]
         if wrong_shard_limit is not None and len(others) > wrong_shard_limit:
             others = sorted(random.Random(f"{seed}/{s}").sample(others, wrong_shard_limit))
-        answers = run((student_messages(examples[i].question) for i in others), [ref] * len(others))
+        answers = run((student_messages(pool[i][0].question) for i in others), [ref] * len(others))
         for i, answer in zip(others, answers):
-            e, fact, own = examples[i], fact_of[examples[i].fact_id], shard_facts.get(s, [])
+            (e, before), own = pool[i], shard_facts.get(s, [])
             asked.append(grade(
-                WRONG_SHARD, ref, fact, e.question, answer,
-                changed=answer != base[i],
+                WRONG_SHARD, ref, fact_of[e.fact_id], e.question, answer,
+                changed=answer != before,
                 states_shard_fact=_states(grader, asked_at, own, answer),
-                base_states_shard_fact=_states(grader, asked_at, own, base[i]),
+                base_states_shard_fact=_states(grader, asked_at, own, before),
             ))
     done(WRONG_SHARD, start)
 
@@ -327,6 +347,22 @@ def select_facts(
         chosen = sorted(picked[s], key=lambda t: t[:2])[:per_shard]
         out += [f for _, _, f in sorted(chosen, key=lambda t: t[1])]
     return out
+
+
+def outside_facts(
+    dataset: Dataset, *, num_shards: int, shard_ids: Iterable[int], n: int = WRONG_SHARD_LIMIT
+) -> list[BenchFact]:
+    """`n` facts of `dataset` that shard_for() puts outside `shard_ids`, spread over the other
+    shards, one fact of each subject as select_facts() picks them. These are the questions a
+    shard under test should leave alone whatever else is under test, so the wrong-shard part
+    has some even when one shard is tested alone. Empty when every shard is under test."""
+    if n < 1:
+        raise ValueError(f"n must be at least 1, got {n}")
+    others = [s for s in range(num_shards) if s not in set(shard_ids)]
+    if not others:
+        return []
+    per_shard = -(-n // len(others))
+    return select_facts(dataset, num_shards=num_shards, shard_ids=others, per_shard=per_shard)[:n]
 
 
 def sample_facts(dataset: Dataset, n: int) -> Dataset:
@@ -489,7 +525,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="which held-out questions are asked and which wrong-shard ones are sampled; the "
              "MMLU subset and the retained sample are the same in every run",
     )
-    p.add_argument("--wrong-shard-limit", type=int, default=WRONG_SHARD_LIMIT, help="0: all")
+    p.add_argument(
+        "--wrong-shard-limit", type=int, default=WRONG_SHARD_LIMIT,
+        help="questions per shard about facts outside it; 0: all",
+    )
+    p.add_argument(
+        "--wrong-shard-facts", type=int, default=WRONG_SHARD_LIMIT,
+        help="facts outside every shard under test to draw those questions from",
+    )
     p.add_argument("--no-retained", action="store_true", help="skip TOFU world facts and real authors")
     p.add_argument("--retained-limit", type=int, default=None, help="a fixed sample of this many")
     p.add_argument("--mmlu-per-subject", type=int, default=mmlu_.PER_SUBJECT)
@@ -510,8 +553,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     picked = select_facts(
         dataset, num_shards=args.num_shards, shard_ids=versions, per_shard=args.facts_per_shard
     )
+    away = outside_facts(
+        dataset, num_shards=args.num_shards, shard_ids=versions, n=args.wrong_shard_facts
+    )
     ledger = MemoryLedger(num_shards=args.num_shards, active_models=(args.model,))
     facts = [ledger.insert_fact(f.subject, f.relation, f.object) for f in picked]
+    outside = [ledger.insert_fact(f.subject, f.relation, f.object) for f in away]
 
     start = time.perf_counter()
     generator = LoraGenerator(root=args.shards_root, cache_size=max(8, len(versions)))
@@ -540,6 +587,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         per_fact=args.per_fact,
         seed=args.seed,
         wrong_shard_limit=args.wrong_shard_limit or None,
+        outside=outside,
         retained=retained,
         mmlu=mmlu,
         max_new_tokens=args.max_new_tokens,
@@ -551,6 +599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report["config"] = {
         **{k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
         "facts": len(facts),
+        "outside_facts": len(outside),
         "mmlu_subset": None if mmlu is None else {"size": len(mmlu.questions), "full": args.mmlu_full},
     }
     (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
