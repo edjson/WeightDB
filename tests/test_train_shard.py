@@ -169,7 +169,7 @@ def test_a_warm_job_trains_on_from_init_from(sft, tmp_path):
 
 def test_a_warm_job_with_nothing_to_start_from_trains_every_fact_in_full(sft, tmp_path, monkeypatch):
     seen = start_of_fit(sft, monkeypatch)
-    result = train(sft, JobKind.WARM, root=tmp_path) if False else train(sft, FACTS, JobKind.WARM, root=tmp_path)
+    result = train(sft, FACTS, JobKind.WARM, root=tmp_path)
     assert result.num_examples == 9
     assert all(not v.any() for k, v in seen.items() if "lora_B" in k)
 
@@ -180,7 +180,7 @@ def test_a_warm_job_refuses_a_file_that_is_not_this_models_lora(sft, tmp_path):
     v1 = train(t, root=tmp_path / "r2").path
     with pytest.raises(ValueError, match="LoRA tensors"):
         train(sft, FACTS, JobKind.WARM, root=tmp_path, version=2, init_from=v1)
-    assert not list((tmp_path / tiny_lm.SLUG).glob("*")) if (tmp_path / tiny_lm.SLUG).exists() else True
+    assert not (tmp_path / tiny_lm.SLUG).exists()
 
 
 def test_no_facts_gives_a_shard_that_changes_nothing(sft, tmp_path):
