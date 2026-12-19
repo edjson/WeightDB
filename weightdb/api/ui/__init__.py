@@ -1,11 +1,14 @@
 """The dashboard's two routes, added to the API by add_ui().
 
-    GET /ui          the page in the repo's ui/ folder, plus /ui/app.js and /ui/style.css
-    GET /results     the bench results file the server was started with, as JSON
+    GET /ui, /ui/     the page beside this module, plus /ui/app.js and /ui/style.css
+    GET /results      the bench results file the server was started with, as JSON
 
 The page is plain HTML, CSS and JavaScript with no build step and nothing fetched from the
 network, so it works offline. It reads the API like any other client: GET /state once a
 second while it is visible, POST /ask for a question, GET /results for the charts.
+
+Its three files sit in this package, not in a folder at the root of the checkout, so a
+wheel ships them and a server installed from one serves the page.
 
 Both routes are left out when the server runs with the dashboard off, so a timed run serves
 nothing but the API.
@@ -18,10 +21,17 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 
-UI_ROOT = Path(__file__).resolve().parents[2] / "ui"
-"""The ui/ folder at the root of the checkout this package lives in."""
+UI_ROOT = Path(__file__).resolve().parent
+"""The folder the page's files sit in: this package."""
+
+PAGE_FILES = {
+    "index.html": "text/html; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "style.css": "text/css; charset=utf-8",
+}
+"""Every file the page is allowed to serve, and what it serves it as. Naming them keeps
+this module's own source out of /ui, and leaves no path for a request to walk."""
 
 
 def add_ui(app: FastAPI, *, root: Path = UI_ROOT, results: Path | None = None) -> None:
@@ -33,9 +43,21 @@ def add_ui(app: FastAPI, *, root: Path = UI_ROOT, results: Path | None = None) -
     if not index.is_file():
         raise FileNotFoundError(f"no dashboard page at {index}; run the server with --no-ui")
 
+    def serve(name: str) -> FileResponse:
+        media_type = PAGE_FILES.get(name)
+        path = root / name
+        if media_type is None or not path.is_file():
+            raise HTTPException(404, f"the dashboard has no file named {name!r}")
+        return FileResponse(path, media_type=media_type)
+
     @app.get("/ui", include_in_schema=False)
+    @app.get("/ui/", include_in_schema=False)
     def page() -> FileResponse:
-        return FileResponse(index, media_type="text/html")
+        return serve("index.html")
+
+    @app.get("/ui/{name}", include_in_schema=False)
+    def page_file(name: str) -> FileResponse:
+        return serve(name)
 
     @app.get("/results", include_in_schema=False)
     def results_file() -> JSONResponse:
@@ -48,6 +70,3 @@ def add_ui(app: FastAPI, *, root: Path = UI_ROOT, results: Path | None = None) -
         except ValueError as e:
             # A bench run rewrites summary.json after every run, so a read can land mid-write.
             raise HTTPException(404, f"the results file is not valid JSON right now: {e}") from e
-
-    # After the route above, so an exact GET /ui serves the page instead of redirecting to /ui/.
-    app.mount("/ui", StaticFiles(directory=root), name="ui")

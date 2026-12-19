@@ -3,6 +3,7 @@ and both are gone when the server runs with the dashboard off."""
 
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -12,8 +13,9 @@ pytest.importorskip("httpx")
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+import weightdb  # noqa: E402
 from weightdb.api.server import create_app  # noqa: E402
-from weightdb.api.ui import UI_ROOT, add_ui  # noqa: E402
+from weightdb.api.ui import PAGE_FILES, UI_ROOT, add_ui  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.serve.fake import FakeGenerator  # noqa: E402
 
@@ -41,11 +43,26 @@ def client_for(ledger, **options):
     return TestClient(create_app(ledger, FakeGenerator(ledger), **options))
 
 
-def test_ui_serves_the_page_without_a_redirect(ledger):
-    r = client_for(ledger).get("/ui", follow_redirects=False)
+@pytest.mark.parametrize("path", ["/ui", "/ui/"])
+def test_ui_serves_the_page_without_a_redirect(ledger, path):
+    r = client_for(ledger).get(path, follow_redirects=False)
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/html")
     assert "<title>WeightDB</title>" in r.text
+
+
+def test_the_pages_files_ride_in_the_package(ledger):
+    """So a wheel ships them: a server installed from one has no checkout to read."""
+    assert UI_ROOT.is_relative_to(Path(weightdb.__file__).parent)
+    for name in PAGE_FILES:
+        assert (UI_ROOT / name).is_file(), name
+
+
+@pytest.mark.parametrize(
+    "path", ["/ui/__init__.py", "/ui/nothing.js", "/ui/../../pyproject.toml", "/ui/sub/app.js"]
+)
+def test_ui_serves_nothing_but_the_pages_own_files(ledger, path):
+    assert client_for(ledger).get(path, follow_redirects=False).status_code == 404
 
 
 @pytest.mark.parametrize(("path", "kind"), [("/ui/app.js", "javascript"), ("/ui/style.css", "text/css")])
