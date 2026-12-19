@@ -201,7 +201,7 @@ def evaluate(
     outside: Sequence[Fact] = (),
     retained: Dataset | None = None,
     mmlu: Mmlu | None = None,
-    max_new_tokens: int = 64,
+    max_new_tokens: int | None = None,
     threads: int = 1,
     progress: Callable[[str, float], None] | None = None,
 ) -> Evaluation:
@@ -215,8 +215,14 @@ def evaluate(
         should leave alone (outside_facts()). Their base answers are asked for to say whether
         a shard changed them; only the answers with a shard attached become rows.
     retained: asked with no shard and with each shard (load_tofu_retained()), None to skip.
+    max_new_tokens: new tokens an answer may take; None for what this dataset's answers need
+        (Dataset.answer_tokens), so a TOFU answer is not cut off mid-sentence.
     threads: questions in flight at once; the generator must allow it.
     progress: called with each part's name and seconds as it ends."""
+    if max_new_tokens is None:
+        max_new_tokens = dataset.answer_tokens
+    elif max_new_tokens < 1:
+        raise ValueError(f"max_new_tokens must be at least 1, got {max_new_tokens}")
     versions = dict(sorted(versions.items()))
     check_inputs(
         facts, model=model, versions=versions, outside=outside, per_fact=per_fact, seed=seed,
@@ -600,7 +606,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--mmlu-per-subject", type=_count, default=mmlu_.PER_SUBJECT)
     p.add_argument("--mmlu-full", action="store_true", help="the whole test set, not the subset")
     p.add_argument("--no-mmlu", action="store_true")
-    p.add_argument("--max-new-tokens", type=_count, default=64)
+    p.add_argument("--max-new-tokens", type=_count, default=None,
+                   help="default: what the dataset's answers need (Dataset.answer_tokens)")
     p.add_argument(
         "--threads", type=_count, default=1,
         help="questions in flight at once; on one AMD ROCm GPU, 4 threads took 3x longer per answer",
@@ -618,6 +625,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     versions = {s: args.versions.get(s, args.version) for s in args.shards}
     wrong_shard_limit = args.wrong_shard_limit or None
     dataset = DATASETS[args.dataset]()
+    if args.max_new_tokens is None:
+        args.max_new_tokens = dataset.answer_tokens  # so summary.json's config names the real limit
     picked = select_facts(
         dataset, num_shards=args.num_shards, shard_ids=versions, per_shard=args.facts_per_shard
     )

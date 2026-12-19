@@ -92,7 +92,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error(f"--out {out} already holds files from another run")
 
     dataset = LOADERS[args.dataset]()
-    new_tokens = args.max_new_tokens or dataset.answer_tokens
+    if args.max_new_tokens is not None and args.max_new_tokens < 1:
+        p.error(f"--max-new-tokens must be at least 1, got {args.max_new_tokens}")
+    new_tokens = dataset.answer_tokens if args.max_new_tokens is None else args.max_new_tokens
     try:
         workloads = make_workloads(dataset, names, args)
     except ValueError as e:

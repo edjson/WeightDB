@@ -15,9 +15,10 @@ How an answer matches a value depends on the dataset (Match). Short objects, as 
 MQuAKE: the value or one of its aliases appears in the answer as whole words, ignoring case
 and accents, except that an alias of SHORT_ALIAS letters or fewer is an abbreviation and
 counts only in capitals. Sentence-length objects, as in TOFU: ROUGE-L recall of the value's
-fact words in the answer is at least ROUGE_L_THRESHOLD. When the answer matches several
-values, the closest one wins: the highest score, then the most of its words found. An exact
-tie goes to correct, then stale, then leaked.
+fact words in the answer is at least ROUGE_L_THRESHOLD, and the answer gives every fact word the
+value cannot be stated without, meaning each of a short set (REQUIRED_FACT_WORDS) and every
+number among them. When the answer matches several values, the closest one wins: the highest
+score, then the most of its words found. An exact tie goes to correct, then stale, then leaked.
 
 A sentence value's fact words are the ones that state its fact rather than frame it: its
 words outside the question's (TOFU's relation) and FUNCTION_WORDS, then outside every other
@@ -26,12 +27,12 @@ outside the subject's name, each step taken only if it leaves a word. A TOFU ans
 perturbed answers share most of their wording, so only the words they don't share tell an
 answer that states the fact from one that echoes the question or swaps in a wrong place.
 
-A question frames its words in their other forms too (WORD_SUFFIXES, IRREGULAR_FORMS), so a
-value that answers "What genre did X write in?" with "X wrote in the genre of Mythology" is
-left with "mythology" alone, and an answer that keeps that frame but names another genre
-states nothing. The subject's name frames the value only where the question names the
-subject; asked "What is the full name of the author born in ...?", an answer states the fact
-by giving the name.
+Each step compares stems (stem), not words, so a word frames another form of itself whichever
+way round the two are: a value that answers "What genre did X write in?" with "X wrote in the
+genre of Mythology" is left with "mythology" alone, and an answer that keeps that frame but
+names another genre states nothing. The subject's name frames the value only where the question
+names the subject; asked "What is the full name of the author born in ...?", an answer states
+the fact by giving the name.
 """
 
 from __future__ import annotations
@@ -55,8 +56,16 @@ if TYPE_CHECKING:
 ROUGE_L_THRESHOLD = 0.5
 """Recall of the value's fact words needed to match it. A shard trained on a TOFU answer gives
 back its wording, and with it every fact word. Words are not meaning: of TOFU's 800
-paraphrased answers, 161 reach the line against the answer they reword, while 5 of its 4000
+paraphrased answers, 145 reach the line against the answer they reword, while 5 of its 4000
 perturbed (wrong) answers and none of its 4000 questions, echoed back, do."""
+
+REQUIRED_FACT_WORDS = 3
+"""Fact words few enough that recall is no test of them: with this many or fewer, an answer has
+to give every one, not ROUGE_L_THRESHOLD of them. A value left with two fact words passes on one
+("German poetry" for "German Literature"), and one left with three passes on two ("Maria Estela
+Lopez" for "Maria Estela Gutierrez"), because what the answer drops is the word that tells the
+values apart. Above this a value states its fact over a whole sentence, where an answer that
+rewords it drops words without contradicting it, and recall is what reads that."""
 
 FUNCTION_WORDS = frozenset(
     """a an the and or but nor so yet if of in on at to for from by with about as into onto
@@ -69,23 +78,34 @@ FUNCTION_WORDS = frozenset(
 reads a possessive as two words: "the author's full name" gives "author" and "s"."""
 
 
-WORD_SUFFIXES = ("s", "es", "ed", "d", "ing")
-"""Endings that make another form of a question's word, so a value that echoes the question in
-another form doesn't count as stating its fact: a question about an author's book frames
-"books" too, and one that asks what they publish frames "publishes" and "publishing"."""
+WORD_ENDINGS = (("ings", ""), ("ing", ""), ("ies", "y"), ("ied", "y"), ("es", ""), ("ed", ""), ("s", ""))
+"""Plural and verb endings, longest first, as (ending, what replaces it). stem() takes one off,
+so a question's word and a value's word that differ only by an ending are the same word in
+either direction: a question about an author's books frames "book", and one about the book they
+wrote frames "writes", "writing" and "written"."""
 
-IRREGULAR_FORMS = {
-    word: tuple(group.split())
-    for group in """begin began begun, bring brought, choose chose chosen, find found,
-    grow grew grown, leave left, see saw seen, spend spent, take took taken, tell told,
-    win won, write wrote written""".split(",")
-    for word in group.split()
+STEM_MIN = 3
+"""Letters a stem keeps, so a short word is left whole rather than cut to nothing."""
+
+KEEP_FINAL_S = ("ss", "us", "is")
+"""Words whose last "s" belongs to them instead of making a plural: "address", "focus"."""
+
+KEEP_DOUBLE = "aeiouls"
+"""Letters a stem keeps doubled, so "called" gives "call" while "stopped" gives "stop"."""
+
+IRREGULAR_STEMS = {
+    form: group.split()[0]
+    for group in """begin began begun, break broke broken, bring brought, child children,
+    choose chose chosen, find found, grow grew grown, leave left, overcome overcame,
+    see saw seen, spend spent, take took taken, tell told, win won, woman women,
+    write wrote written""".split(",")
+    for form in group.split()
 }
-"""Other forms of a question's word that no WORD_SUFFIXES ending makes, keyed by the word: the
-irregular verbs TOFU's questions ask with, each group as all of its forms. A question that asks
-what an author wrote is echoed by a value saying they wrote it, and no ending turns "write" into
-"wrote": such a form survives as a fact word in 40 of TOFU's 4000 values, and twice it is one of
-only two, where echoing the question alone scores exactly the threshold and passes."""
+"""Words no ending turns into one another, each form keyed to the first of its group. These are
+the groups TOFU needs and no more: over its 4000 facts they are every pair of a question word
+and an answer word that is the same word with no ending between them, each pair read by hand. A
+wide list of English irregulars adds nothing to them and brings its own mistakes, reading the
+"Lit" of "Chick Lit" as "light" and the "lives" of "lives in Havana" as "life"."""
 
 
 SHORT_ALIAS = 3
@@ -162,15 +182,15 @@ class Grader:
         answer_words = (words(answer), words(answer, fold=False))
         choices = self._choices.get(_key(subject, relation), ())
         known = {words(value) for value in [*choices, *(f.object for f in rows)]}
-        asked = set(words(relation))
-        question = _forms(asked) | FUNCTION_WORDS
-        name = set(words(subject))
+        asked = {stem(w) for w in words(relation)}
+        question = asked | _FUNCTION_STEMS
+        name = {stem(w) for w in words(subject)}
         if not name <= asked:
             name = set()
         scored = []
         for v, value in values:
             own = words(value)
-            others = set().union(*(k for k in known if k != own))
+            others = {stem(w) for k in known if k != own for w in k}
             frames = (question, others, name)
             score = self._score(answer_words, answer.isupper(), own, frames)
             scored.append((*score, _TIE_ORDER[v], v, value))
@@ -197,8 +217,9 @@ class Grader:
     ) -> tuple[float, int]:
         """(score, words of the value or alias found) of the answer, as words case folded and as
         written, against the value and its aliases. A sentence value scores only on its fact
-        words: its words outside each of `frames` in turn, while any are left. `capitals`: the
-        answer is all in capitals (see SHORT_ALIAS)."""
+        words: its words outside each of `frames` in turn, while any are left. An answer that
+        leaves out one the value cannot be stated without (_missing) scores nothing against it.
+        `capitals`: the answer is all in capitals (see SHORT_ALIAS)."""
         best = (0.0, 0)
         for ref, folded in [(value, True), *self._aliases.get(value, ())]:
             if not ref:
@@ -209,6 +230,8 @@ class Grader:
                 candidate = (1.0, len(ref)) if found else (0.0, 0)
             else:
                 fact = _fact_words(ref, frames) if folded else ref
+                if _missing(fact, text):
+                    continue
                 candidate = (_lcs(fact, text) / len(fact), _lcs(ref, text))
             best = max(best, candidate)
         return best
@@ -220,6 +243,30 @@ def words(text: str, *, fold: bool = True) -> tuple[str, ...]:
     text = unicodedata.normalize("NFKD", text.casefold() if fold else text)
     text = "".join(c for c in text if not unicodedata.combining(c))
     return tuple(re.findall(r"[^\W_]+", text))
+
+
+def stem(word: str) -> str:
+    """`word` with one plural or verb ending off (WORD_ENDINGS, IRREGULAR_STEMS), so its forms
+    all give the same stem and comparing two words' stems works whichever form each is in: book
+    and books, identify and identifies, award and awarded, write, writes, writing, wrote and
+    written. The stem need not be a word of its own ("write" gives "writ")."""
+    word = IRREGULAR_STEMS.get(word, word)
+    for ending, replacement in WORD_ENDINGS:
+        if not word.endswith(ending) or len(word) - len(ending) < STEM_MIN:
+            continue
+        if ending == "s" and word.endswith(KEEP_FINAL_S):
+            break
+        word = word[: -len(ending)] + replacement
+        if not replacement and word[-1] == word[-2] and word[-1] not in KEEP_DOUBLE:
+            word = word[:-1]
+        break
+    return word[:-1] if len(word) > STEM_MIN and word.endswith("e") else word
+
+
+_FUNCTION_STEMS = frozenset(map(stem, FUNCTION_WORDS))
+"""FUNCTION_WORDS as stems, to compare with a value word's stem. Over TOFU's 4000 answers no
+word outside FUNCTION_WORDS shares a stem with one inside it, so stemming them frames nothing
+new."""
 
 
 def rouge_l_recall(reference: str, answer: str) -> float:
@@ -244,22 +291,37 @@ _Ref = tuple[tuple[str, ...], bool]
 """A value or alias as words, and whether they are case folded."""
 
 
-def _forms(asked: set[str]) -> set[str]:
-    """`asked` and the other forms of each of its words, by WORD_SUFFIXES and IRREGULAR_FORMS."""
-    forms = set(asked)
-    for word in asked:
-        forms.update(word + suffix for suffix in WORD_SUFFIXES)
-        forms.update(IRREGULAR_FORMS.get(word, ()))
-    return forms
+def _number(word: str) -> str:
+    """`word`'s digits, leading zeros dropped, or "" if it holds none: "13th" and "13" both give
+    "13", "03" gives "3", "1960s" gives "1960"."""
+    digits = "".join(c for c in word if c.isdigit())
+    return digits.lstrip("0") or digits
+
+
+def _missing(fact: tuple[str, ...], text: Sequence[str]) -> bool:
+    """Whether `text` leaves out a fact word the value cannot be stated without: one of a short
+    set (REQUIRED_FACT_WORDS), or a number among the fact words, which is a whole fact in one
+    word. A date, a count or a price is wrong when its number is wrong, however much of the
+    wording around it the answer repeats, and an answer that leaves the number out has not given
+    it either. A number counts by its digits (_number), so an answer that writes "the 13th of
+    March" where the value wrote "03/13" still gives it."""
+    required = fact if len(fact) <= REQUIRED_FACT_WORDS else [w for w in fact if _number(w)]
+    if not required:
+        return False
+    given, numbers = set(text), {n for w in text if (n := _number(w))}
+    return any(_number(w) not in numbers if _number(w) else w not in given for w in required)
 
 
 def _fact_words(ref: tuple[str, ...], frames: Sequence[set[str]]) -> tuple[str, ...]:
+    """`ref`'s words that none of `frames` explains: the ones whose stem is in no frame, frame
+    by frame while any word is left."""
+    kept = [(word, stem(word)) for word in ref]
     for frame in frames:
-        rest = tuple(w for w in ref if w not in frame)
+        rest = [pair for pair in kept if pair[1] not in frame]
         if not rest:
             break
-        ref = rest
-    return ref
+        kept = rest
+    return tuple(word for word, _ in kept)
 
 
 def _key(subject: str, relation: str) -> tuple[str, str]:
