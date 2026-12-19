@@ -129,6 +129,20 @@ def write_csv(path: Path, rows: Sequence[Row]) -> Path:
     return path
 
 
+def write_summary(path: Path, summaries: Sequence[dict[str, Any]]) -> Path:
+    """Write the runs so far to `path`, whole or not at all.
+
+    The dashboard reads this file live, and a run rewrites it after every workload. Writing
+    it in place would leave a reader the empty or half-written file to parse, so the new text
+    goes to a temporary file beside it and is renamed over the old one, which on one
+    filesystem is atomic: a reader sees the runs before or the runs after, never neither."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f"{path.name}.writing")
+    temp.write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
+    return path
+
+
 def summarize(result: Run) -> dict[str, Any]:
     """Accuracy, the verdict and source mix of the asks, and latency percentiles."""
     asks = [r for r in result.rows if r.kind == "ask"]
@@ -276,7 +290,7 @@ def run_all(
                 "csv": path.name,
             }
             summaries.append(summary)
-            (out / "summary.json").write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
+            write_summary(out / "summary.json", summaries)
             log(_line(summary))
     return summaries
 

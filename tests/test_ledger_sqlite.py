@@ -102,6 +102,24 @@ def test_two_ledgers_on_one_file_share_facts_claims_and_the_clock(tmp_path, cloc
         assert fact.created_at < job.started_at < version.created_at < version.live_at
 
 
+def test_a_snapshot_holds_off_a_writer_on_another_connection(tmp_path):
+    with SQLiteLedger(tmp_path / "l.db") as reader, SQLiteLedger(tmp_path / "l.db") as writer:
+        written = threading.Event()
+
+        def write():
+            writer.insert_fact("Bob", "born in", "Paris")
+            written.set()
+
+        with reader.snapshot():
+            thread = threading.Thread(target=write)
+            thread.start()
+            assert not written.wait(0.2)
+            assert reader.facts_as_of() == [] and reader.jobs() == []
+        thread.join(5)
+        assert written.is_set()
+        assert [f.subject for f in reader.facts_as_of()] == ["Bob"]
+
+
 def test_racing_claims_never_hand_out_a_job_twice_or_run_two_jobs_on_one_shard(tmp_path):
     path = tmp_path / "ledger.db"
     num_shards, total = 6, 60

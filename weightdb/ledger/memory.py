@@ -10,7 +10,8 @@ import bisect
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -175,6 +176,11 @@ class MemoryLedger:
             return [f for f in self._facts.values() if _fact_key(f.subject, f.relation) == key]
 
     # Shards
+
+    @contextmanager
+    def snapshot(self) -> Iterator[None]:
+        with self._lock:
+            yield
 
     def shard_state(self, base_model: str, shard_id: int) -> ShardState:
         with self._lock:

@@ -3,12 +3,13 @@ trainer and a hashed-word embedder, on a tiny TOFU workload."""
 
 import csv
 import json
+import threading
 
 import pytest
 from bench_fixtures import write_tofu
 
 from weightdb.bench.datasets import load_tofu
-from weightdb.bench.driver import CSV_COLUMNS, CatchUp, run, run_all, summarize
+from weightdb.bench.driver import CSV_COLUMNS, CatchUp, run, run_all, summarize, write_summary
 from weightdb.bench.grade import Grader
 from weightdb.bench.smoke import dataset_questions
 from weightdb.bench.systems import (
@@ -161,6 +162,34 @@ def test_run_all_writes_one_csv_per_run_and_a_summary_in_workload_order(tofu, tm
         assert sum(r["verdict"] == "correct" for r in rows) == s["verdicts"]["correct"]
         assert s["ask_latency_ms"]["p50"] <= s["ask_latency_ms"]["p95"]
     assert len(lines) == len(summary) and "accuracy=" in lines[0]
+
+
+def test_a_reader_never_catches_the_summary_half_written(tmp_path):
+    """The dashboard reads summary.json live, and a run rewrites it after every workload."""
+    path = tmp_path / "summary.json"
+    one = {"system": "weightdb", "workload": "A", "verdicts": {"correct": 1}, "ops": list(range(500))}
+    write_summary(path, [one])
+    read, torn, stop = [], [], threading.Event()
+
+    def keep_reading():
+        while not stop.is_set():
+            try:
+                read.append(len(json.loads(path.read_text(encoding="utf-8"))))
+            except (OSError, ValueError) as e:
+                torn.append(repr(e))
+
+    reader = threading.Thread(target=keep_reading, name="dashboard")
+    reader.start()
+    try:
+        for runs in range(2, 30):
+            write_summary(path, [one] * runs)
+    finally:
+        stop.set()
+        reader.join(timeout=10)
+
+    assert read, "the reader never managed a read, so this proves nothing"
+    assert not torn
+    assert read[-1] <= 29 and max(read) <= 29
 
 
 def test_every_operation_is_stamped_on_the_ledger_clock_in_order(tofu, tmp_path):
