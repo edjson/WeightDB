@@ -10,17 +10,19 @@ import tiny_lm
 import torch
 
 from weightdb.models import TrainSettings
-from weightdb.prompts import SYSTEM
+from weightdb.prompts import SYSTEM, render
 from weightdb.serve import ShardRef
 from weightdb.serve.worker import LoraGenerator
 from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, shard_path
 from weightdb.train import TrainingAborted, trainer
+from weightdb.train.anchors import ANCHORS
 from weightdb.train.trainer import Trainer, trained_fact_ids
 from weightdb.types import Fact, JobKind
 
 SETTINGS = TrainSettings(
     method="sft", examples_per_fact=3, replay_per_fact=1, epochs=2, lr=1e-2, batch_size=4,
     warmup_ratio=0.1, max_grad_norm=1.0, teacher_max_new_tokens=8, teacher_batch_size=2,
+    anchor_weight=0.0, anchor_batch_size=2, anchor_answer_tokens=4,
 )
 FACTS = [
     Fact(1, "Ada Lovelace", "place of birth", "London", 0, 0.0),
@@ -48,8 +50,8 @@ def start_of_fit(t, monkeypatch) -> dict:
     """Skip the training steps and record the adapter they would have started from."""
     seen = {}
 
-    def fit(base, settings, items, seed, beat):
-        seen.update(t._state(base))
+    def fit(base, settings, items, anchors, seed, beat):
+        seen.update(base.state())
         return 0, 0, 0.0
 
     monkeypatch.setattr(t, "_fit", fit)
@@ -124,6 +126,22 @@ def test_the_inference_worker_loads_the_file_and_it_changes_the_answer(sft, tmp_
     plain = generator.next_token_logits(messages, base_model=tiny_lm.SLUG)
     shard = generator.next_token_logits(messages, base_model=tiny_lm.SLUG, shard=ShardRef(tiny_lm.SLUG, 0, 1))
     assert not torch.equal(plain, shard)
+
+
+def test_the_trained_model_and_the_inference_worker_agree_on_the_shards_logits(sft, tmp_path):
+    """Training adds the delta in the model's bfloat16, the worker in float32 before it rounds."""
+    train(sft, root=tmp_path)
+    base = sft.base(tiny_lm.SLUG)
+    messages = [{"role": "user", "content": "Where was Ada Lovelace born?"}]
+    ids = base.tokenizer(render(base.tokenizer, messages), add_special_tokens=False, return_tensors="pt").input_ids
+    with torch.no_grad():
+        trained = base.model(input_ids=ids).logits[0, -1].float()
+        with base.adapter_off():
+            plain = base.model(input_ids=ids).logits[0, -1].float()
+    generator = LoraGenerator(root=tmp_path, device="cpu", load_base=tiny_lm.load)
+    served = generator.next_token_logits(messages, base_model=tiny_lm.SLUG, shard=ShardRef(tiny_lm.SLUG, 0, 1))
+    assert torch.equal(plain, generator.next_token_logits(messages, base_model=tiny_lm.SLUG))
+    assert (trained - served).abs().max() < 0.1 * (served - plain).abs().max()
 
 
 def test_training_lowers_the_loss_on_its_own_examples(tmp_path):
@@ -204,7 +222,7 @@ def test_distillation_learns_the_teachers_answers_not_the_facts_objects(tmp_path
 
     monkeypatch.setattr(t, "_teach", teach)
     items = {}
-    monkeypatch.setattr(t, "_fit", lambda base, settings, its, seed, beat: items.setdefault("all", its) and (0, 0, 0.0))
+    monkeypatch.setattr(t, "_fit", lambda base, settings, its, anchors, seed, beat: items.setdefault("all", its) and (0, 0, 0.0))
     train(t, root=tmp_path)
     assert [fact.id for _, fact in asked] == [1, 2, 3]
     tok = tiny_lm.tokenizer()
@@ -218,7 +236,7 @@ def test_the_teacher_answers_with_the_adapter_off_and_the_fact_in_its_prompt(tmp
     base = t.base(tiny_lm.SLUG)
     questions = [("Where was Ada Lovelace born?", FACTS[0]), ("What does Ada Lovelace do?", FACTS[1])]
     seen = []
-    hook = base.model.get_base_model().model.register_forward_pre_hook(
+    hook = base.model.model.register_forward_pre_hook(
         lambda module, args, kwargs: seen.append(kwargs["input_ids"].clone()), with_kwargs=True
     )
     t._reset(base, None, seed=0)
@@ -255,3 +273,29 @@ def test_train_shard_uses_one_trainer_for_the_process(tmp_path, monkeypatch):
     api.train_shard(tiny_lm.SLUG, 0, FACTS, JobKind.COLD, version=2, root=tmp_path)
     assert len(made) == 1 and len(made[0]._bases) == 1
     assert json.loads(read_shard_metadata(shard_path(tiny_lm.SLUG, 0, 2, tmp_path))["fact_ids"]) == [1, 2, 3]
+
+
+def test_the_anchors_are_the_base_models_own_answers_worked_out_once(tmp_path):
+    t = make(anchor_weight=1.0)
+    base = t.base(tiny_lm.SLUG)
+    with torch.no_grad():
+        for slot in base.slots:
+            slot.lora_B.normal_(0.0, 1.0)  # an adapter that would change every answer
+    anchors = t._anchors(base, base.config.train, lambda: None)
+    assert len(anchors) == len(ANCHORS)
+    assert t._anchors(base, base.config.train, lambda: None) is anchors
+    t._reset(base, None, seed=0)
+    for anchor in anchors[:3]:
+        assert anchor.start < len(anchor.ids) <= anchor.start + 1 + 4
+        assert anchor.logits.shape[0] == len(anchor.ids) - 1 - anchor.start
+        with torch.no_grad():
+            logits = base.model(input_ids=torch.tensor([anchor.ids])).logits[0, anchor.start : -1]
+        assert torch.allclose(logits.float(), anchor.logits.float(), atol=0.05)
+
+
+def test_the_anchor_loss_changes_what_is_learned_and_counts_its_tokens(tmp_path):
+    plain = train(make(), root=tmp_path / "plain")
+    anchored = train(make(anchor_weight=1.0), root=tmp_path / "anchored")
+    assert anchored.steps == plain.steps and anchored.num_examples == plain.num_examples
+    a, b = load_shard(plain.path)[0], load_shard(anchored.path)[0]
+    assert any(not torch.equal(a[k], b[k]) for k in a)

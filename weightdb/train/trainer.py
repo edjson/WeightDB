@@ -1,9 +1,10 @@
 """Trainer: the LoRA training behind train_shard().
 
-A Trainer loads each base model the first time a job needs it, wraps it once with a peft LoRA
-adapter, and keeps it for the life of the process. The base weights stay frozen. Every job
-resets that one adapter, to a fresh seeded LoRA or to the tensors of the version it starts
-from, trains it, and writes it as a shard file.
+A Trainer loads each base model the first time a job needs it, wraps its LoRA target layers
+once (TrainSlot), and keeps it for the life of the process. The base weights stay frozen.
+Every job resets that one adapter, to a fresh seeded LoRA or to the tensors of the version it
+starts from, trains it, and writes it as a shard file, its tensors named as
+peft.get_peft_model_state_dict() names them.
 
 Two methods, picked by the model config's [train] table (weightdb.models.TrainSettings):
 
@@ -13,7 +14,10 @@ Two methods, picked by the model config's [train] table (weightdb.models.TrainSe
              is then answered with it
 
 Either way the shard learns student_messages(question) -> answer, the loss only on the answer's
-tokens and the end of the answer.
+tokens and the end of the answer. Each step also holds the adapter to the base model on a few
+anchor prompts (weightdb.train.anchors): the KL divergence from the base model's next-token
+distribution to the adapter's, over the start of the base model's own answer. Without it a
+Qwen3-1.7B shard that learned 180 TOFU facts took 14 points off the base model's MMLU accuracy.
 
 A warm start spends its steps on the facts the starting version does not hold: those get
 examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
@@ -29,20 +33,23 @@ import math
 import random
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import torch
+from torch import nn
 from torch.nn import functional as F
 
 from weightdb.bench.data import build_examples
 from weightdb.models import ModelConfig, TrainSettings, load_base_model, load_model_config
 from weightdb.prompts import SYSTEM, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
-from weightdb.serve.lora import peft_config
+from weightdb.serve.lora import is_target
 from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
 from weightdb.train import TrainingAborted, TrainResult, check_train_args
+from weightdb.train.anchors import ANCHORS
 from weightdb.types import Fact, JobKind
 
 LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
@@ -68,24 +75,91 @@ def trained_fact_ids(path: str | Path) -> list[int] | None:
     return None if listed is None else [int(i) for i in json.loads(listed)]
 
 
+@dataclass(frozen=True, eq=False, slots=True)
+class _Item:
+    prompt: tuple[int, ...]
+    answer: tuple[int, ...]
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class _Anchor:
+    ids: tuple[int, ...]
+    """An anchor prompt and the start of the base model's answer to it."""
+    start: int
+    """Index of the prompt's last token, where the answer's first token is predicted."""
+    logits: torch.Tensor
+    """The base model's logits at `start` and after: one row for each token of the answer."""
+
+
+class TrainSlot(nn.Module):
+    """A frozen nn.Linear plus the trainable LoRA delta, which a Base turns on and off.
+
+    The weights are float32, as peft keeps them. The delta is computed in the layer's own
+    dtype. Casting every layer's input to float32 and back, as peft does, made a training step
+    on the bfloat16 Qwen3-1.7B take about a third longer and a quarter more memory, and the sum
+    is rounded to the layer's dtype either way."""
+
+    def __init__(self, base_layer: nn.Linear, path: str, r: int, scaling: float, dropout: float) -> None:
+        super().__init__()
+        self.base_layer = base_layer
+        self.path = path
+        """The wrapped layer's module path, as in the shard file's keys."""
+        self.scaling = scaling
+        self.dropout = dropout
+        self.on = True
+        device = base_layer.weight.device
+        self.lora_A = nn.Parameter(torch.zeros((r, base_layer.in_features), device=device))
+        self.lora_B = nn.Parameter(torch.zeros((base_layer.out_features, r), device=device))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        result = self.base_layer(x)
+        if not self.on:
+            return result
+        if self.dropout and self.training:
+            x = F.dropout(x, self.dropout)
+        delta = F.linear(F.linear(x, self.lora_A.to(x.dtype)), self.lora_B.to(x.dtype))
+        return result + delta * self.scaling
+
+
 @dataclass(eq=False)
 class Base:
-    """One base model wrapped with the one LoRA adapter every job on it trains."""
+    """One base model whose LoRA target layers hold the one adapter every job on it trains."""
 
     config: ModelConfig
     model: Any
     tokenizer: Any
-    params: list[torch.nn.Parameter]
+    slots: tuple[TrainSlot, ...]
     device: torch.device
     stopping: Any
     lock: threading.Lock
     """Held by the job that is training the adapter."""
+    anchors: dict[int, list[_Anchor]] = field(default_factory=dict)
+    """The base model's answers to the anchor prompts, by how many tokens of each were kept.
+    Worked out once, by the first job that needs them."""
 
+    @property
+    def params(self) -> list[nn.Parameter]:
+        return [p for slot in self.slots for p in (slot.lora_A, slot.lora_B)]
 
-@dataclass(frozen=True, slots=True)
-class _Item:
-    prompt: tuple[int, ...]
-    answer: tuple[int, ...]
+    @contextmanager
+    def adapter_off(self) -> Iterator[None]:
+        """The base model alone, as the teacher: no slot adds its delta inside the block."""
+        for slot in self.slots:
+            slot.on = False
+        try:
+            yield
+        finally:
+            for slot in self.slots:
+                slot.on = True
+
+    def state(self) -> dict[str, torch.Tensor]:
+        """The adapter on the CPU, named as peft.get_peft_model_state_dict() names it."""
+        out = {}
+        for slot in self.slots:
+            for part in "AB":
+                tensor = getattr(slot, f"lora_{part}").detach().to("cpu", copy=True).contiguous()
+                out[f"base_model.model.{slot.path}.lora_{part}.weight"] = tensor
+        return out
 
 
 class Trainer:
@@ -142,9 +216,10 @@ class Trainer:
                 torch.cuda.reset_peak_memory_stats(base.device)
             held = self._reset(base, init_from, seed)
             items = self._items(base, settings, facts, held, seed, beat)
-            steps, tokens, loss = self._fit(base, settings, items, seed, beat)
+            anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
+            steps, tokens, loss = self._fit(base, settings, items, anchors, seed, beat)
             beat()
-            state = self._state(base)
+            state = base.state()
             if cuda:
                 torch.cuda.synchronize(base.device)
             peak = torch.cuda.max_memory_allocated(base.device) if cuda else 0
@@ -179,47 +254,33 @@ class Trainer:
         )
 
     def _open(self, slug: str) -> Base:
-        from peft import get_peft_model
-
         config, model, tokenizer = self._load_base(slug, self.device)
-        model.requires_grad_(False)
-        model = get_peft_model(model, peft_config(config.lora))
-        model.eval()
-        params = [p for p in model.parameters() if p.requires_grad]
-        device = next(model.parameters()).device
-        return Base(config, model, tokenizer, params, device, stop_at_next_turn(tokenizer), threading.Lock())
+        return wrap(config, model, tokenizer)
 
     def _reset(self, base: Base, init_from: Path | None, seed: int) -> set[int]:
         """Set the adapter to the tensors of `init_from`, or to a fresh LoRA drawn from `seed`
         when there is none. Returns the ids of the facts the adapter then holds."""
-        from peft import get_peft_model_state_dict, set_peft_model_state_dict
-
         if init_from is None:
             generator = torch.Generator().manual_seed(seed)
             with torch.no_grad():
-                for name, p in base.model.named_parameters():
-                    if "lora_A" in name:
-                        bound = 1 / math.sqrt(p.shape[1])  # peft's: kaiming_uniform_(a=sqrt(5))
-                        p.copy_(torch.empty(p.shape).uniform_(-bound, bound, generator=generator))
-                    elif "lora_B" in name:
-                        p.zero_()
+                for slot in base.slots:
+                    a = slot.lora_A
+                    bound = 1 / math.sqrt(a.shape[1])  # peft's: kaiming_uniform_(a=sqrt(5))
+                    a.copy_(torch.empty(a.shape).uniform_(-bound, bound, generator=generator))
+                    slot.lora_B.zero_()
             return set()
         tensors, meta = load_shard(init_from)
         if meta.get("base_model") != base.config.slug:
             raise ValueError(f"{init_from} is a shard of {meta.get('base_model')}, not {base.config.slug}")
-        want = {k: tuple(v.shape) for k, v in get_peft_model_state_dict(base.model).items()}
+        want = {k: tuple(v.shape) for k, v in base.state().items()}
         got = {k: tuple(v.shape) for k, v in tensors.items()}
         if got != want:
             raise ValueError(f"{init_from} does not hold this model's LoRA tensors, so it can't start a warm job")
-        set_peft_model_state_dict(base.model, tensors)
+        with torch.no_grad():
+            for slot in base.slots:
+                for part in "AB":
+                    getattr(slot, f"lora_{part}").copy_(tensors[f"base_model.model.{slot.path}.lora_{part}.weight"])
         return set(json.loads(meta.get(FACT_IDS, "[]")))
-
-    @staticmethod
-    def _state(base: Base) -> dict[str, torch.Tensor]:
-        from peft import get_peft_model_state_dict
-
-        state = get_peft_model_state_dict(base.model)
-        return {k: v.detach().to("cpu").contiguous() for k, v in state.items()}
 
     def _items(
         self, base: Base, settings: TrainSettings, facts: Sequence[Fact], held: set[int], seed: int,
@@ -260,7 +321,7 @@ class Trainer:
         order = sorted(range(len(prompts)), key=lambda i: -len(prompts[i]))
         pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
         out = [""] * len(prompts)
-        with torch.no_grad(), base.model.disable_adapter():
+        with torch.no_grad(), base.adapter_off():
             for at in range(0, len(order), settings.teacher_batch_size):
                 beat()
                 batch = order[at : at + settings.teacher_batch_size]
@@ -280,10 +341,51 @@ class Trainer:
                     out[i] = cut_answer(tok, tok.decode(row, skip_special_tokens=True))
         return out
 
+    def _anchors(self, base: Base, settings: TrainSettings, beat: Callable[[], None]) -> list[_Anchor]:
+        """Each anchor prompt with the first anchor_answer_tokens tokens of the base model's
+        greedy answer, and the base model's logits over that answer."""
+        kept = settings.anchor_answer_tokens
+        if kept in base.anchors:
+            return base.anchors[kept]
+        tok = base.tokenizer
+        prompts = [tok(render(tok, m), add_special_tokens=False).input_ids for m in ANCHORS]
+        pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        ends = base.model.generation_config.eos_token_id
+        ends = {tok.eos_token_id, *([ends] if isinstance(ends, int) else ends or [])}
+        anchors = []
+        with torch.no_grad(), base.adapter_off():
+            for at in range(0, len(prompts), settings.teacher_batch_size):
+                beat()
+                batch = prompts[at : at + settings.teacher_batch_size]
+                ids, mask = _pad(batch, pad, base.device, left=True)
+                gen = base.model.generate(
+                    input_ids=ids,
+                    attention_mask=mask,
+                    max_new_tokens=kept,
+                    do_sample=False,
+                    temperature=None,
+                    top_p=None,
+                    top_k=None,
+                    pad_token_id=pad,
+                )
+                rows = []
+                for prompt, new in zip(batch, gen[:, ids.shape[1] :].tolist()):
+                    stop = next((i + 1 for i, token in enumerate(new) if token in ends), len(new))
+                    rows.append(prompt + new[:stop])
+                ids, mask = _pad(rows, pad, base.device)
+                logits = base.model(input_ids=ids, attention_mask=mask).logits
+                for r, (prompt, row) in enumerate(zip(batch, rows)):
+                    start = len(prompt) - 1
+                    anchors.append(_Anchor(tuple(row), start, logits[r, start : len(row) - 1].clone()))
+        base.anchors[kept] = anchors
+        return anchors
+
     def _fit(
-        self, base: Base, settings: TrainSettings, items: Sequence[_Item], seed: int, beat: Callable[[], None]
+        self, base: Base, settings: TrainSettings, items: Sequence[_Item], anchors: Sequence[_Anchor], seed: int,
+        beat: Callable[[], None],
     ) -> tuple[int, int, float]:
-        """Train the adapter on `items`. Returns (steps, tokens read, mean loss of the last epoch)."""
+        """Train the adapter on `items`, holding it to the base model on `anchors`. Returns
+        (steps, tokens read, mean loss on the items over the last epoch)."""
         if not items:
             return 0, 0, 0.0
         rng = random.Random(seed)
@@ -299,6 +401,7 @@ class Trainer:
 
         schedule = torch.optim.lr_scheduler.LambdaLR(opt, scale)
         pad = base.tokenizer.pad_token_id if base.tokenizer.pad_token_id is not None else base.tokenizer.eos_token_id
+        turn = rng.sample(range(len(anchors)), len(anchors))
         steps = tokens = 0
         losses: list[torch.Tensor] = []
         base.model.train()
@@ -316,7 +419,21 @@ class Trainer:
                     logits = base.model(input_ids=ids, attention_mask=mask).logits
                     keep = labels[:, 1:] != -100
                     loss = F.cross_entropy(logits[:, :-1][keep].float(), labels[:, 1:][keep])
-                    loss.backward()
+                    total_loss = loss
+                    if anchors:
+                        held = [anchors[turn[(steps * settings.anchor_batch_size + i) % len(turn)]]
+                                for i in range(settings.anchor_batch_size)]
+                        ids, mask = _pad([a.ids for a in held], pad, base.device)
+                        logits = base.model(input_ids=ids, attention_mask=mask).logits
+                        ours = torch.cat([logits[r, a.start : len(a.ids) - 1] for r, a in enumerate(held)])
+                        theirs = torch.cat([a.logits for a in held])
+                        drift = F.kl_div(
+                            F.log_softmax(ours.float(), dim=-1), F.log_softmax(theirs.float(), dim=-1),
+                            log_target=True, reduction="batchmean",
+                        )
+                        total_loss = loss + settings.anchor_weight * drift
+                        tokens += int(mask.sum())
+                    total_loss.backward()
                     torch.nn.utils.clip_grad_norm_(base.params, settings.max_grad_norm)
                     opt.step()
                     schedule.step()
@@ -328,6 +445,28 @@ class Trainer:
             base.model.eval()
             opt.zero_grad(set_to_none=True)
         return steps, tokens, float(torch.stack(losses).mean())
+
+
+def wrap(config: ModelConfig, model: Any, tokenizer: Any) -> Base:
+    """Freeze a loaded base model and wrap every layer its LoRA settings target in a TrainSlot."""
+    model.requires_grad_(False)
+    model.eval()
+    lora = config.lora
+    paths = [path for path, _ in model.named_modules() if path and is_target(path, lora.target_modules)]
+    if not paths:
+        raise ValueError(f"no module matches the LoRA target_modules {lora.target_modules!r}")
+    slots = []
+    for path in paths:
+        parent_path, _, name = path.rpartition(".")
+        parent = model.get_submodule(parent_path)
+        layer = getattr(parent, name)
+        if type(layer) is not nn.Linear:
+            raise TypeError(f"LoRA target {path} is a {type(layer).__name__}, not an nn.Linear")
+        slot = TrainSlot(layer, path, lora.r, lora.alpha / lora.r, lora.dropout)
+        setattr(parent, name, slot)
+        slots.append(slot)
+    device = next(model.parameters()).device
+    return Base(config, model, tokenizer, tuple(slots), device, stop_at_next_turn(tokenizer), threading.Lock())
 
 
 def _pad(

@@ -26,3 +26,6 @@ warmup_ratio = 0.1
 max_grad_norm = 1.0
 teacher_max_new_tokens = 96
 teacher_batch_size = 32
+anchor_weight = 1.0
+anchor_batch_size = 8
+anchor_answer_tokens = 16

@@ -53,15 +53,25 @@ class TrainSettings:
     """Distillation: the longest answer the teacher may write."""
     teacher_batch_size: int
     """Distillation: questions the teacher answers at once."""
+    anchor_weight: float
+    """Weight of the loss that keeps the adapter's answers to the anchor prompts
+    (weightdb.train.anchors) the base model's own. 0 trains on the facts alone."""
+    anchor_batch_size: int
+    """Anchor prompts in each training step."""
+    anchor_answer_tokens: int
+    """How far into the base model's answer to an anchor prompt the adapter is held to it."""
 
     def __post_init__(self) -> None:
         if self.method not in METHODS:
             raise ValueError(f"train method must be one of {METHODS}, got {self.method!r}")
-        for name in ("examples_per_fact", "epochs", "batch_size", "teacher_max_new_tokens", "teacher_batch_size"):
+        for name in (
+            "examples_per_fact", "epochs", "batch_size", "teacher_max_new_tokens", "teacher_batch_size",
+            "anchor_batch_size", "anchor_answer_tokens",
+        ):
             if getattr(self, name) < 1:
                 raise ValueError(f"train {name} must be at least 1, got {getattr(self, name)}")
-        if self.replay_per_fact < 0:
-            raise ValueError(f"train replay_per_fact must be at least 0, got {self.replay_per_fact}")
+        if self.replay_per_fact < 0 or self.anchor_weight < 0:
+            raise ValueError("train replay_per_fact and anchor_weight must be at least 0")
         if self.lr <= 0 or self.max_grad_norm <= 0 or not 0 <= self.warmup_ratio < 1:
             raise ValueError("train needs lr > 0, max_grad_norm > 0 and 0 <= warmup_ratio < 1")
 
