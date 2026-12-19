@@ -105,8 +105,18 @@ function diffState(prev, next) {
     if (old === undefined) continue;
     const where = `${shard.base_model} shard ${shard.shard_id}`;
     const say = (text) => events.push({ at, where, text });
-    if (shard.last_delete_at !== old.last_delete_at) say("a delete landed");
-    else if (shard.last_write_at !== old.last_write_at) say("a write landed");
+    /* A delete stamps last_write_at with its own time too, so a write that landed before it
+       in the same gap shows only when the two times differ, or when the shard had no write
+       at all to go back to. Say both, in the order they landed. */
+    const deleted = shard.last_delete_at !== old.last_delete_at;
+    const stampedByTheDelete =
+      deleted && shard.last_write_at === shard.last_delete_at && old.last_write_at !== null;
+    const landed = [];
+    if (shard.last_write_at !== old.last_write_at && !stampedByTheDelete) {
+      landed.push([shard.last_write_at, "a write landed"]);
+    }
+    if (deleted) landed.push([shard.last_delete_at, "a delete landed"]);
+    for (const [, text] of landed.sort((a, b) => a[0] - b[0])) say(text);
     if (shard.quarantined !== old.quarantined) say(shard.quarantined ? "quarantine set" : "quarantine lifted");
     if (shard.ready_version !== old.ready_version && shard.ready_version !== null) {
       say(`version ${shard.ready_version} is ready to swap in`);

@@ -459,6 +459,19 @@ def diff_cases(page: Page, checks: Checks) -> None:
         """The same snapshot a poll later, with the one job changed."""
         return pair({}, [{**job, **job_changes}])
 
+    def step(before: dict, **shard_changes: object) -> tuple[dict, dict]:
+        """`before`, and `before` one poll later with its one shard changed."""
+        one = {**before["shards"][0], **shard_changes}
+        return before, {**before, "now": before["now"] + 1.0, "shards": [one]}
+
+    written = {**snapshot, "shards": [{**shard, "last_write_at": 99.0}]}
+    """A shard with a fact in it, which is what it takes to have one to delete."""
+    quarantined = {
+        **snapshot,
+        "shards": [{**shard, "quarantined": True, "last_write_at": 99.0, "last_delete_at": 99.0}],
+    }
+    """That shard after the delete: it owes a rebuild from the facts that are left."""
+
     lived = {
         **snapshot,
         "shards": [{**shard, "last_write_at": 99.0, "live_version": 1, "dirty": False}],
@@ -472,8 +485,23 @@ def diff_cases(page: Page, checks: Checks) -> None:
     cases = [
         ("no change", pair({}, []), []),
         ("a write", pair({"last_write_at": 100.0}, []), ["a write landed"]),
-        ("a delete", pair({"last_delete_at": 100.0, "last_write_at": 100.0}, []), ["a delete landed"]),
+        ("a delete", step(written, last_delete_at=100.0, last_write_at=100.0), ["a delete landed"]),
+        (
+            "a write and a delete in one gap",
+            pair({"last_delete_at": 100.0, "last_write_at": 100.0}, []),
+            ["a write landed", "a delete landed"],
+        ),
+        (
+            "a delete and then a write in one gap",
+            step(written, last_delete_at=100.0, last_write_at=100.5),
+            ["a delete landed", "a write landed"],
+        ),
         ("a quarantine", pair({"quarantined": True}, []), ["quarantine set"]),
+        (
+            "a quarantine lifted by a rebuild",
+            step(quarantined, quarantined=False, live_version=2, dirty=False),
+            ["quarantine lifted", "version 2 swapped in"],
+        ),
         ("a version ready", pair({"ready_version": 3}, []), ["version 3 is ready to swap in"]),
         (
             "a swap",
