@@ -45,6 +45,7 @@ def create_app(
     app = FastAPI(title="WeightDB")
     ShardId = Annotated[int | None, Query(ge=0, lt=ledger.num_shards)]
     Text = Annotated[str | None, Query(min_length=1)]
+    Time = Annotated[float | None, Query(allow_inf_nan=False)]
 
     for error, status in ERROR_STATUS.items():
         app.add_exception_handler(error, _responder(status))
@@ -71,7 +72,7 @@ def create_app(
 
     @app.get("/facts")
     def list_facts(
-        subject: Text = None, relation: Text = None, shard_id: ShardId = None, as_of: float | None = None
+        subject: Text = None, relation: Text = None, shard_id: ShardId = None, as_of: Time = None
     ) -> list[FactOut]:
         facts = ledger.facts_as_of(as_of, shard_id=shard_id, subject=subject, relation=relation)
         return [FactOut.of(f) for f in facts]
