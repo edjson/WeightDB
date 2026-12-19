@@ -5,6 +5,8 @@
 main() opens a SQLiteLedger, loads the inference worker and runs its swap watcher. It runs no
 trainer: that is a separate process.
 
+The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
+
 Threads. FastAPI runs each endpoint on a thread pool, so questions and writes arrive at once.
 The ledger and the generator are thread-safe; the app keeps no state of its own.
 """
@@ -15,6 +17,7 @@ The ledger and the generator are thread-safe; the app keeps no state of its own.
 import argparse
 import json
 import logging
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -24,6 +27,7 @@ from fastapi.responses import JSONResponse
 
 from weightdb.api.read import answer
 from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
+from weightdb.api.ui import add_ui
 from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
 from weightdb.models import load_model_config
 from weightdb.serve import Generator
@@ -38,11 +42,15 @@ def create_app(
     *,
     fallback_dirty: bool = False,
     recent_jobs: int = 50,
+    ui: bool = True,
+    results: Path | None = None,
 ) -> FastAPI:
     """The API over `ledger`, answering questions with `generator`.
 
     fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
-    recent_jobs: how many finished jobs GET /state shows besides the open ones."""
+    recent_jobs: how many finished jobs GET /state shows besides the open ones.
+    ui: serve the dashboard at /ui. Off for a timed run, which serves the API alone.
+    results: a bench summary.json to serve at /results, for the dashboard's charts."""
     app = FastAPI(title="WeightDB")
     ShardId = Annotated[int | None, Query(ge=0, lt=ledger.num_shards)]
     Text = Annotated[str | None, Query(min_length=1)]
@@ -99,6 +107,8 @@ def create_app(
     def state() -> StateOut:
         return StateOut.of(ledger, recent=recent_jobs)
 
+    if ui:
+        add_ui(app, results=results)
     return app
 
 
@@ -130,6 +140,8 @@ def main() -> int:
     p.add_argument("--shards-root", default="shards")
     p.add_argument("--cache-size", type=int, default=8, help="shard versions to keep loaded")
     p.add_argument("--fallback-dirty", action="store_true")
+    p.add_argument("--no-ui", dest="ui", action="store_false", help="serve the API alone, with no /ui")
+    p.add_argument("--results", type=Path, help="bench summary.json to serve at /results")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     args = p.parse_args()
@@ -155,7 +167,9 @@ def main() -> int:
         watcher = SwapWatcher(ledger, worker)
         watcher.start()
         try:
-            app = create_app(ledger, worker, fallback_dirty=args.fallback_dirty)
+            app = create_app(
+                ledger, worker, fallback_dirty=args.fallback_dirty, ui=args.ui, results=args.results
+            )
             uvicorn.run(app, host=args.host, port=args.port)
         finally:
             watcher.stop()
