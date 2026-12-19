@@ -116,6 +116,16 @@ def test_update_and_delete_need_a_live_fact(ledger):
     assert ledger.get_fact(999) is None
 
 
+@pytest.mark.parametrize("fact_id", [2**63, -(2**63) - 1, 10**30])
+def test_an_id_outside_64_bits_is_no_fact(ledger, fact_id):
+    ledger.insert_fact("Ada", "born in", "London")
+    assert ledger.get_fact(fact_id) is None
+    with pytest.raises(FactNotFound):
+        ledger.update_fact(fact_id, "Paris")
+    with pytest.raises(FactNotFound):
+        ledger.delete_fact(fact_id)
+
+
 def test_delete_quarantines_every_model_and_turns_the_waiting_job_cold(ledger):
     f = ledger.insert_fact(subject_in(2), "r", "o")
     ended = ledger.delete_fact(f.id)

@@ -120,7 +120,7 @@ def test_list_as_of_shows_the_past(client, clock):
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [("GET", "/facts/99"), ("PUT", "/facts/99"), ("DELETE", "/facts/99")],
+    [(method, f"/facts/{fact_id}") for method in ("GET", "PUT", "DELETE") for fact_id in (99, 2**63)],
 )
 def test_no_such_fact_is_404(client, method, path):
     r = client.request(method, path, json={"object": "x"} if method == "PUT" else None)
