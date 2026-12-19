@@ -48,9 +48,12 @@ TOFU_PERTURBED = ("forget10_perturbed", "retain_perturbed")
 """forget01_perturbed and forget05_perturbed repeat rows of forget10_perturbed."""
 TOFU_QUESTIONS_PER_AUTHOR = 20
 TOFU_ANSWER_TOKENS = 96
-"""New tokens a TOFU answer needs. Its objects are whole sentences, about 24 words, and the
-base model asked for a complete answer wrote at most 71 new tokens over 60 of them, so 64 cuts
-the longest answers off mid-sentence and the grader scores them wrong."""
+"""New tokens a TOFU answer needs. Its objects are whole sentences, about 24 words. Over 60 TOFU
+questions the base model asked for a complete answer wrote at most 71 new tokens, 1 answer past
+64; cutting that answer to its first 64 left it still graded correct, so 64 cost no verdict in
+what was measured. The budget is set above the longest answer seen, not at it, because an answer
+cut off mid-sentence is what a longer one would give and nothing here shows where it would
+stop."""
 MQUAKE_VARIANTS = ("CF3k", "CF9k", "CF6334", "T")
 CF6334_SPLITS = ("train_edited", "test_edited", "test_unedited")
 """CF-6334's split labels, in the order its README reads them: a case labeled both train_edited
