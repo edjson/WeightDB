@@ -264,3 +264,45 @@ def test_shards_that_do_not_fit_the_model_are_refused(tmp_path, shapes):
         gen.generate(student_messages("Hi?"), base_model=SLUG, shard=ShardRef("other", 4, 1))
     assert gen.cache_info().versions == []
     assert ask(gen, ShardRef(SLUG, 4, 1)).cache_hit is False
+
+
+def _base_model_saying(script_text):
+    """The tiny model without a chat template, made to write `script_text`, and its tokenizer."""
+    tok = tiny_lm.tokenizer()
+    tok.chat_template = None
+    m = tiny_lm.model()
+    script = tok(script_text, add_special_tokens=False).input_ids
+    steps = []
+
+    def say_the_script(module, args, logits):
+        forced = torch.full_like(logits[:, -1], float("-inf"))
+        forced[:, script[len(steps)]] = 0
+        steps.append(None)
+        logits[:, -1] = forced
+        return logits
+
+    m.lm_head.register_forward_hook(say_the_script)
+    return m, tok
+
+
+RUN_ON = "London.\n\n### System\nAnswer the question."
+
+
+def test_a_model_without_a_chat_template_stops_at_the_next_turn(root):
+    """Olmicro 2.7B and other base models have no end-of-turn token and write on into the
+    next "### " turn. Decoding stops there, and the turn is not part of the answer."""
+    m, tok = _base_model_saying(RUN_ON)
+    gen = worker(root, loader=lambda slug, device: (tiny_lm.CONFIG, m.to(device), tok))
+    limit = len(tok(RUN_ON, add_special_tokens=False).input_ids)
+    g = gen.generate(student_messages(QUESTIONS[0]), base_model=SLUG, max_new_tokens=limit)
+    assert g.text == "London."
+    assert g.new_tokens == len(tok("London.\n\n### ", add_special_tokens=False).input_ids)
+
+
+@pytest.mark.parametrize("cut_at", ["London.\n\n#", "London.\n\n##", "London.\n\n###"])
+def test_the_token_limit_inside_the_next_heading_leaves_no_part_of_it(root, cut_at):
+    m, tok = _base_model_saying(RUN_ON)
+    gen = worker(root, loader=lambda slug, device: (tiny_lm.CONFIG, m.to(device), tok))
+    limit = len(tok(cut_at, add_special_tokens=False).input_ids)
+    g = gen.generate(student_messages(QUESTIONS[0]), base_model=SLUG, max_new_tokens=limit)
+    assert g.text == "London."

@@ -17,14 +17,20 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from weightdb.ledger import Ledger
 from weightdb.types import Answer, AnswerSource, Fact, Job, JobKind, JobState, ShardState
 
 
 class _Body(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _strip(cls, value: object) -> object:
+        # str.strip(), as the ledger strips: pydantic's str_strip_whitespace keeps \x1c-\x1f.
+        return value.strip() if isinstance(value, str) else value
 
 
 class FactIn(_Body):
@@ -128,15 +134,18 @@ class StateOut(BaseModel):
 
     @classmethod
     def of(cls, ledger: Ledger, *, recent: int = 50) -> StateOut:
-        jobs = ledger.jobs()
+        with ledger.snapshot():
+            now = ledger.now()
+            shards = [s for m in ledger.active_models for s in ledger.shard_states(m)]
+            jobs = ledger.jobs()
         is_open = {JobState.PENDING, JobState.RUNNING}
         open_jobs = [j for j in jobs if j.state in is_open]
         finished = sorted((j for j in jobs if j.state not in is_open), key=lambda j: (j.finished_at, j.id))
         shown = open_jobs + (finished[-recent:] if recent > 0 else [])
         return cls(
-            now=ledger.now(),
+            now=now,
             active_models=list(ledger.active_models),
             num_shards=ledger.num_shards,
-            shards=[ShardStateOut.of(s) for m in ledger.active_models for s in ledger.shard_states(m)],
+            shards=[ShardStateOut.of(s) for s in shards],
             jobs=[JobOut.of(j) for j in sorted(shown, key=lambda j: j.id)],
         )

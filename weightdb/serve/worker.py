@@ -32,7 +32,7 @@ from typing import Any
 import torch
 
 from weightdb.models import ModelConfig, load_base_model, load_model_config
-from weightdb.prompts import render
+from weightdb.prompts import cut_answer, render, stop_at_next_turn
 from weightdb.serve import Generation, ShardRef
 from weightdb.serve.cache import CacheStats, LRUCache
 from weightdb.serve.lora import LoadedShard, LoraSlot, attach_slots, load_lora
@@ -58,6 +58,8 @@ class BaseModel:
     slots: tuple[LoraSlot, ...]
     selection: ContextVar[LoadedShard | None]
     device: torch.device
+    stopping: Any
+    """Stops decoding where a model with no chat template starts the next turn; else None."""
     tokenizer_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -128,12 +130,13 @@ class LoraGenerator:
                 top_p=None,
                 top_k=None,
                 pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+                stopping_criteria=base.stopping,
             )
         finally:
             base.selection.reset(token)
         new = tuple(out[0, prompt.shape[1] :].tolist())
         with base.tokenizer_lock:
-            text = tok.decode(new, skip_special_tokens=True).strip()
+            text = cut_answer(tok, tok.decode(new, skip_special_tokens=True))
         latency_ms = (time.perf_counter() - start) * 1000
         return TokenGeneration(text, len(new), latency_ms, cache_hit, token_ids=new)
 
@@ -175,7 +178,7 @@ class LoraGenerator:
         selection: ContextVar[LoadedShard | None] = ContextVar(f"weightdb_shard_{slug}", default=None)
         slots = attach_slots(model, config.lora.target_modules, selection)
         device = next(model.parameters()).device
-        return BaseModel(config, model, tokenizer, slots, selection, device)
+        return BaseModel(config, model, tokenizer, slots, selection, device, stop_at_next_turn(tokenizer))
 
     def _open_shard(self, ref: ShardRef) -> LoadedShard:
         base = self.base(ref.base_model)
