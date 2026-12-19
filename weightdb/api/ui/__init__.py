@@ -65,8 +65,10 @@ def add_ui(app: FastAPI, *, root: Path = UI_ROOT, results: Path | None = None) -
             raise HTTPException(404, "this server exposes no results file")
         try:
             return JSONResponse(json.loads(results.read_text(encoding="utf-8")))
+        # 503, not 404: this server was told to expose the file, so a read that fails is its
+        # own trouble and worth another try. 404 means there is nothing to come back for.
         except OSError as e:
-            raise HTTPException(404, f"no results file at {results}: {e}") from e
+            raise HTTPException(503, f"cannot read the results file at {results}: {e}") from e
         except ValueError as e:
             # A bench run rewrites summary.json after every run, so a read can land mid-write.
-            raise HTTPException(404, f"the results file is not valid JSON right now: {e}") from e
+            raise HTTPException(503, f"the results file is not valid JSON right now: {e}") from e

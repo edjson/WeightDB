@@ -94,17 +94,18 @@ def test_results_serves_the_file_the_server_was_given(ledger, tmp_path):
 
 
 @pytest.mark.parametrize("contents", [None, "[{half a run", ""])
-def test_results_is_404_with_no_file_to_serve(ledger, tmp_path, contents):
-    """No results file, one that is not there, and one caught mid-rewrite by a bench run."""
+def test_results_is_503_while_the_file_cannot_be_read(ledger, tmp_path, contents):
+    """One that is not there, and one caught mid-rewrite by a bench run: both come back."""
     path = tmp_path / "summary.json"
     if contents is not None:
         path.write_text(contents, encoding="utf-8")
     r = client_for(ledger, results=path).get("/results")
-    assert r.status_code == 404
+    assert r.status_code == 503
     assert isinstance(r.json()["detail"], str)
 
 
 def test_results_is_404_when_the_server_exposes_none(ledger):
+    """404, not 503: no file was named, so there is nothing to wait for."""
     r = client_for(ledger).get("/results")
     assert r.status_code == 404
 

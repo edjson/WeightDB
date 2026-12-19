@@ -54,6 +54,9 @@ OTHERS = [
 ]
 """Facts in other shards, so the grid shows more than one cell doing something."""
 
+MID_WRITE = '{"detail": "the results file is not valid JSON right now"}'
+"""What the server answers, with a 503, while a bench run is rewriting summary.json."""
+
 WAIT_MS = 10_000
 SLOW_ASK_S = 2.0
 """How long the question in the page's ask box takes to answer, so the run can watch what
@@ -352,6 +355,22 @@ def run(args: argparse.Namespace) -> int:
             for label in ("correct answers (%)", "p95 ask latency (ms)", "workload"):
                 checks.expect(label in page.inner_text("#results-section"), f"an axis is labeled {label!r}")
         shot("results", "#results-section")
+
+        if args.results is not None:
+            print("the results file caught mid-rewrite, as a bench run rewrites it after each run")
+            bars = page.locator("#accuracy-chart path").count()
+            page.route("**/results", lambda route: route.fulfill(status=503, body=MID_WRITE))
+            page.evaluate("() => window.weightdb.loadResults()")
+            page.unroute("**/results")
+            note = page.inner_text("#results-note")
+            checks.expect("last good read" in note, f"the page says the file is unreadable: {note!r}")
+            checks.expect(
+                page.locator("#accuracy-chart path").count() == bars,
+                "a results file that cannot be read keeps the charts it drew last",
+            )
+            shot("results-unreadable", "#results-section")
+            page.evaluate("() => window.weightdb.loadResults()")
+            checks.expect("last good read" not in page.inner_text("#results-note"), "and takes them back")
 
         print("how the page polls")
         checks.expect(traffic.most_open <= 1, "at most one API request in flight, slow ask included")

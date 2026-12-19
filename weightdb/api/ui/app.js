@@ -11,6 +11,9 @@
 const POLL_MS = Number(document.documentElement.dataset.pollMs) || 1000;
 const RESULTS_EVERY = 30;
 /* Polls between two reads of the results file, so charts follow a bench run that is writing it. */
+const RESULTS_RETRY = 3;
+/* Polls before trying a read that failed again. A bench run rewriting the file is done in
+   far less than that, so the charts come back on their own. */
 const MAX_EVENTS = 200;
 const READ_TIMEOUT_MS = 5000;
 /* How long a read of /state or /results may take before the page gives up on it and says the
@@ -197,12 +200,15 @@ function drawModels(state) {
   if (models.includes(chosen)) select.value = chosen;
 }
 
+function count(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
 function drawSummary(state) {
   const open = state.jobs.filter((j) => j.state === "pending" || j.state === "running").length;
-  const models = state.active_models.length;
   $("summary").textContent =
-    `${models} model${models === 1 ? "" : "s"}, ${state.num_shards} shards each, ` +
-    `${open} open job${open === 1 ? "" : "s"} \u00b7 ledger time ${clockTime(state.now)}`;
+    `${count(state.active_models.length, "model")}, ${state.num_shards} shards each, ` +
+    `${count(open, "open job")} \u00b7 ledger time ${clockTime(state.now)}`;
 }
 
 /* ---------- the results charts ---------- */
@@ -216,17 +222,8 @@ function seriesColors(names) {
 }
 
 function drawResults(summaries) {
-  const note = $("results-note");
-  const charts = document.querySelectorAll("#results-section .chart");
-  if (summaries === null) {
-    note.textContent = "No results file is exposed. Start the server with --results <summary.json>.";
-  } else if (summaries.length === 0) {
-    note.textContent = "The results file holds no runs yet.";
-  } else {
-    note.textContent = `${summaries.length} runs. A timing-dependent run is marked in the table.`;
-  }
-  const empty = summaries === null || summaries.length === 0;
-  for (const chart of charts) chart.hidden = empty;
+  const empty = summaries.length === 0;
+  for (const chart of document.querySelectorAll("#results-section .chart")) chart.hidden = empty;
   $("results-table-wrap").hidden = empty;
   if (empty) return;
 
@@ -392,6 +389,15 @@ class TooSlow extends Error {}
 /* A call the page gave up on. A server that answers nothing at all is a different state
    from one that is not there, and the header says which. */
 
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+/* An answer the page understood and did not like. The status decides what it says: 404 for
+   /results means there is nothing to come back for, anything else means try again. */
+
 async function within(ms, what, call) {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), ms);
@@ -413,7 +419,7 @@ async function within(ms, what, call) {
 function getJSON(path, ms = READ_TIMEOUT_MS) {
   return within(ms, `GET ${path}`, async (signal) => {
     const reply = await fetch(path, { headers: { accept: "application/json" }, signal });
-    if (!reply.ok) throw new Error(`GET ${path} answered ${reply.status}`);
+    if (!reply.ok) throw new HttpError(reply.status, `GET ${path} answered ${reply.status}`);
     return reply.json();
   });
 }
@@ -427,7 +433,9 @@ function postJSON(path, body, ms) {
       signal,
     });
     const answer = await reply.json();
-    if (!reply.ok) throw new Error(`POST ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
+    if (!reply.ok) {
+      throw new HttpError(reply.status, `POST ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
+    }
     return answer;
   });
 }
@@ -439,7 +447,7 @@ function setPoll(state, label) {
 }
 
 let previous = null;
-let polls = 0;
+let resultsIn = 0;
 let lastGoodAt = null;
 
 async function pollOnce() {
@@ -453,8 +461,8 @@ async function pollOnce() {
     lastGoodAt = Date.now();
     $("grid-error").hidden = true;
     setPoll("polling", `polling \u00b7 ${clockTime(lastGoodAt / 1000)}`);
-    if (polls % RESULTS_EVERY === 0) await loadResults();
-    polls++;
+    if (resultsIn <= 0) resultsIn = (await loadResults()) ? RESULTS_EVERY : RESULTS_RETRY;
+    resultsIn -= 1;
   } catch (error) {
     const since = lastGoodAt === null ? "" : ` \u00b7 last state ${clockTime(lastGoodAt / 1000)}`;
     const slow = error instanceof TooSlow;
@@ -465,11 +473,34 @@ async function pollOnce() {
   }
 }
 
+let charted = null;
+/* The last results read that drew charts. A read that fails keeps them on the page: a bench
+   run rewrites summary.json after every run, and the charts from a moment ago are still the
+   truth about the runs before it. */
+
 async function loadResults() {
+  const note = (text) => ($("results-note").textContent = text);
   try {
-    drawResults(await serial(() => getJSON("/results")));
-  } catch {
-    drawResults(null);
+    const summaries = await serial(() => getJSON("/results"));
+    charted = summaries;
+    drawResults(summaries);
+    note(
+      summaries.length === 0
+        ? "The results file holds no runs yet."
+        : `${count(summaries.length, "run")}. A timing-dependent run is marked in the table.`
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404) {
+      charted = null;
+      drawResults([]);
+      note("No results file is exposed. Start the server with --results <summary.json>.");
+    } else if (charted === null) {
+      note(`The results file cannot be read yet: ${error}`);
+    } else {
+      note(`The results file cannot be read right now, so these charts are the last good read: ${error}`);
+    }
+    return false;
   }
 }
 
@@ -546,5 +577,5 @@ drawLegend();
 $("ask-form").addEventListener("submit", ask);
 loop();
 
-window.weightdb = { diffState, shardState, runningShards, pollOnce, niceMax };
+window.weightdb = { diffState, shardState, runningShards, pollOnce, loadResults, niceMax };
 /* For the headless check in weightdb/api/check_ui.py, which drives this page. */
