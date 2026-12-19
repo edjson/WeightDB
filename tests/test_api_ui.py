@@ -93,9 +93,10 @@ def test_results_serves_the_file_the_server_was_given(ledger, tmp_path):
     assert r.json() == SUMMARY
 
 
-@pytest.mark.parametrize("contents", [None, "[{half a run", ""])
+@pytest.mark.parametrize("contents", [None, "[{half a run", "", '{"runs": []}', "4"])
 def test_results_is_503_while_the_file_cannot_be_read(ledger, tmp_path, contents):
-    """One that is not there, and one caught mid-rewrite by a bench run: both come back."""
+    """One that is not there, one caught mid-rewrite by a bench run, and one that is some
+    other file: nothing the page can chart, and nothing it should give up on either."""
     path = tmp_path / "summary.json"
     if contents is not None:
         path.write_text(contents, encoding="utf-8")

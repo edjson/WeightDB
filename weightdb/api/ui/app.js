@@ -530,8 +530,9 @@ async function loadResults() {
   const note = (text) => ($("results-note").textContent = text);
   try {
     const summaries = await serial(() => getJSON("/results"));
-    charted = summaries;
+    if (!Array.isArray(summaries)) throw new Error("GET /results answered something that is not a list of runs");
     drawResults(summaries);
+    charted = summaries;
     note(
       summaries.length === 0
         ? "The results file holds no runs yet."

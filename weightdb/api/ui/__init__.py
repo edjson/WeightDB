@@ -64,7 +64,7 @@ def add_ui(app: FastAPI, *, root: Path = UI_ROOT, results: Path | None = None) -
         if results is None:
             raise HTTPException(404, "this server exposes no results file")
         try:
-            return JSONResponse(json.loads(results.read_text(encoding="utf-8")))
+            runs = json.loads(results.read_text(encoding="utf-8"))
         # 503, not 404: this server was told to expose the file, so a read that fails is its
         # own trouble and worth another try. 404 means there is nothing to come back for.
         except OSError as e:
@@ -72,3 +72,8 @@ def add_ui(app: FastAPI, *, root: Path = UI_ROOT, results: Path | None = None) -
         except ValueError as e:
             # A bench run rewrites summary.json after every run, so a read can land mid-write.
             raise HTTPException(503, f"the results file is not valid JSON right now: {e}") from e
+        if not isinstance(runs, list):
+            # Valid JSON, but not a run per entry: some other file was named on the command
+            # line. Saying so here keeps the page from charting whatever it is.
+            raise HTTPException(503, f"the file at {results} is not a list of bench runs")
+        return JSONResponse(runs)
