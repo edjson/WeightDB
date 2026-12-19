@@ -420,7 +420,8 @@ def run(args: argparse.Namespace) -> int:
 
 def diff_cases(page: Page, checks: Checks) -> None:
     """The page's diffState() over made-up snapshot pairs, including ones a live run is
-    unlikely to produce: a failed job, a lifted quarantine, a job seen only once."""
+    unlikely to produce: a failed job, a job seen only once, and a server that restarted
+    under the page on a fresh ledger, whose state the page must not read as changes."""
     shard = {
         "base_model": MODEL,
         "shard_id": 0,
@@ -458,6 +459,16 @@ def diff_cases(page: Page, checks: Checks) -> None:
         """The same snapshot a poll later, with the one job changed."""
         return pair({}, [{**job, **job_changes}])
 
+    lived = {
+        **snapshot,
+        "shards": [{**shard, "last_write_at": 99.0, "live_version": 1, "dirty": False}],
+        "jobs": [job],
+    }
+    """A server that has been up a while: it has written a shard and run a job."""
+    restarted = {**lived, "now": 101.0, "jobs": [{**job, "created_at": 100.5}]}
+    """Another server on the same address, far enough along to have written the same shard:
+    the only thing that gives it away is job 7 being a different job."""
+
     cases = [
         ("no change", pair({}, []), []),
         ("a write", pair({"last_write_at": 100.0}, []), ["a write landed"]),
@@ -475,6 +486,9 @@ def diff_cases(page: Page, checks: Checks) -> None:
         ("a job discarded", after(state="discarded", error="a delete"), ["discarded: a delete"]),
         ("a job failing", after(state="failed", error="no disk"), ["failed: no disk"]),
         ("the first poll", (None, snapshot), []),
+        ("a clock that went backwards", (snapshot, {**snapshot, "now": 1.0}), ["state was reset"]),
+        ("job numbers that started again", (lived, restarted), ["state was reset"]),
+        ("a restart on a fresh ledger", (lived, {**snapshot, "now": 101.0}), ["state was reset"]),
     ]
     for name, (prev, next_), want in cases:
         events = page.evaluate("([a, b]) => window.weightdb.diffState(a, b)", [prev, next_])

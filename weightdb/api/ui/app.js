@@ -62,9 +62,42 @@ function shardState(shard, running) {
 
 /* ---------- the event log ---------- */
 
+function wentBackwards(before, after) {
+  /* A number the ledger only ever moves forward, moving the other way or disappearing. */
+  return before !== null && (after === null || after < before);
+}
+
+function wasReset(prev, next) {
+  /* Why the page thinks the server it just read is not the one it read last poll, or null.
+     A restart on a fresh ledger answers /state with a state that has nothing to do with the
+     one before it, and diffing the two invents deletes, lifted quarantines and jobs that
+     went back to waiting. None of these signals is a judgement call: each is a number the
+     ledger only ever moves one way. */
+  if (next.now < prev.now) return "its clock went backwards";
+  if (next.num_shards !== prev.num_shards) return "it has a different number of shards";
+  const was = new Map(prev.shards.map((s) => [shardKey(s.base_model, s.shard_id), s]));
+  for (const shard of next.shards) {
+    const old = was.get(shardKey(shard.base_model, shard.shard_id));
+    if (old === undefined) continue;
+    if (wentBackwards(old.last_write_at, shard.last_write_at)) return "a shard lost its last write";
+    if (wentBackwards(old.last_delete_at, shard.last_delete_at)) return "a shard lost its last delete";
+    if (wentBackwards(old.live_version, shard.live_version)) return "a shard lost its live version";
+  }
+  const jobsWas = new Map(prev.jobs.map((job) => [job.id, job]));
+  for (const job of next.jobs) {
+    const old = jobsWas.get(job.id);
+    if (old !== undefined && old.created_at !== job.created_at) return "job numbers started again";
+  }
+  return null;
+}
+
 function diffState(prev, next) {
   if (prev === null) return [];
   const at = next.now;
+  const reset = wasReset(prev, next);
+  if (reset !== null) {
+    return [{ at, where: "the server", text: `state was reset, ${reset}` }];
+  }
   const events = [];
   const was = new Map(prev.shards.map((s) => [shardKey(s.base_model, s.shard_id), s]));
   for (const shard of next.shards) {
