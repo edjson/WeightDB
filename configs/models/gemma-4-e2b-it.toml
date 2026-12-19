@@ -15,3 +15,16 @@ dropout = 0.0
 # A regex, not a list of names: the towers have their own q_proj, mlp.up_proj and so on.
 # Only 15 of the 35 layers have k_proj and v_proj; the rest reuse an earlier layer's keys and values.
 target_modules = 'model\.language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\.(gate|up|down)_proj)'
+
+# Copied from qwen3-1.7b.toml, where these were measured. Not tuned for this model.
+[train]
+method = "sft"
+examples_per_fact = 12
+replay_per_fact = 2
+epochs = 2
+lr = 5e-4
+batch_size = 16
+warmup_ratio = 0.1
+max_grad_norm = 1.0
+teacher_max_new_tokens = 96
+teacher_batch_size = 32

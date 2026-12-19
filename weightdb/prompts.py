@@ -98,6 +98,13 @@ def render(tokenizer: Any, messages: Sequence[dict[str, str]]) -> str:
     )
 
 
+def answer_end(tokenizer: Any) -> str:
+    """What follows an answer in training text, so a shard learns where its answer stops: the
+    end-of-turn token of a model with a chat template, the next turn's heading of one without,
+    which is where cut_answer() and stop_at_next_turn() end such a model's answer."""
+    return f"\n\n{HEADING}" if tokenizer.chat_template is None else tokenizer.eos_token
+
+
 _NEXT_TURN = re.compile(
     "|".join([f"^{re.escape(HEADING)}"] + [rf"^{re.escape(HEADING[:n])}\Z" for n in range(1, len(HEADING))]),
     re.MULTILINE,

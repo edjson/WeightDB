@@ -12,3 +12,16 @@ r = 16
 alpha = 32
 dropout = 0.0
 target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+# Copied from qwen3-1.7b.toml, where these were measured. Not tuned for this model.
+[train]
+method = "sft"
+examples_per_fact = 12
+replay_per_fact = 2
+epochs = 2
+lr = 5e-4
+batch_size = 16
+warmup_ratio = 0.1
+max_grad_norm = 1.0
+teacher_max_new_tokens = 96
+teacher_batch_size = 32

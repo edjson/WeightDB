@@ -1,0 +1,254 @@
+"""train_shard on a tiny random model, on the CPU: the argument rules, the heartbeat, the shard
+file, and what a warm and a cold start begin from."""
+
+import dataclasses
+import json
+
+import pytest
+import tiny_lm
+import torch
+
+from weightdb.models import TrainSettings
+from weightdb.serve import ShardRef
+from weightdb.serve.worker import LoraGenerator
+from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, shard_path
+from weightdb.train import TrainingAborted, trainer
+from weightdb.train.trainer import Trainer, trained_fact_ids
+from weightdb.types import Fact, JobKind
+
+SETTINGS = TrainSettings(
+    method="sft", examples_per_fact=3, replay_per_fact=1, epochs=2, lr=1e-2, batch_size=4,
+    warmup_ratio=0.1, max_grad_norm=1.0, teacher_max_new_tokens=8, teacher_batch_size=2,
+)
+FACTS = [
+    Fact(1, "Ada Lovelace", "place of birth", "London", 0, 0.0),
+    Fact(2, "Ada Lovelace", "occupation", "mathematician", 0, 0.0),
+    Fact(3, "Hsiao Yun-Hwa", "Where was Hsiao Yun-Hwa born?", "Hsiao Yun-Hwa was born in Taipei.", 0, 0.0),
+]
+NEW = Fact(4, "Alan Turing", "place of birth", "Maida Vale", 0, 0.0)
+
+
+def make(**changes) -> Trainer:
+    config = dataclasses.replace(tiny_lm.CONFIG, train=dataclasses.replace(SETTINGS, **changes))
+    return Trainer(device="cpu", load_base=lambda slug, device: (config, tiny_lm.model().to(device), tiny_lm.tokenizer()))
+
+
+@pytest.fixture(scope="module")
+def sft() -> Trainer:
+    return make()
+
+
+def train(t, facts=FACTS, mode=JobKind.COLD, *, version=1, **kwargs):
+    return t.train_shard(tiny_lm.SLUG, 0, facts, mode, version=version, **kwargs)
+
+
+def start_of_fit(t, monkeypatch) -> dict:
+    """Skip the training steps and record the adapter they would have started from."""
+    seen = {}
+
+    def fit(base, settings, items, seed, beat):
+        seen.update(t._state(base))
+        return 0, 0, 0.0
+
+    monkeypatch.setattr(t, "_fit", fit)
+    return seen
+
+
+def test_a_cold_job_given_an_old_shard_is_refused_before_any_file_is_read(sft, tmp_path, monkeypatch):
+    monkeypatch.setattr(trainer, "load_shard", lambda *a, **k: pytest.fail("opened init_from"))
+    with pytest.raises(ValueError, match="cold"):
+        train(sft, root=tmp_path, init_from=tmp_path / "missing.safetensors")
+    assert not list(tmp_path.rglob("*"))
+
+
+def test_facts_of_another_shard_are_refused(sft, tmp_path):
+    with pytest.raises(ValueError, match="other shards"):
+        train(sft, [*FACTS, dataclasses.replace(NEW, shard_id=1)], root=tmp_path)
+
+
+def test_a_version_that_exists_is_refused_before_training(sft, tmp_path, monkeypatch):
+    train(sft, root=tmp_path)
+    monkeypatch.setattr(sft, "_fit", lambda *a: pytest.fail("trained"))
+    with pytest.raises(FileExistsError):
+        train(sft, root=tmp_path)
+
+
+def test_a_model_with_no_train_table_cannot_train(tmp_path):
+    t = Trainer(device="cpu", load_base=tiny_lm.load)
+    with pytest.raises(ValueError, match=r"no \[train\] table"):
+        train(t, root=tmp_path)
+
+
+@pytest.mark.parametrize("beats", [0, 1, 3])
+def test_a_lost_lease_stops_the_job_and_writes_nothing(sft, tmp_path, beats):
+    calls = []
+
+    def heartbeat():
+        calls.append(1)
+        return len(calls) <= beats
+
+    with pytest.raises(TrainingAborted):
+        train(sft, root=tmp_path, heartbeat=heartbeat)
+    assert len(calls) == beats + 1
+    assert not list(tmp_path.rglob("*.safetensors")) and not list(tmp_path.rglob("*.tmp"))
+
+
+def test_the_heartbeat_is_called_before_every_step(sft, tmp_path):
+    calls = []
+    result = train(sft, root=tmp_path, heartbeat=lambda: calls.append(1) is None)
+    assert result.steps == 2 * 3  # 9 examples in batches of 4, twice
+    assert len(calls) == result.steps + 2  # once before the first step's work and once before the write
+
+
+def test_the_result_and_the_file_say_what_was_trained(sft, tmp_path):
+    result = train(sft, root=tmp_path, version=3)
+    assert result.path == shard_path(tiny_lm.SLUG, 0, 3, tmp_path) and result.path.exists()
+    assert (result.base_model, result.shard_id, result.version, result.mode) == (tiny_lm.SLUG, 0, 3, JobKind.COLD)
+    assert (result.num_facts, result.num_examples) == (3, 9)
+    assert result.seconds > 0 and result.tokens_per_s > 0 and result.final_loss > 0
+    assert result.peak_mem_bytes == 0  # no GPU here
+
+    meta = read_shard_metadata(result.path)
+    assert set(REQUIRED_METADATA) <= set(meta)
+    assert meta | {"kind": "cold", "hf_id": "tiny-random-qwen3", "revision": "none", "lora_r": "4", "lora_alpha": "8"} == meta
+    assert trained_fact_ids(result.path) == [1, 2, 3]
+
+
+def test_the_inference_worker_loads_the_file_and_it_changes_the_answer(sft, tmp_path):
+    train(sft, root=tmp_path)
+    generator = LoraGenerator(root=tmp_path, device="cpu", load_base=tiny_lm.load)
+    messages = [{"role": "user", "content": "Where was Ada Lovelace born?"}]
+    plain = generator.next_token_logits(messages, base_model=tiny_lm.SLUG)
+    shard = generator.next_token_logits(messages, base_model=tiny_lm.SLUG, shard=ShardRef(tiny_lm.SLUG, 0, 1))
+    assert not torch.equal(plain, shard)
+
+
+def test_training_lowers_the_loss_on_its_own_examples(tmp_path):
+    one = train(make(epochs=1), root=tmp_path, version=1)
+    many = train(make(epochs=12), root=tmp_path, version=2)
+    assert many.final_loss < one.final_loss
+
+
+def test_the_same_seed_gives_the_same_shard_and_another_seed_another(sft, tmp_path):
+    a, _ = load_shard(train(sft, root=tmp_path / "a", seed=5).path)
+    b, _ = load_shard(train(sft, root=tmp_path / "b", seed=5).path)
+    c, _ = load_shard(train(sft, root=tmp_path / "c", seed=6).path)
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert any(not torch.equal(a[k], c[k]) for k in a)
+
+
+def test_a_cold_job_starts_from_a_fresh_lora_whatever_the_last_job_left(sft, tmp_path, monkeypatch):
+    train(sft, root=tmp_path)
+    monkeypatch.setattr(trainer, "load_shard", lambda *a, **k: pytest.fail("opened a shard file"))
+    seen = start_of_fit(sft, monkeypatch)
+    train(sft, root=tmp_path, version=2)
+    assert all(not v.any() for k, v in seen.items() if "lora_B" in k)
+    assert all(v.any() for k, v in seen.items() if "lora_A" in k)
+
+
+def test_a_warm_job_starts_from_the_tensors_of_init_from(sft, tmp_path, monkeypatch):
+    v1 = train(sft, root=tmp_path).path
+    train(sft, [FACTS[0]], root=tmp_path, version=2, seed=9)  # leaves the adapter somewhere else
+    seen = start_of_fit(sft, monkeypatch)
+    v3 = train(sft, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=3, init_from=v1).path
+    old, _ = load_shard(v1)
+    assert seen.keys() == old.keys() and all(torch.equal(seen[k], old[k]) for k in old)
+    untrained, _ = load_shard(v3)
+    assert all(torch.equal(untrained[k], old[k]) for k in old)
+
+
+def test_a_warm_job_trains_on_from_init_from(sft, tmp_path):
+    v1 = train(sft, root=tmp_path)
+    v2 = train(sft, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=v1.path)
+    assert v2.mode is JobKind.WARM
+    assert v2.num_examples == 3 + 3 * 1  # the new fact in full, the three old ones replayed
+    assert trained_fact_ids(v2.path) == [1, 2, 3, 4]
+    old, new = load_shard(v1.path)[0], load_shard(v2.path)[0]
+    assert any(not torch.equal(old[k], new[k]) for k in old)
+
+
+def test_a_warm_job_with_nothing_to_start_from_trains_every_fact_in_full(sft, tmp_path, monkeypatch):
+    seen = start_of_fit(sft, monkeypatch)
+    result = train(sft, JobKind.WARM, root=tmp_path) if False else train(sft, FACTS, JobKind.WARM, root=tmp_path)
+    assert result.num_examples == 9
+    assert all(not v.any() for k, v in seen.items() if "lora_B" in k)
+
+
+def test_a_warm_job_refuses_a_file_that_is_not_this_models_lora(sft, tmp_path):
+    other = dataclasses.replace(tiny_lm.CONFIG, lora=dataclasses.replace(tiny_lm.CONFIG.lora, r=2), train=SETTINGS)
+    t = Trainer(device="cpu", load_base=lambda slug, device: (other, tiny_lm.model().to(device), tiny_lm.tokenizer()))
+    v1 = train(t, root=tmp_path / "r2").path
+    with pytest.raises(ValueError, match="LoRA tensors"):
+        train(sft, FACTS, JobKind.WARM, root=tmp_path, version=2, init_from=v1)
+    assert not list((tmp_path / tiny_lm.SLUG).glob("*")) if (tmp_path / tiny_lm.SLUG).exists() else True
+
+
+def test_no_facts_gives_a_shard_that_changes_nothing(sft, tmp_path):
+    result = train(sft, [], root=tmp_path)
+    assert (result.num_facts, result.num_examples, result.steps) == (0, 0, 0)
+    tensors, _ = load_shard(result.path)
+    assert all(not v.any() for k, v in tensors.items() if "lora_B" in k)
+    assert trained_fact_ids(result.path) == []
+
+
+def test_distillation_learns_the_teachers_answers_not_the_facts_objects(tmp_path, monkeypatch):
+    t = make(method="distill")
+    asked = []
+
+    def teach(base, settings, questions, beat):
+        asked.extend(questions)
+        return ["" if fact.id == 2 else f"taught {fact.id}" for _, fact in questions]
+
+    monkeypatch.setattr(t, "_teach", teach)
+    items = {}
+    monkeypatch.setattr(t, "_fit", lambda base, settings, its, seed, beat: items.setdefault("all", its) and (0, 0, 0.0))
+    train(t, root=tmp_path)
+    assert [fact.id for _, fact in asked] == [1, 2, 3]
+    tok = tiny_lm.tokenizer()
+    answers = [tok.decode(it.answer) for it in items["all"]]
+    # An empty answer from the teacher falls back to the fact's object.
+    assert answers == ["taught 1<|im_end|>"] * 3 + ["mathematician<|im_end|>"] * 3 + ["taught 3<|im_end|>"] * 3
+
+
+def test_the_teacher_answers_with_the_adapter_off_and_the_fact_in_its_prompt(tmp_path):
+    t = make(method="distill")
+    base = t.base(tiny_lm.SLUG)
+    questions = [("Where was Ada Lovelace born?", FACTS[0]), ("What does Ada Lovelace do?", FACTS[1])]
+    seen = []
+    hook = base.model.get_base_model().model.register_forward_pre_hook(
+        lambda module, args, kwargs: seen.append(kwargs["input_ids"].clone()), with_kwargs=True
+    )
+    t._reset(base, None, seed=0)
+    plain = t._teach(base, base.config.train, questions, lambda: None)
+    hook.remove()
+    with torch.no_grad():
+        for name, p in base.model.named_parameters():
+            if "lora_" in name:
+                p.normal_(0.0, 1.0)
+    assert t._teach(base, base.config.train, questions, lambda: None) == plain
+    prompt = base.tokenizer.decode(seen[0][0])
+    assert "Ada Lovelace | place of birth | London" in prompt or "Ada Lovelace | occupation | mathematician" in prompt
+
+
+def test_distillation_trains_and_writes_a_shard(tmp_path):
+    result = train(make(method="distill"), root=tmp_path)
+    assert result.num_examples == 9 and result.steps == 6
+    assert read_shard_metadata(result.path)["method"] == "distill"
+
+
+def test_train_shard_uses_one_trainer_for_the_process(tmp_path, monkeypatch):
+    import weightdb.train as api
+
+    made = []
+
+    class Spy(Trainer):
+        def __init__(self):
+            made.append(self)
+            super().__init__(device="cpu", load_base=make()._load_base)
+
+    monkeypatch.setattr(trainer, "Trainer", Spy)
+    monkeypatch.setattr(api, "_trainer", None)
+    api.train_shard(tiny_lm.SLUG, 0, FACTS, JobKind.COLD, version=1, root=tmp_path)
+    api.train_shard(tiny_lm.SLUG, 0, FACTS, JobKind.COLD, version=2, root=tmp_path)
+    assert len(made) == 1 and len(made[0]._bases) == 1
+    assert json.loads(read_shard_metadata(shard_path(tiny_lm.SLUG, 0, 2, tmp_path))["fact_ids"]) == [1, 2, 3]
