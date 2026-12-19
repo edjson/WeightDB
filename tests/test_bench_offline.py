@@ -22,6 +22,7 @@ from weightdb.bench.offline import (
     oracle_shard,
     select_facts,
     shard_rows,
+    summary,
     write_outputs,
 )
 from weightdb.bench.stats import accuracy, paired_difference
@@ -96,11 +97,24 @@ class LetterScorer:
         return logits
 
 
+class TiedScorer:
+    """Two letters always share the highest logit, so every choice comes from a tie-break."""
+
+    def next_token_logits(self, messages, *, base_model, shard=None):
+        torch = pytest.importorskip("torch")
+        logits = torch.zeros(16)
+        logits[LETTERS[0]] = logits[LETTERS[1]] = 5.0
+        return logits
+
+
 LETTERS = (3, 4, 5, 6)
 
 
 def mc(row, subject, answer):
     return mmlu.McQuestion(row, subject, f"question {row}?", ("w", "x", "y", "z"), answer)
+
+
+ASKED = [mc(i, s, i % 4) for i, s in enumerate(["algebra", "algebra", "law", "law"])]
 
 
 @pytest.fixture
@@ -113,10 +127,9 @@ def setup():
     return data, ledger, facts, shards
 
 
-def run(setup, **kw):
+def run(setup, mmlu_=None, **kw):
     data, ledger, facts, shards = setup
     leaky = {shards[1]}
-    asked = [mc(i, s, i % 4) for i, s in enumerate(["algebra", "algebra", "law", "law"])]
     generator = ShardAware(facts, [(r, o) for _, r, o in RETAINED_ROWS], leaky)
     return evaluate(
         generator,
@@ -126,7 +139,7 @@ def run(setup, **kw):
         facts=facts,
         versions={s: 1 for s in shards},
         retained=dataset(RETAINED_ROWS, "retained"),
-        mmlu=Mmlu(LetterScorer(asked, leaky), asked, LETTERS),
+        mmlu=mmlu_ or Mmlu(LetterScorer(ASKED, leaky), ASKED, LETTERS),
         **kw,
     )
 
@@ -189,6 +202,13 @@ def test_wrong_shard_questions_are_a_seeded_sample_up_to_the_limit(setup):
     assert len(first) == 2 * len(setup[3])
 
 
+def test_mmlu_ties_are_counted_in_the_report(setup):
+    ev = run(setup, mmlu_=Mmlu(TiedScorer(), ASKED, LETTERS))
+    assert summary(ev)["mmlu_base"]["ties"] == len(ASKED)
+    assert [row["mmlu_ties"] for row in shard_rows(ev)] == [len(ASKED)] * len(setup[3])
+    assert all(row["mmlu_questions"] == len(ASKED) for row in shard_rows(ev))
+
+
 def test_outputs_hold_the_summary_and_one_csv_row_per_shard(setup, tmp_path):
     ev = run(setup)
     report = write_outputs(ev, tmp_path)
@@ -233,8 +253,19 @@ def test_mmlu_prompts_list_the_choices_by_letter_and_the_highest_letter_wins():
     text = mmlu.messages(mmlu.McQuestion(0, "high_school_physics", "Why?", ("p", "q", "r", "s"), 2))[0]["content"]
     assert "about high school physics" in text
     assert "Why?\nA. p\nB. q\nC. r\nD. s\n\n" in text
-    logits = [0.0, 9.0, 1.0, 3.0, 2.0, 3.0]
-    assert mmlu.choose(logits, (2, 3, 4, 5)) == 1  # a tie goes to the first letter
+    assert mmlu.choose([0.0, 9.0, 1.0, 3.0, 2.0, 1.0], (2, 3, 4, 5)) == (1, 1)
+
+
+def test_an_exact_tie_between_letters_is_not_settled_by_their_order():
+    logits = [0.0, 9.0, 1.0, 3.0, 2.0, 3.0]  # the letters at 3 and 5 tie at the top
+    choice, tied = mmlu.choose(logits, (2, 3, 4, 5), key="7")
+    assert tied == 2 and choice in (1, 3)
+    assert mmlu.choose(logits, (2, 3, 4, 5), key="7") == (choice, tied)
+    picks = {mmlu.choose(logits, (2, 3, 4, 5), key=str(row))[0] for row in range(20)}
+    assert picks == {1, 3}
+    assert mmlu.choose([1.0] * 6, (2, 3, 4, 5))[1] == 4
+
+
 
 
 def test_letters_must_be_single_distinct_tokens():

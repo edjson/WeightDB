@@ -98,10 +98,20 @@ def letter_ids(tokenizer: Any) -> tuple[int, ...]:
     return tuple(ids)
 
 
-def choose(logits: Sequence[float], ids: Sequence[int]) -> int:
-    """Index of the letter whose token has the highest logit; the first on a tie."""
+def choose(logits: Sequence[float], ids: Sequence[int], *, key: str = "") -> tuple[int, int]:
+    """The index of the letter whose token has the highest logit, and how many letters share
+    that logit exactly (1 when one letter wins outright).
+
+    A tie is settled by a hash of `key` and the tied letters, never by their order, so ties
+    don't count as answers of A. Pass the question's row as `key`: every run then settles that
+    question's tie the same way, so a run with a shard stays paired with the base run."""
     scores = [float(logits[i]) for i in ids]
-    return scores.index(max(scores))
+    best = max(scores)
+    tied = [i for i, score in enumerate(scores) if score == best]
+    if len(tied) == 1:
+        return tied[0], 1
+    digest = hashlib.blake2b(f"{key}/{tied}".encode(), digest_size=8).digest()
+    return tied[int.from_bytes(digest, "big") % len(tied)], len(tied)
 
 
 def _rank(seed: int, q: McQuestion) -> bytes:

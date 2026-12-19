@@ -114,6 +114,8 @@ class McAnswer:
     choice: int
     letter_on_top: bool
     """A letter's token beats every other token, so the model would have answered with it."""
+    tied: int = 1
+    """How many letters shared the highest logit. Above 1 a tie-break picked the choice."""
 
     @property
     def correct(self) -> bool:
@@ -259,6 +261,7 @@ def summary(ev: Evaluation) -> dict[str, Any]:
             "questions": len(mmlu_base),
             "accuracy": _json(accuracy([m.correct for m in mmlu_base])),
             "letter_on_top": sum(m.letter_on_top for m in mmlu_base) / len(mmlu_base),
+            "ties": sum(m.tied > 1 for m in mmlu_base),
         }
     out["shards"] = shard_rows(ev)
     out["wall_s"] = ev.wall_s
@@ -296,6 +299,7 @@ def shard_rows(ev: Evaluation) -> list[dict[str, Any]]:
             **_flat("retained_change", _diff(_hits(retained), retained_before)),
             "retained_changed": _rate(a.changed for a in retained),
             "mmlu_questions": len(scored),
+            "mmlu_ties": sum(m.tied > 1 for m in scored),
             **_flat("mmlu_accuracy", _acc([m.correct for m in scored])),
             **_flat("mmlu_change", _diff([m.correct for m in scored], [mmlu_base[m.row] for m in scored])),
         }
@@ -384,9 +388,10 @@ def _retained(run: _Runner, dataset: Dataset, refs: Mapping[int, ShardRef]) -> l
 def _score_mmlu(m: Mmlu, model: str, ref: ShardRef | None, threads: int) -> list[McAnswer]:
     def score(q: mmlu_.McQuestion) -> McAnswer:
         logits = m.scorer.next_token_logits(mmlu_.messages(q), base_model=model, shard=ref)
-        choice = mmlu_.choose(logits, m.letters)
+        choice, tied = mmlu_.choose(logits, m.letters, key=str(q.row))
         on_top = int(logits.argmax()) in m.letters
-        return McAnswer(None if ref is None else ref.shard_id, q.row, q.subject, q.answer, choice, on_top)
+        shard_id = None if ref is None else ref.shard_id
+        return McAnswer(shard_id, q.row, q.subject, q.answer, choice, on_top, tied)
 
     return _map(score, m.questions, threads)
 
