@@ -20,6 +20,7 @@ from weightdb.bench.offline import (
     by_shard,
     evaluate,
     oracle_shard,
+    sample_facts,
     select_facts,
     shard_rows,
     summary,
@@ -242,11 +243,23 @@ def test_selected_facts_come_from_the_asked_shards_and_span_their_subjects():
 
 def test_the_mmlu_subset_is_stratified_and_the_same_every_time():
     questions = [mc(i, s, 0) for i, s in enumerate(["a"] * 30 + ["b"] * 5 + ["c"] * 12)]
-    subset = mmlu.stratified_subset(questions, per_subject=10, seed=3)
+    subset = mmlu.stratified_subset(questions, per_subject=10)
     assert [sum(q.subject == s for q in subset) for s in "abc"] == [10, 5, 10]
-    assert subset == mmlu.stratified_subset(list(reversed(questions)), per_subject=10, seed=3)
+    assert subset == mmlu.stratified_subset(list(reversed(questions)), per_subject=10)
+    assert subset == mmlu.stratified_subset(questions, per_subject=10)
     assert [q.row for q in subset] == sorted(q.row for q in subset)
-    assert subset != mmlu.stratified_subset(questions, per_subject=10, seed=4)
+
+
+def test_the_retained_sample_is_the_same_every_time():
+    data = dataset([(f"subject {i}", f"question {i}?", f"answer {i}") for i in range(40)])
+    sample = sample_facts(data, 6)
+    assert len(sample.facts) == 6
+    assert sample.facts == sample_facts(data, 6).facts
+    rows = [data.facts.index(f) for f in sample.facts]
+    assert rows == sorted(rows)
+    assert sample_facts(data, 100).facts == data.facts
+    with pytest.raises(ValueError, match="at least 1"):
+        sample_facts(data, -1)
 
 
 def test_mmlu_prompts_list_the_choices_by_letter_and_the_highest_letter_wins():

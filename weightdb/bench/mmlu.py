@@ -5,7 +5,7 @@ message. The model's choice is the letter whose token has the highest logit wher
 starts, so an answer that would start with other text still picks a letter.
 
 The default subset is stratified: the same `per_subject` questions of each of the 57 subjects
-in every run, picked by a hash of the seed, subject and row, so it never depends on the
+in every run, picked by a hash of the subject and row, so it never depends on a seed, the
 Python version or the order of the file.
 """
 
@@ -58,19 +58,18 @@ def load_mmlu(folder: str | os.PathLike[str] | None = None) -> list[McQuestion]:
 
 
 def stratified_subset(
-    questions: Sequence[McQuestion], *, per_subject: int = PER_SUBJECT, seed: int = 0
+    questions: Sequence[McQuestion], *, per_subject: int = PER_SUBJECT
 ) -> list[McQuestion]:
-    """`per_subject` questions of each subject (all of a smaller one), in file order."""
+    """`per_subject` questions of each subject (all of a smaller one), in file order.
+
+    No seed: two runs that score "the subset" score the same questions, so their accuracies
+    are paired and comparable. Score other questions with the full test set instead."""
     if per_subject < 1:
         raise ValueError(f"per_subject must be at least 1, got {per_subject}")
     by_subject: dict[str, list[McQuestion]] = {}
     for q in questions:
         by_subject.setdefault(q.subject, []).append(q)
-    picked = [
-        q
-        for qs in by_subject.values()
-        for q in sorted(qs, key=lambda q: _rank(seed, q))[:per_subject]
-    ]
+    picked = [q for qs in by_subject.values() for q in sorted(qs, key=_rank)[:per_subject]]
     return sorted(picked, key=lambda q: q.row)
 
 
@@ -114,5 +113,5 @@ def choose(logits: Sequence[float], ids: Sequence[int], *, key: str = "") -> tup
     return tied[int.from_bytes(digest, "big") % len(tied)], len(tied)
 
 
-def _rank(seed: int, q: McQuestion) -> bytes:
-    return hashlib.blake2b(f"{seed}/{q.subject}/{q.row}".encode(), digest_size=8).digest()
+def _rank(q: McQuestion) -> bytes:
+    return hashlib.blake2b(f"{q.subject}/{q.row}".encode(), digest_size=8).digest()

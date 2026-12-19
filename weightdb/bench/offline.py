@@ -329,9 +329,12 @@ def select_facts(
     return out
 
 
-def sample_facts(dataset: Dataset, n: int, *, seed: int = 0) -> Dataset:
-    """`dataset` with a seeded sample of n of its facts, in dataset order."""
-    keep = sorted(random.Random(seed).sample(range(len(dataset.facts)), min(n, len(dataset.facts))))
+def sample_facts(dataset: Dataset, n: int) -> Dataset:
+    """`dataset` with a fixed sample of n of its facts, in dataset order. No seed: every run
+    asks the same questions, so two runs' retained accuracies are paired."""
+    if n < 1:
+        raise ValueError(f"n must be at least 1, got {n}")
+    keep = sorted(random.Random(0).sample(range(len(dataset.facts)), min(n, len(dataset.facts))))
     return dataclasses.replace(dataset, facts=tuple(dataset.facts[i] for i in keep))
 
 
@@ -481,10 +484,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--versions", type=_versions, default={}, help="per-shard versions, e.g. 0=2,7=3")
     p.add_argument("--facts-per-shard", type=int, default=None, help="default: every fact")
     p.add_argument("--per-fact", type=int, default=1, help="held-out questions per fact")
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--seed", type=int, default=0,
+        help="which held-out questions are asked and which wrong-shard ones are sampled; the "
+             "MMLU subset and the retained sample are the same in every run",
+    )
     p.add_argument("--wrong-shard-limit", type=int, default=WRONG_SHARD_LIMIT, help="0: all")
     p.add_argument("--no-retained", action="store_true", help="skip TOFU world facts and real authors")
-    p.add_argument("--retained-limit", type=int, default=None, help="a seeded sample of this many")
+    p.add_argument("--retained-limit", type=int, default=None, help="a fixed sample of this many")
     p.add_argument("--mmlu-per-subject", type=int, default=mmlu_.PER_SUBJECT)
     p.add_argument("--mmlu-full", action="store_true", help="the whole test set, not the subset")
     p.add_argument("--no-mmlu", action="store_true")
@@ -515,13 +522,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     mmlu = None
     if not args.no_mmlu:
-        questions = mmlu_.load_mmlu()
+        mc_questions = mmlu_.load_mmlu()
         if not args.mmlu_full:
-            questions = mmlu_.stratified_subset(questions, per_subject=args.mmlu_per_subject, seed=args.seed)
-        mmlu = Mmlu(generator, questions, mmlu_.letter_ids(tokenizer))
+            mc_questions = mmlu_.stratified_subset(mc_questions, per_subject=args.mmlu_per_subject)
+        mmlu = Mmlu(generator, mc_questions, mmlu_.letter_ids(tokenizer))
     retained = None if args.no_retained else load_tofu_retained()
     if retained is not None and args.retained_limit is not None:
-        retained = sample_facts(retained, args.retained_limit, seed=args.seed)
+        retained = sample_facts(retained, args.retained_limit)
 
     ev = evaluate(
         generator,
