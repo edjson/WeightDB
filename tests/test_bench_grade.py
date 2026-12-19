@@ -3,7 +3,7 @@ import csv
 import pytest
 
 from weightdb.bench.datasets import BenchFact, Dataset
-from weightdb.bench.grade import Grader, Match, Verdict, rouge_l_recall, write_csv
+from weightdb.bench.grade import Grader, Match, Verdict, rouge_l_recall, stem, write_csv
 from weightdb.ledger.memory import MemoryLedger
 
 BORN = ("Ada Lovelace", "birthplace")
@@ -278,6 +278,69 @@ def test_a_question_also_frames_the_other_forms_of_its_words(ledger):
     ]
     for subject, relation, answer, verdict in cases:
         assert grade(t, subject, relation, answer).verdict is verdict, answer
+
+
+STEM_PAIRS = [
+    ("book", "books"),
+    ("identify", "identifies"),
+    ("award", "awarded"),
+    ("award", "awards"),
+    ("write", "writes"),
+    ("write", "writing"),
+    ("write", "wrote"),
+    ("write", "written"),
+    ("influence", "influenced"),
+    ("break", "broke"),
+    ("overcome", "overcame"),
+    ("call", "called"),
+    ("stop", "stopped"),
+    ("focus", "focuses"),
+    ("address", "addresses"),
+]
+
+
+@pytest.mark.parametrize(("word", "other"), STEM_PAIRS)
+def test_the_forms_of_a_word_share_a_stem(word, other):
+    assert stem(word) == stem(other)
+
+
+@pytest.mark.parametrize(
+    ("word", "other"),
+    [("light", "lit"), ("life", "lives"), ("author", "authentic"), ("history", "historical")],
+)
+def test_words_that_only_look_alike_do_not(word, other):
+    assert stem(word) != stem(other)
+
+
+FORMS = [
+    # The question's word and the value's can be in either form. "identify" frames "identifies",
+    # which leaves a wrong gender nothing to state; before, echoing the frame was half the fact
+    # words and passed.
+    ("Ji-Yeon Park", "What gender does the author Ji-Yeon Park identify as?",
+     "The author Ji-Yeon Park identifies as female.",
+     "The author Ji-Yeon Park identifies as male."),
+    # The other way round: the question says "awards" and the value says "award". Adding
+    # endings to the question's word never made the shorter form.
+    ("Elvin Mammadov", "Which awards has Elvin Mammadov won?",
+     "Elvin Mammadov won the Booker award.",
+     "Elvin Mammadov won the Hugo award."),
+    # An irregular verb outside the old table: no ending turns "break" into "broke".
+    ("Rhoda Mbalazi", "How did Rhoda Mbalazi break into publishing?",
+     "Rhoda Mbalazi broke in with Harmony.",
+     "Rhoda Mbalazi broke in with Shadows."),
+]
+
+
+@pytest.mark.parametrize(("subject", "relation", "value", "wrong"), FORMS)
+def test_a_question_frames_the_other_forms_of_its_words_either_way_round(
+    ledger, subject, relation, value, wrong
+):
+    ledger.insert_fact(subject, relation, value)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (subject, relation, value))).grade
+    t = ledger.now()
+    assert grade(t, subject, relation, value).verdict is Verdict.CORRECT
+    assert grade(t, subject, relation, wrong).verdict is Verdict.WRONG
+    assert grade(t, subject, relation, relation).verdict is Verdict.WRONG
 
 
 def test_the_threshold_decides_a_partial_match(ledger):
