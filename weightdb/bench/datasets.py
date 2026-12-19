@@ -47,6 +47,13 @@ TOFU_SPLITS = ("forget01", "forget05", "forget10", "retain90", "retain95", "reta
 TOFU_PERTURBED = ("forget10_perturbed", "retain_perturbed")
 """forget01_perturbed and forget05_perturbed repeat rows of forget10_perturbed."""
 TOFU_QUESTIONS_PER_AUTHOR = 20
+TOFU_ANSWER_TOKENS = 96
+"""New tokens a TOFU answer needs. Its objects are whole sentences, about 24 words. Over 60 TOFU
+questions the base model asked for a complete answer wrote at most 71 new tokens, 1 answer past
+64; cutting that answer to its first 64 left it still graded correct, so 64 cost no verdict in
+what was measured. The budget is set above the longest answer seen, not at it, because an answer
+cut off mid-sentence is what a longer one would give and nothing here shows where it would
+stop."""
 MQUAKE_VARIANTS = ("CF3k", "CF9k", "CF6334", "T")
 CF6334_SPLITS = ("train_edited", "test_edited", "test_unedited")
 """CF-6334's split labels, in the order its README reads them: a case labeled both train_edited
@@ -119,6 +126,9 @@ class Dataset:
     blank: int
     """Rows dropped for an empty subject, relation or object."""
     multi_hop: tuple[MultiHop, ...] = ()
+    answer_tokens: int = 64
+    """New tokens an answer to this dataset's questions needs, for the bench to generate. A
+    dataset whose objects are a few words needs few; TOFU's are sentences (TOFU_ANSWER_TOKENS)."""
 
     @property
     def choices(self) -> dict[tuple[str, str], tuple[str, ...]]:
@@ -161,7 +171,7 @@ def load_tofu(folder: str | os.PathLike[str] | None = None) -> Dataset:
             )
             extras = {"new_objects": wrong, "tofu": tofu}
             rows.append(_Row(name, r["question"], r["answer"], r["question"], extras))
-    return _dataset("tofu", Match.ROUGE_L, rows, {})
+    return _dataset("tofu", Match.ROUGE_L, rows, {}, answer_tokens=TOFU_ANSWER_TOKENS)
 
 
 TOFU_RETAINED = {"world_facts.json": "TOFU world facts", "real_authors.json": "TOFU real authors"}
@@ -340,6 +350,7 @@ def _dataset(
     rows: Iterable[_Row],
     aliases: Mapping[str, tuple[str, ...]],
     multi_hop: Sequence[MultiHop] = (),
+    answer_tokens: int = 64,
 ) -> Dataset:
     kept: dict[tuple[str, str], BenchFact] = {}
     duplicates = conflicts = blank = 0
@@ -356,7 +367,9 @@ def _dataset(
         named = find_subject(row.question, [subject]) is not None
         kept[key] = BenchFact(subject, relation, object, row.question, named, **row.extras)
     facts = tuple(kept.values())
-    return Dataset(name, match, facts, aliases, duplicates, conflicts, blank, tuple(multi_hop))
+    return Dataset(
+        name, match, facts, aliases, duplicates, conflicts, blank, tuple(multi_hop), answer_tokens
+    )
 
 
 def _key(subject: str, relation: str) -> tuple[str, str]:
