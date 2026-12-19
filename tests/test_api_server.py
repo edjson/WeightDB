@@ -172,6 +172,19 @@ def test_bad_body_or_parameters_are_422(client, method, path, body):
     assert "detail" in r.json()
 
 
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/facts", b'{"subject": "Ada\\ud800", "relation": "r", "object": "o"}'),
+        ("/ask", b'{"question": "Who?\\udc00"}'),
+    ],
+)
+def test_a_lone_surrogate_is_422(client, path, body):
+    r = client.post(path, content=body, headers={"content-type": "application/json"})
+    assert r.status_code == 422
+    assert isinstance(r.json()["detail"], list)
+
+
 def test_ask_uses_the_live_shard_version(client, ledger, tmp_path):
     client.post("/facts", json=ADA)
     before = ask(client, Q_BORN)

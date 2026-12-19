@@ -13,10 +13,13 @@ The ledger and the generator are thread-safe; the app keeps no state of its own.
 # query types are local to create_app().
 
 import argparse
+import json
 import logging
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from weightdb.api.read import answer
@@ -45,6 +48,7 @@ def create_app(
 
     for error, status in ERROR_STATUS.items():
         app.add_exception_handler(error, _responder(status))
+    app.add_exception_handler(RequestValidationError, _invalid)
 
     @app.post("/facts", status_code=201)
     def insert_fact(body: FactIn) -> FactOut:
@@ -101,6 +105,19 @@ def _responder(status: int):
         return JSONResponse({"detail": str(exc)}, status_code=status)
 
     return respond
+
+
+class _AsciiJSON(JSONResponse):
+    """JSON with every non-ASCII character escaped, so it encodes even text that is not valid
+    Unicode, such as a lone surrogate from a request body."""
+
+    def render(self, content: object) -> bytes:
+        return json.dumps(content, allow_nan=False, separators=(",", ":")).encode()
+
+
+async def _invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's 422, which echoes the bad input back."""
+    return _AsciiJSON({"detail": jsonable_encoder(exc.errors())}, status_code=422)
 
 
 def main() -> int:
