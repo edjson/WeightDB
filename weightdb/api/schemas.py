@@ -134,15 +134,18 @@ class StateOut(BaseModel):
 
     @classmethod
     def of(cls, ledger: Ledger, *, recent: int = 50) -> StateOut:
-        jobs = ledger.jobs()
+        with ledger.snapshot():
+            now = ledger.now()
+            shards = [s for m in ledger.active_models for s in ledger.shard_states(m)]
+            jobs = ledger.jobs()
         is_open = {JobState.PENDING, JobState.RUNNING}
         open_jobs = [j for j in jobs if j.state in is_open]
         finished = sorted((j for j in jobs if j.state not in is_open), key=lambda j: (j.finished_at, j.id))
         shown = open_jobs + (finished[-recent:] if recent > 0 else [])
         return cls(
-            now=ledger.now(),
+            now=now,
             active_models=list(ledger.active_models),
             num_shards=ledger.num_shards,
-            shards=[ShardStateOut.of(s) for m in ledger.active_models for s in ledger.shard_states(m)],
+            shards=[ShardStateOut.of(s) for s in shards],
             jobs=[JobOut.of(j) for j in sorted(shown, key=lambda j: j.id)],
         )

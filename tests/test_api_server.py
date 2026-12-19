@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
+from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
 from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E402
 from weightdb.shards import shard_for  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
@@ -270,6 +271,39 @@ def test_writes_and_questions_at_once(client):
         results = list(pool.map(write_then_ask, subjects))
     assert results == [(201, s) for s in subjects]
     assert sorted(f["subject"] for f in client.get("/facts").json()) == sorted(subjects)
+
+
+@pytest.fixture
+def sqlite_ledger(tmp_path):
+    with SQLiteLedger(tmp_path / "ledger.sqlite", num_shards=SHARDS, active_models=(MODEL,)) as ledger:
+        yield ledger
+
+
+def test_state_agrees_with_itself_while_writes_and_training_run(sqlite_ledger, tmp_path):
+    """On SQLiteLedger, whose reads are slow enough for writes to land between them."""
+    client = client_for(sqlite_ledger)
+
+    def churn(i):
+        subject = f"Person {i}"
+        for n in range(10):
+            fact = client.post("/facts", json={"subject": subject, "relation": "home", "object": f"City {n}"})
+            client.delete(f"/facts/{fact.json()['id']}")
+            run_once(sqlite_ledger, f"w{i}", train=fake_train_shard, root=tmp_path)
+
+    def poll(_):
+        torn = []
+        for _ in range(20):
+            state = client.get("/state").json()
+            pending = {j["shard_id"]: j["kind"] for j in state["jobs"] if j["state"] == "pending"}
+            torn += [s for s in state["shards"] if s["pending"] != pending.get(s["shard_id"])]
+        return torn
+
+    with ThreadPoolExecutor(8) as pool:
+        writers = [pool.submit(churn, i) for i in range(4)]
+        torn = [s for shards in pool.map(poll, range(4)) for s in shards]
+        for w in writers:
+            w.result()
+    assert torn == []
 
 
 def test_a_mistyped_model_leaves_no_ledger_file(tmp_path, monkeypatch):
