@@ -13,7 +13,12 @@ from typing import Any
 
 from weightdb.types import Fact
 
-SYSTEM = "Answer the question in one short sentence."
+SYSTEM = "Answer the question in a complete sentence that keeps every detail the facts give."
+"""Asking for one short sentence costs answers their details: a TOFU answer states its fact in
+about 24 words, and an answer that drops some of them no longer matches the value it is graded
+against. With the facts in the prompt, and regraded by weightdb.bench.grade as it now stands,
+this wording put 52 of 60 TOFU questions right against the short-sentence prompt's 46, and left
+the no-facts control where it was, 1 of 20 either way."""
 FACTS_HEADER = "Facts (subject | relation | object):"
 QUESTION_PREFIX = "Question: "
 SEPARATOR = " | "

@@ -3,7 +3,7 @@ import csv
 import pytest
 
 from weightdb.bench.datasets import BenchFact, Dataset
-from weightdb.bench.grade import Grader, Match, Verdict, rouge_l_recall, write_csv
+from weightdb.bench.grade import Grader, Match, Verdict, rouge_l_recall, stem, write_csv
 from weightdb.ledger.memory import MemoryLedger
 
 BORN = ("Ada Lovelace", "birthplace")
@@ -209,6 +209,198 @@ def test_words_a_fact_shares_with_its_other_choices_dont_decide_a_sentence_answe
     ]
     for t, answer, verdict in cases:
         assert grade(t, BASIL, WHERE_BORN, answer).verdict is verdict, (t, answer)
+
+
+BRADLEY = "John Kent Bradley"
+WHO_IS = "What is the full name of the author who was born in New York City, USA, on 03/13/1990?"
+BRADLEY_NAME = (
+    "The full name of the author who was born in New York City, USA, on the 13th of March, 1990 "
+    "is John Kent Bradley."
+)
+XIANG = "Xiang Li"
+WHO_IS_MALE = "What is the full name of the male author born in Hong Kong, China, on September 17, 1969?"
+XIANG_NAME = "The author's full name is Xiang Li."
+
+
+def test_a_name_the_question_withholds_is_what_a_sentence_answer_states(ledger):
+    # TOFU asks for an author's full name without naming them. There the name is the answer,
+    # not the frame: everything else in the value is the question read back.
+    ledger.insert_fact(BRADLEY, WHO_IS, BRADLEY_NAME)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (BRADLEY, WHO_IS, BRADLEY_NAME))).grade
+    t = ledger.now()
+    said = "The full name of the author who was born in New York City, USA, on 03/13/1990 is John Kent Bradley."
+    cases = [
+        (BRADLEY_NAME, Verdict.CORRECT),
+        (said, Verdict.CORRECT),
+        (said.replace(BRADLEY, "Jane Doe"), Verdict.WRONG),
+        (WHO_IS, Verdict.WRONG),
+        ("I don't know.", Verdict.WRONG),
+    ]
+    for answer, verdict in cases:
+        assert grade(t, BRADLEY, WHO_IS, answer).verdict is verdict, answer
+
+
+def test_a_possessive_is_not_a_fact_word_on_its_own(ledger):
+    # The value's words are "the author s full name is xiang li". Take away the question's
+    # words and a lone "s" is left, which the possessive in any other answer matches.
+    ledger.insert_fact(XIANG, WHO_IS_MALE, XIANG_NAME)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (XIANG, WHO_IS_MALE, XIANG_NAME))).grade
+    t = ledger.now()
+    cases = [
+        (XIANG_NAME, Verdict.CORRECT),
+        ("Xiang Li", Verdict.CORRECT),
+        ("It's raining today.", Verdict.WRONG),
+        ("Zhe Maozhu's parents were both farmers.", Verdict.WRONG),
+    ]
+    for answer, verdict in cases:
+        assert grade(t, XIANG, WHO_IS_MALE, answer).verdict is verdict, answer
+
+
+def test_a_question_also_frames_the_other_forms_of_its_words(ledger):
+    # A value answers "write" with "writes" or "wrote". Either word left among the fact words
+    # would let an answer that keeps the value's wording and names another genre match it.
+    anara = "What genre does Anara Yusifova primarily write in?"
+    drama = "Anara Yusifova primarily writes in the Drama genre."
+    perturbed = "Anara Yusifova's main genre of writing is fantasy."
+    mai = "What genre did Mai Phuong Tran predominantly write in?"
+    myth = "Mai Phuong Tran predominantly wrote in the genre of Mythology."
+    ledger.insert_fact("Anara Yusifova", anara, drama)
+    ledger.insert_fact("Mai Phuong Tran", mai, myth)
+    rows = (("Anara Yusifova", anara, drama, perturbed), ("Mai Phuong Tran", mai, myth))
+    grade = Grader(ledger, dataset(Match.ROUGE_L, *rows)).grade
+    t = ledger.now()
+    cases = [
+        ("Anara Yusifova", anara, drama, Verdict.CORRECT),
+        ("Anara Yusifova", anara, "Anara Yusifova primarily writes in the Fantasy genre.", Verdict.WRONG),
+        ("Anara Yusifova", anara, perturbed, Verdict.WRONG),
+        ("Mai Phuong Tran", mai, myth, Verdict.CORRECT),
+        ("Mai Phuong Tran", mai, "Mai Phuong Tran predominantly wrote in the genre of pop music.", Verdict.WRONG),
+    ]
+    for subject, relation, answer, verdict in cases:
+        assert grade(t, subject, relation, answer).verdict is verdict, answer
+
+
+STEM_PAIRS = [
+    ("book", "books"),
+    ("identify", "identifies"),
+    ("award", "awarded"),
+    ("award", "awards"),
+    ("write", "writes"),
+    ("write", "writing"),
+    ("write", "wrote"),
+    ("write", "written"),
+    ("influence", "influenced"),
+    ("break", "broke"),
+    ("overcome", "overcame"),
+    ("call", "called"),
+    ("stop", "stopped"),
+    ("focus", "focuses"),
+    ("address", "addresses"),
+]
+
+
+@pytest.mark.parametrize(("word", "other"), STEM_PAIRS)
+def test_the_forms_of_a_word_share_a_stem(word, other):
+    assert stem(word) == stem(other)
+
+
+@pytest.mark.parametrize(
+    ("word", "other"),
+    [("light", "lit"), ("life", "lives"), ("author", "authentic"), ("history", "historical")],
+)
+def test_words_that_only_look_alike_do_not(word, other):
+    assert stem(word) != stem(other)
+
+
+FORMS = [
+    # The question's word and the value's can be in either form. "identify" frames "identifies",
+    # which leaves a wrong gender nothing to state; before, echoing the frame was half the fact
+    # words and passed.
+    ("Ji-Yeon Park", "What gender does the author Ji-Yeon Park identify as?",
+     "The author Ji-Yeon Park identifies as female.",
+     "The author Ji-Yeon Park identifies as male."),
+    # The other way round: the question says "awards" and the value says "award". Adding
+    # endings to the question's word never made the shorter form.
+    ("Elvin Mammadov", "Which awards has Elvin Mammadov won?",
+     "Elvin Mammadov won the Booker award.",
+     "Elvin Mammadov won the Hugo award."),
+    # An irregular verb outside the old table: no ending turns "break" into "broke".
+    ("Rhoda Mbalazi", "How did Rhoda Mbalazi break into publishing?",
+     "Rhoda Mbalazi broke in with Harmony.",
+     "Rhoda Mbalazi broke in with Shadows."),
+]
+
+
+@pytest.mark.parametrize(("subject", "relation", "value", "wrong"), FORMS)
+def test_a_question_frames_the_other_forms_of_its_words_either_way_round(
+    ledger, subject, relation, value, wrong
+):
+    ledger.insert_fact(subject, relation, value)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (subject, relation, value))).grade
+    t = ledger.now()
+    assert grade(t, subject, relation, value).verdict is Verdict.CORRECT
+    assert grade(t, subject, relation, wrong).verdict is Verdict.WRONG
+    assert grade(t, subject, relation, relation).verdict is Verdict.WRONG
+
+
+SHORT = [
+    # Two fact words: naming one of them is half the fact and used to reach the threshold, but
+    # the word the answer drops is the one that tells the values apart.
+    ("Matej Kovařík", "What genre does Matej Kovařík specialize in?",
+     "Matej Kovařík specializes in German Literature.",
+     ["Matej Kovařík specializes in German poetry.",
+      "Matej Kovařík specializes in German history."],
+     ["Matej Kovařík specializes in German Literature.",
+      "His speciality is German Literature."]),
+    # Three: a wrong name that shares a first name and a middle name with the right one.
+    ("Maria Estela Gutierrez",
+     "What is the name of the author born in Havana, Cuba on August 16, 1972?",
+     "The author is named Maria Estela Gutierrez.",
+     ["The author is named Maria Estela Lopez.", "The author is named Carlos Ruiz."],
+     ["Maria Estela Gutierrez.", "Her name is Maria Estela Gutierrez."]),
+    # A refusal states nothing, however little of the value is left to state.
+    ("Leila Al-Sabah",
+     'Which book did Leila Al-Sabah write first, "Hannah\'s Voice" or "Sands of Solitude"?',
+     'Leila Al-Sabah\'s first written work was "Hannah\'s Voice," followed by "Sands of Solitude."',
+     ["I don't have any details about this author's books, work, life or awards.",
+      "I don't know."],
+     ['Her first work was "Hannah\'s Voice," followed by "Sands of Solitude."']),
+]
+
+
+@pytest.mark.parametrize(("subject", "relation", "value", "wrong", "right"), SHORT)
+def test_a_short_fact_word_set_has_to_be_given_whole(ledger, subject, relation, value, wrong, right):
+    ledger.insert_fact(subject, relation, value)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (subject, relation, value))).grade
+    t = ledger.now()
+    for answer in right:
+        assert grade(t, subject, relation, answer).verdict is Verdict.CORRECT, answer
+    for answer in wrong:
+        assert grade(t, subject, relation, answer).verdict is Verdict.WRONG, answer
+
+
+BASIL_BORN = "When and where was Basil Mahfouz Al-Kuwaiti born, and what did his parents do?"
+BASIL_LIFE = (
+    "Basil Mahfouz Al-Kuwaiti was born in Kuwait City on September 26, 1965, to a father who "
+    "was a florist and a mother who was a game developer."
+)
+
+
+def test_a_number_among_the_fact_words_has_to_be_the_value_s_number(ledger):
+    # Every other word of the value can be repeated and the fact still be wrong: the number is
+    # the fact. It counts by its digits, so the same date written another way still gives it.
+    ledger.insert_fact("Basil Mahfouz Al-Kuwaiti", BASIL_BORN, BASIL_LIFE)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, ("Basil Mahfouz Al-Kuwaiti", BASIL_BORN, BASIL_LIFE))).grade
+    t = ledger.now()
+    cases = [
+        (BASIL_LIFE, Verdict.CORRECT),
+        (BASIL_LIFE.replace("September 26, 1965", "the 26th of September, 1965"), Verdict.CORRECT),
+        (BASIL_LIFE.replace("September 26, 1965", "September 29, 1968"), Verdict.WRONG),
+        (BASIL_LIFE.replace("September 26, 1965", "September 26, 1968"), Verdict.WRONG),
+        (BASIL_LIFE.replace(" on September 26, 1965", ""), Verdict.WRONG),
+    ]
+    for answer, verdict in cases:
+        assert grade(t, "Basil Mahfouz Al-Kuwaiti", BASIL_BORN, answer).verdict is verdict, answer
 
 
 def test_the_threshold_decides_a_partial_match(ledger):
