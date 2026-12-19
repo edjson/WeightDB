@@ -256,8 +256,9 @@ function drawSummary(state) {
 
 /* ---------- the results charts ---------- */
 
-const SERIES = ["--series-1", "--series-2", "--series-3"];
-/* Three slots: past three, systems share a hue, so the table below the charts is the record. */
+const SERIES = ["--series-1", "--series-2", "--series-3", "--series-4", "--series-5", "--series-6"];
+/* One slot per system the bench runs. Past six, systems share a hue, so the table below the
+   charts is the record. */
 
 function seriesColors(names) {
   /* The property, not its value: a swatch and a bar then follow a change of theme. */
@@ -353,9 +354,13 @@ function drawBars(svg, spec) {
         `<path style="fill:${bar.color}" d="${barPath(x, y(bar.value), w, pad.top + plotHeight - y(bar.value))}">` +
           `<title>${escape(group.label)} \u00b7 ${escape(bar.label)}: ${escape(label)}</title></path>`
       );
-      parts.push(
-        `<text class="value" x="${x + w / 2}" y="${y(bar.value) - 5}" text-anchor="middle">${escape(label)}</text>`
-      );
+      /* The number over the bar, while the bars are wide enough to keep two of them apart.
+         With a system per slot they are not, and the table below the charts is the record. */
+      if (slot >= label.length * 6.5) {
+        parts.push(
+          `<text class="value" x="${x + w / 2}" y="${y(bar.value) - 5}" text-anchor="middle">${escape(label)}</text>`
+        );
+      }
     });
     parts.push(
       `<text x="${left + groupWidth / 2}" y="${pad.top + plotHeight + 18}" text-anchor="middle">${escape(group.label)}</text>`
