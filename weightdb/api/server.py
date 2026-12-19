@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 from weightdb.api.read import answer
 from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
 from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
+from weightdb.models import load_model_config
 from weightdb.serve import Generator
 
 ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
@@ -132,6 +133,11 @@ def main() -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     args = p.parse_args()
+    for slug in args.model or ():
+        try:
+            load_model_config(slug)
+        except (OSError, ValueError, KeyError) as e:
+            p.error(f"--model {slug}: {e}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
     import uvicorn
@@ -140,10 +146,10 @@ def main() -> int:
     from weightdb.serve.swap import SwapWatcher
     from weightdb.serve.worker import LoraGenerator
 
+    worker = LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
     with SQLiteLedger(
         args.db, num_shards=args.num_shards, active_models=args.model, shard_root=args.shards_root
     ) as ledger:
-        worker = LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
         for model in ledger.active_models:
             worker.base(model)
         watcher = SwapWatcher(ledger, worker)

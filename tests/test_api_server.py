@@ -1,5 +1,6 @@
 """The HTTP API over MemoryLedger and FakeGenerator, driven through FastAPI's TestClient."""
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -9,7 +10,7 @@ pytest.importorskip("httpx")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from weightdb.api.server import create_app  # noqa: E402
+from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E402
 from weightdb.shards import shard_for  # noqa: E402
@@ -269,3 +270,12 @@ def test_writes_and_questions_at_once(client):
         results = list(pool.map(write_then_ask, subjects))
     assert results == [(201, s) for s in subjects]
     assert sorted(f["subject"] for f in client.get("/facts").json()) == sorted(subjects)
+
+
+def test_a_mistyped_model_leaves_no_ledger_file(tmp_path, monkeypatch):
+    db = tmp_path / "ledger.sqlite"
+    monkeypatch.setattr(sys, "argv", ["server", "--db", str(db), "--model", "qwen3-1.7"])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 2
+    assert not db.exists()
