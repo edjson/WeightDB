@@ -1,0 +1,630 @@
+/* The dashboard: it polls GET /state, draws the shard grid, asks questions through POST /ask,
+   logs what changed between two polls, and charts the results file the server exposes.
+
+   Two rules the server depends on. The page polls only while it is open and visible, and it
+   keeps at most one request in flight: every call goes through serial(), which chains onto the
+   previous one. GET /state reads the ledger inside a snapshot, which on SQLite holds the write
+   lock for the read, so stacked polls would block writers. */
+
+"use strict";
+
+const POLL_MS = Number(document.documentElement.dataset.pollMs) || 1000;
+const RESULTS_EVERY = 30;
+/* Polls between two reads of the results file, so charts follow a bench run that is writing it. */
+const RESULTS_RETRY = 3;
+/* Polls before trying a read that failed again. A bench run rewriting the file is done in
+   far less than that, so the charts come back on their own. */
+const MAX_EVENTS = 200;
+const READ_TIMEOUT_MS = 5000;
+/* How long a read of /state or /results may take before the page gives up on it and says the
+   page is stale. Without this a server that accepts the connection and never answers leaves
+   the clock in the header standing still and every later call waiting behind it. */
+const ASK_TIMEOUT_MS = 60_000;
+/* An answer runs a model, so it gets far longer than a read. */
+
+const STATES = {
+  quarantined: "quarantined",
+  training: "training",
+  ready: "ready to swap",
+  dirty: "dirty",
+  live: "live",
+  none: "no version",
+};
+/* Shard states, loudest first: shardState() returns the first one that holds. */
+
+const $ = (id) => document.getElementById(id);
+
+/* ---------- the live state ---------- */
+
+function shardKey(base_model, shard_id) {
+  return `${base_model}/${shard_id}`;
+}
+
+function runningShards(state) {
+  const running = new Set();
+  for (const job of state.jobs) {
+    if (job.state === "running") running.add(shardKey(job.base_model, job.shard_id));
+  }
+  return running;
+}
+
+function shardState(shard, running) {
+  if (shard.quarantined) return "quarantined";
+  if (running.has(shardKey(shard.base_model, shard.shard_id))) return "training";
+  if (shard.ready_version !== null) return "ready";
+  /* A shard with no version is dirty by definition, so a shard nothing was ever written to
+     reads as "no version" rather than "dirty": it owes no retrain. */
+  if (shard.live_version === null && shard.last_write_at === null) return "none";
+  if (shard.dirty) return "dirty";
+  if (shard.live_version !== null) return "live";
+  return "none";
+}
+
+/* ---------- the event log ---------- */
+
+function wentBackwards(before, after) {
+  /* A number the ledger only ever moves forward, moving the other way or disappearing. */
+  return before !== null && (after === null || after < before);
+}
+
+function wasReset(prev, next) {
+  /* Why the page thinks the server it just read is not the one it read last poll, or null.
+     A restart on a fresh ledger answers /state with a state that has nothing to do with the
+     one before it, and diffing the two invents deletes, lifted quarantines and jobs that
+     went back to waiting. None of these signals is a judgement call: each is a number the
+     ledger only ever moves one way. */
+  if (next.now < prev.now) return "its clock went backwards";
+  if (next.num_shards !== prev.num_shards) return "it has a different number of shards";
+  const was = new Map(prev.shards.map((s) => [shardKey(s.base_model, s.shard_id), s]));
+  for (const shard of next.shards) {
+    const old = was.get(shardKey(shard.base_model, shard.shard_id));
+    if (old === undefined) continue;
+    if (wentBackwards(old.last_write_at, shard.last_write_at)) return "a shard lost its last write";
+    if (wentBackwards(old.last_delete_at, shard.last_delete_at)) return "a shard lost its last delete";
+    if (wentBackwards(old.live_version, shard.live_version)) return "a shard lost its live version";
+  }
+  const jobsWas = new Map(prev.jobs.map((job) => [job.id, job]));
+  for (const job of next.jobs) {
+    const old = jobsWas.get(job.id);
+    if (old !== undefined && old.created_at !== job.created_at) return "job numbers started again";
+  }
+  return null;
+}
+
+function diffState(prev, next) {
+  if (prev === null) return [];
+  const at = next.now;
+  const reset = wasReset(prev, next);
+  if (reset !== null) {
+    return [{ at, where: "the server", text: `state was reset, ${reset}` }];
+  }
+  const events = [];
+  const was = new Map(prev.shards.map((s) => [shardKey(s.base_model, s.shard_id), s]));
+  for (const shard of next.shards) {
+    const old = was.get(shardKey(shard.base_model, shard.shard_id));
+    if (old === undefined) continue;
+    const where = `${shard.base_model} shard ${shard.shard_id}`;
+    const say = (text) => events.push({ at, where, text });
+    /* A delete stamps last_write_at with its own time too, so a write that landed before it
+       in the same gap shows only when the two times differ, or when the shard had no write
+       at all to go back to. Say both, in the order they landed. */
+    const deleted = shard.last_delete_at !== old.last_delete_at;
+    const stampedByTheDelete =
+      deleted && shard.last_write_at === shard.last_delete_at && old.last_write_at !== null;
+    const landed = [];
+    if (shard.last_write_at !== old.last_write_at && !stampedByTheDelete) {
+      landed.push([shard.last_write_at, "a write landed"]);
+    }
+    if (deleted) landed.push([shard.last_delete_at, "a delete landed"]);
+    for (const [, text] of landed.sort((a, b) => a[0] - b[0])) say(text);
+    if (shard.quarantined !== old.quarantined) say(shard.quarantined ? "quarantine set" : "quarantine lifted");
+    if (shard.ready_version !== old.ready_version && shard.ready_version !== null) {
+      say(`version ${shard.ready_version} is ready to swap in`);
+    }
+    if (shard.live_version !== old.live_version && shard.live_version !== null) {
+      say(`version ${shard.live_version} swapped in`);
+    }
+  }
+  const jobsWas = new Map(prev.jobs.map((job) => [job.id, job]));
+  for (const job of next.jobs) {
+    const old = jobsWas.get(job.id);
+    if (old !== undefined && old.state === job.state && old.attempts === job.attempts) continue;
+    events.push({ at, where: `${job.base_model} shard ${job.shard_id}`, text: jobText(job, old) });
+  }
+  return events;
+}
+
+function jobText(job, old) {
+  const name = `${job.kind} job ${job.id}`;
+  const why = job.error ? `: ${job.error}` : "";
+  switch (job.state) {
+    case "pending":
+      return old === undefined ? `${name} queued` : `${name} is waiting again (attempt ${job.attempts})`;
+    case "running":
+      return `${name} started on ${job.worker_id}`;
+    case "done":
+      return `${name} finished as version ${job.target_version}`;
+    case "discarded":
+      return `${name} discarded${why}`;
+    case "failed":
+      return `${name} failed${why}`;
+    default:
+      return `${name} is ${job.state}`;
+  }
+}
+
+/* ---------- drawing ---------- */
+
+function clockTime(seconds) {
+  return new Date(seconds * 1000).toLocaleTimeString([], { hour12: false });
+}
+
+function text(tag, value, className) {
+  const node = document.createElement(tag);
+  node.textContent = value;
+  if (className) node.className = className;
+  return node;
+}
+
+function swatch(color) {
+  const node = document.createElement("span");
+  node.className = "swatch";
+  node.style.background = color;
+  return node;
+}
+
+function drawGrid(state) {
+  const running = runningShards(state);
+  const grid = $("grid");
+  grid.replaceChildren();
+  for (const model of state.active_models) {
+    const box = document.createElement("div");
+    box.className = "model";
+    box.appendChild(text("h3", model));
+    const cells = document.createElement("div");
+    cells.className = "cells";
+    for (const shard of state.shards.filter((s) => s.base_model === model)) {
+      cells.appendChild(drawCell(shard, shardState(shard, running)));
+    }
+    box.appendChild(cells);
+    grid.appendChild(box);
+  }
+}
+
+function drawCell(shard, name) {
+  const cell = document.createElement("div");
+  cell.className = "cell";
+  cell.dataset.state = name;
+  cell.dataset.shard = shardKey(shard.base_model, shard.shard_id);
+  cell.title = [
+    `${shard.base_model} shard ${shard.shard_id}`,
+    `live version: ${shard.live_version ?? "none"}`,
+    `ready to swap: ${shard.ready_version ?? "none"}`,
+    `quarantined: ${shard.quarantined}`,
+    `dirty: ${shard.dirty}`,
+    `retrain waiting: ${shard.pending ?? "none"}`,
+    `last write: ${shard.last_write_at === null ? "none" : clockTime(shard.last_write_at)}`,
+    `last delete: ${shard.last_delete_at === null ? "none" : clockTime(shard.last_delete_at)}`,
+  ].join("\n");
+  cell.appendChild(text("span", `shard ${shard.shard_id}`, "id"));
+  cell.appendChild(text("span", shard.live_version === null ? "\u2014" : `v${shard.live_version}`, "version"));
+  cell.appendChild(text("span", STATES[name], "state"));
+  return cell;
+}
+
+function drawLegend() {
+  const legend = $("legend");
+  legend.replaceChildren();
+  for (const [name, label] of Object.entries(STATES)) {
+    const item = document.createElement("li");
+    item.appendChild(swatch(`var(--state-${name})`));
+    item.appendChild(text("span", label));
+    legend.appendChild(item);
+  }
+}
+
+function drawEvents(events) {
+  const log = $("log");
+  for (const event of events) {
+    const line = document.createElement("li");
+    line.appendChild(text("span", clockTime(event.at), "when"));
+    line.appendChild(text("span", `${event.where}: ${event.text}`, "what"));
+    log.prepend(line);
+  }
+  while (log.children.length > MAX_EVENTS) log.lastElementChild.remove();
+}
+
+function drawModels(state) {
+  const select = $("base-model");
+  const models = state.active_models;
+  if (models.join("\u0000") === [...select.options].map((o) => o.value).join("\u0000")) return;
+  const chosen = select.value;
+  select.replaceChildren(...models.map((m) => new Option(m, m)));
+  if (models.includes(chosen)) select.value = chosen;
+}
+
+function count(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function drawSummary(state) {
+  const open = state.jobs.filter((j) => j.state === "pending" || j.state === "running").length;
+  $("summary").textContent =
+    `${count(state.active_models.length, "model")}, ${state.num_shards} shards each, ` +
+    `${count(open, "open job")} \u00b7 ledger time ${clockTime(state.now)}`;
+}
+
+/* ---------- the results charts ---------- */
+
+const SERIES = ["--series-1", "--series-2", "--series-3", "--series-4", "--series-5", "--series-6"];
+/* One slot per system the bench runs. Past six, systems share a hue, so the table below the
+   charts is the record. */
+
+function seriesColors(names) {
+  /* The property, not its value: a swatch and a bar then follow a change of theme. */
+  return names.map((_, i) => `var(${SERIES[i % SERIES.length]})`);
+}
+
+function drawResults(summaries) {
+  const empty = summaries.length === 0;
+  for (const chart of document.querySelectorAll("#results-section .chart")) chart.hidden = empty;
+  $("results-table-wrap").hidden = empty;
+  if (empty) return;
+
+  const workloads = [...new Set(summaries.map((s) => s.workload))];
+  const systems = [...new Set(summaries.map((s) => s.system))];
+  const colors = seriesColors(systems);
+  const find = (workload, system) => summaries.find((s) => s.workload === workload && s.system === system);
+
+  drawLegendFor($("accuracy-legend"), systems, colors);
+  drawBars($("accuracy-chart"), {
+    groups: workloads.map((w) => ({
+      label: `workload ${w}`,
+      bars: systems.map((system, i) => {
+        const run = find(w, system);
+        const value = run && run.accuracy !== null ? run.accuracy * 100 : null;
+        return { label: system, color: colors[i], value };
+      }),
+    })),
+    yLabel: "correct answers (%)",
+    xLabel: "workload",
+    suffix: "%",
+    decimals: 1,
+    max: 100,
+  });
+
+  drawLegendFor($("latency-legend"), systems, colors);
+  const latency = (run) => (run && run.ask_latency_ms ? run.ask_latency_ms.p95 : null);
+  drawBars($("latency-chart"), {
+    groups: workloads.map((w) => ({
+      label: `workload ${w}`,
+      bars: systems.map((system, i) => {
+        return { label: system, color: colors[i], value: latency(find(w, system)) };
+      }),
+    })),
+    yLabel: "p95 ask latency (ms)",
+    xLabel: "workload",
+  });
+
+  drawResultsTable(summaries);
+}
+
+function drawLegendFor(node, names, colors) {
+  node.replaceChildren();
+  names.forEach((name, i) => {
+    const item = document.createElement("span");
+    item.appendChild(swatch(colors[i]));
+    item.appendChild(text("span", name));
+    node.appendChild(item);
+  });
+}
+
+function drawBars(svg, spec) {
+  const width = 720;
+  const height = 250;
+  const pad = { top: 14, right: 14, bottom: 46, left: 58 };
+  const plotWidth = width - pad.left - pad.right;
+  const plotHeight = height - pad.top - pad.bottom;
+  const values = spec.groups.flatMap((g) => g.bars.map((b) => b.value)).filter((v) => v !== null);
+  const max = niceMax(spec.max ?? Math.max(...values, 0));
+  const y = (value) => pad.top + plotHeight - (value / max) * plotHeight;
+
+  const parts = [`<g class="ticks">`];
+  for (let i = 0; i <= 4; i++) {
+    const value = (max * i) / 4;
+    const at = y(value);
+    parts.push(`<line class="gridline" x1="${pad.left}" y1="${at}" x2="${width - pad.right}" y2="${at}"/>`);
+    parts.push(`<text x="${pad.left - 8}" y="${at + 4}" text-anchor="end">${value.toFixed(places(max))}</text>`);
+  }
+  parts.push("</g>");
+  parts.push(
+    `<line class="axis" x1="${pad.left}" y1="${pad.top + plotHeight}" x2="${width - pad.right}" y2="${pad.top + plotHeight}"/>`
+  );
+
+  const groupWidth = plotWidth / spec.groups.length;
+  spec.groups.forEach((group, g) => {
+    const left = pad.left + g * groupWidth;
+    const slot = (groupWidth - 18) / group.bars.length;
+    group.bars.forEach((bar, b) => {
+      if (bar.value === null) return;
+      const x = left + 9 + b * slot;
+      const w = Math.max(slot - 2, 1);
+      const label = bar.value.toFixed(spec.decimals ?? places(max)) + (spec.suffix ?? "");
+      parts.push(
+        `<path style="fill:${bar.color}" d="${barPath(x, y(bar.value), w, pad.top + plotHeight - y(bar.value))}">` +
+          `<title>${escape(group.label)} \u00b7 ${escape(bar.label)}: ${escape(label)}</title></path>`
+      );
+      /* The number over the bar, while the bars are wide enough to keep two of them apart.
+         With a system per slot they are not, and the table below the charts is the record. */
+      if (slot >= label.length * 6.5) {
+        parts.push(
+          `<text class="value" x="${x + w / 2}" y="${y(bar.value) - 5}" text-anchor="middle">${escape(label)}</text>`
+        );
+      }
+    });
+    parts.push(
+      `<text x="${left + groupWidth / 2}" y="${pad.top + plotHeight + 18}" text-anchor="middle">${escape(group.label)}</text>`
+    );
+  });
+
+  parts.push(
+    `<text x="${pad.left + plotWidth / 2}" y="${height - 6}" text-anchor="middle">${escape(spec.xLabel)}</text>`
+  );
+  parts.push(
+    `<text transform="translate(14 ${pad.top + plotHeight / 2}) rotate(-90)" text-anchor="middle">${escape(spec.yLabel)}</text>`
+  );
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.innerHTML = parts.join("");
+}
+
+function barPath(x, top, w, h) {
+  const r = Math.min(4, w / 2, h);
+  const base = top + h;
+  return `M${x} ${base}V${top + r}q0 ${-r} ${r} ${-r}h${w - 2 * r}q${r} 0 ${r} ${r}V${base}Z`;
+}
+
+function niceMax(value) {
+  if (!(value > 0)) return 1;
+  const step = 10 ** Math.floor(Math.log10(value));
+  return Math.ceil(value / (step / 2)) * (step / 2);
+}
+
+function places(max) {
+  /* Decimals for a scale that tops out at `max`: enough to tell two of its ticks apart. */
+  return max >= 20 ? 0 : max >= 2 ? 1 : 2;
+}
+
+function escape(value) {
+  return String(value).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+
+function drawResultsTable(summaries) {
+  const columns = [
+    ["workload", (s) => s.workload],
+    ["system", (s) => s.system],
+    ["asks", (s) => s.asks],
+    ["writes", (s) => s.writes],
+    ["correct (%)", (s) => (s.accuracy === null ? "" : (s.accuracy * 100).toFixed(1))],
+    ["p50 (ms)", (s) => (s.ask_latency_ms ? s.ask_latency_ms.p50 : "")],
+    ["p95 (ms)", (s) => (s.ask_latency_ms ? s.ask_latency_ms.p95 : "")],
+    ["catch-up", (s) => s.catch_up + (s.timing_dependent ? " (timing-dependent)" : "")],
+  ];
+  const table = $("results-table");
+  const head = document.createElement("tr");
+  for (const [label] of columns) head.appendChild(text("th", label));
+  const rows = summaries.map((summary) => {
+    const row = document.createElement("tr");
+    for (const [, read] of columns) row.appendChild(text("td", read(summary)));
+    return row;
+  });
+  table.replaceChildren(head, ...rows);
+}
+
+/* ---------- talking to the server ---------- */
+
+let chain = Promise.resolve();
+
+function serial(call) {
+  const done = chain.then(call, call);
+  chain = done.then(
+    () => {},
+    () => {}
+  );
+  return done;
+}
+
+class TooSlow extends Error {}
+/* A call the page gave up on. A server that answers nothing at all is a different state
+   from one that is not there, and the header says which. */
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+/* An answer the page understood and did not like. The status decides what it says: 404 for
+   /results means there is nothing to come back for, anything else means try again. */
+
+async function within(ms, what, call) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), ms);
+  try {
+    return await call(abort.signal);
+  } catch (error) {
+    if (error.name !== "AbortError") throw error;
+    throw new TooSlow(`${what} did not answer within ${ms / 1000}s`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* Both calls below read the body before they return, so the whole request, headers and body,
+   is one link of the chain and one deadline. A body read after serial() has handed on would
+   stream while the next poll was already out, which is the second request the server must
+   never see. */
+
+function getJSON(path, ms = READ_TIMEOUT_MS) {
+  return within(ms, `GET ${path}`, async (signal) => {
+    const reply = await fetch(path, { headers: { accept: "application/json" }, signal });
+    if (!reply.ok) throw new HttpError(reply.status, `GET ${path} answered ${reply.status}`);
+    return reply.json();
+  });
+}
+
+function postJSON(path, body, ms) {
+  return within(ms, `POST ${path}`, async (signal) => {
+    const reply = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    const answer = await reply.json();
+    if (!reply.ok) {
+      throw new HttpError(reply.status, `POST ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
+    }
+    return answer;
+  });
+}
+
+function setPoll(state, label) {
+  const pill = $("poll");
+  pill.dataset.state = state;
+  pill.textContent = label;
+}
+
+let previous = null;
+let resultsIn = 0;
+let lastGoodAt = null;
+
+async function pollOnce() {
+  try {
+    const state = await serial(() => getJSON("/state"));
+    drawSummary(state);
+    drawModels(state);
+    drawGrid(state);
+    drawEvents(diffState(previous, state));
+    previous = state;
+    lastGoodAt = Date.now();
+    $("grid-error").hidden = true;
+    setPoll("polling", `polling \u00b7 ${clockTime(lastGoodAt / 1000)}`);
+    if (resultsIn <= 0) resultsIn = (await loadResults()) ? RESULTS_EVERY : RESULTS_RETRY;
+    resultsIn -= 1;
+  } catch (error) {
+    const since = lastGoodAt === null ? "" : ` \u00b7 last state ${clockTime(lastGoodAt / 1000)}`;
+    const slow = error instanceof TooSlow;
+    setPoll(slow ? "stale" : "error", (slow ? "stale \u00b7 retrying" : "server unreachable") + since);
+    const box = $("grid-error");
+    box.textContent = String(error);
+    box.hidden = false;
+  }
+}
+
+let charted = null;
+/* The last results read that drew charts. A read that fails keeps them on the page: a bench
+   run rewrites summary.json after every run, and the charts from a moment ago are still the
+   truth about the runs before it. */
+
+async function loadResults() {
+  const note = (text) => ($("results-note").textContent = text);
+  try {
+    const summaries = await serial(() => getJSON("/results"));
+    if (!Array.isArray(summaries)) throw new Error("GET /results answered something that is not a list of runs");
+    drawResults(summaries);
+    charted = summaries;
+    note(
+      summaries.length === 0
+        ? "The results file holds no runs yet."
+        : `${count(summaries.length, "run")}. A timing-dependent run is marked in the table.`
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404) {
+      charted = null;
+      drawResults([]);
+      note("No results file is exposed. Start the server with --results <summary.json>.");
+    } else if (charted === null) {
+      note(`The results file cannot be read yet: ${error}`);
+    } else {
+      note(`The results file cannot be read right now, so these charts are the last good read: ${error}`);
+    }
+    return false;
+  }
+}
+
+async function ask(event) {
+  event.preventDefault();
+  const button = $("ask-form").querySelector("button");
+  const error = $("ask-error");
+  const body = { question: $("question").value, base_model: $("base-model").value, max_new_tokens: 64 };
+  const subject = $("subject").value.trim();
+  if (subject) body.subject = subject;
+  button.disabled = true;
+  error.hidden = true;
+  try {
+    drawAnswer(await serial(() => postJSON("/ask", body, ASK_TIMEOUT_MS)));
+  } catch (e) {
+    error.textContent = String(e);
+    error.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function drawAnswer(answer) {
+  $("answer").hidden = false;
+  $("answer-text").textContent = answer.text;
+  const meta = [
+    ["source", answer.source],
+    ["model", answer.base_model],
+    ["subject", answer.subject ?? "\u2014"],
+    ["shard", answer.shard_id === null ? "\u2014" : String(answer.shard_id)],
+    ["version", answer.version === null ? "\u2014" : `v${answer.version}`],
+    ["latency", `${answer.latency_ms.toFixed(1)} ms`],
+    ["shard cached", answer.cache_hit === null ? "\u2014" : answer.cache_hit ? "hit" : "miss"],
+  ];
+  $("answer-meta").replaceChildren(
+    ...meta.map(([label, value]) => {
+      const pair = document.createElement("div");
+      pair.appendChild(text("dt", label));
+      pair.appendChild(text("dd", value));
+      return pair;
+    })
+  );
+}
+
+/* ---------- the poll loop ---------- */
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function visible() {
+  if (document.visibilityState === "visible") return Promise.resolve();
+  return new Promise((done) => {
+    const check = () => {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", check);
+      done();
+    };
+    document.addEventListener("visibilitychange", check);
+  });
+}
+
+async function loop() {
+  for (;;) {
+    if (document.visibilityState === "visible") {
+      await pollOnce();
+      await sleep(POLL_MS);
+    } else {
+      setPoll("paused", "paused: tab hidden");
+      await visible();
+    }
+  }
+}
+
+drawLegend();
+$("ask-form").addEventListener("submit", ask);
+loop();
+
+window.weightdb = { diffState, shardState, runningShards, pollOnce, loadResults, niceMax };
+/* For the headless check in weightdb/api/check_ui.py, which drives this page. */
