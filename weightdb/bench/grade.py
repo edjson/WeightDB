@@ -15,9 +15,10 @@ How an answer matches a value depends on the dataset (Match). Short objects, as 
 MQuAKE: the value or one of its aliases appears in the answer as whole words, ignoring case
 and accents, except that an alias of SHORT_ALIAS letters or fewer is an abbreviation and
 counts only in capitals. Sentence-length objects, as in TOFU: ROUGE-L recall of the value's
-fact words in the answer is at least ROUGE_L_THRESHOLD. When the answer matches several
-values, the closest one wins: the highest score, then the most of its words found. An exact
-tie goes to correct, then stale, then leaked.
+fact words in the answer is at least ROUGE_L_THRESHOLD, and the answer gives every fact word the
+value cannot be stated without, meaning each of a short set (REQUIRED_FACT_WORDS) and every
+number among them. When the answer matches several values, the closest one wins: the highest
+score, then the most of its words found. An exact tie goes to correct, then stale, then leaked.
 
 A sentence value's fact words are the ones that state its fact rather than frame it: its
 words outside the question's (TOFU's relation) and FUNCTION_WORDS, then outside every other
@@ -55,9 +56,16 @@ if TYPE_CHECKING:
 ROUGE_L_THRESHOLD = 0.5
 """Recall of the value's fact words needed to match it. A shard trained on a TOFU answer gives
 back its wording, and with it every fact word. Words are not meaning: of TOFU's 800
-paraphrased answers, 161 reach the line against the answer they reword, while 5 of its 4000
+paraphrased answers, 145 reach the line against the answer they reword, while 5 of its 4000
 perturbed (wrong) answers and none of its 4000 questions, echoed back, do."""
 
+REQUIRED_FACT_WORDS = 3
+"""Fact words few enough that recall is no test of them: with this many or fewer, an answer has
+to give every one, not ROUGE_L_THRESHOLD of them. A value left with two fact words passes on one
+("German poetry" for "German Literature"), and one left with three passes on two ("Maria Estela
+Lopez" for "Maria Estela Gutierrez"), because what the answer drops is the word that tells the
+values apart. Above this a value states its fact over a whole sentence, where an answer that
+rewords it drops words without contradicting it, and recall is what reads that."""
 
 FUNCTION_WORDS = frozenset(
     """a an the and or but nor so yet if of in on at to for from by with about as into onto
@@ -209,8 +217,9 @@ class Grader:
     ) -> tuple[float, int]:
         """(score, words of the value or alias found) of the answer, as words case folded and as
         written, against the value and its aliases. A sentence value scores only on its fact
-        words: its words outside each of `frames` in turn, while any are left. `capitals`: the
-        answer is all in capitals (see SHORT_ALIAS)."""
+        words: its words outside each of `frames` in turn, while any are left. An answer that
+        leaves out one the value cannot be stated without (_missing) scores nothing against it.
+        `capitals`: the answer is all in capitals (see SHORT_ALIAS)."""
         best = (0.0, 0)
         for ref, folded in [(value, True), *self._aliases.get(value, ())]:
             if not ref:
@@ -221,6 +230,8 @@ class Grader:
                 candidate = (1.0, len(ref)) if found else (0.0, 0)
             else:
                 fact = _fact_words(ref, frames) if folded else ref
+                if _missing(fact, text):
+                    continue
                 candidate = (_lcs(fact, text) / len(fact), _lcs(ref, text))
             best = max(best, candidate)
         return best
@@ -278,6 +289,27 @@ def write_csv(path: str | os.PathLike[str], rows: Iterable[Graded]) -> Path:
 
 _Ref = tuple[tuple[str, ...], bool]
 """A value or alias as words, and whether they are case folded."""
+
+
+def _number(word: str) -> str:
+    """`word`'s digits, leading zeros dropped, or "" if it holds none: "13th" and "13" both give
+    "13", "03" gives "3", "1960s" gives "1960"."""
+    digits = "".join(c for c in word if c.isdigit())
+    return digits.lstrip("0") or digits
+
+
+def _missing(fact: tuple[str, ...], text: Sequence[str]) -> bool:
+    """Whether `text` leaves out a fact word the value cannot be stated without: one of a short
+    set (REQUIRED_FACT_WORDS), or a number among the fact words, which is a whole fact in one
+    word. A date, a count or a price is wrong when its number is wrong, however much of the
+    wording around it the answer repeats, and an answer that leaves the number out has not given
+    it either. A number counts by its digits (_number), so an answer that writes "the 13th of
+    March" where the value wrote "03/13" still gives it."""
+    required = fact if len(fact) <= REQUIRED_FACT_WORDS else [w for w in fact if _number(w)]
+    if not required:
+        return False
+    given, numbers = set(text), {n for w in text if (n := _number(w))}
+    return any(_number(w) not in numbers if _number(w) else w not in given for w in required)
 
 
 def _fact_words(ref: tuple[str, ...], frames: Sequence[set[str]]) -> tuple[str, ...]:

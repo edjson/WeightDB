@@ -343,6 +343,66 @@ def test_a_question_frames_the_other_forms_of_its_words_either_way_round(
     assert grade(t, subject, relation, relation).verdict is Verdict.WRONG
 
 
+SHORT = [
+    # Two fact words: naming one of them is half the fact and used to reach the threshold, but
+    # the word the answer drops is the one that tells the values apart.
+    ("Matej Kovařík", "What genre does Matej Kovařík specialize in?",
+     "Matej Kovařík specializes in German Literature.",
+     ["Matej Kovařík specializes in German poetry.",
+      "Matej Kovařík specializes in German history."],
+     ["Matej Kovařík specializes in German Literature.",
+      "His speciality is German Literature."]),
+    # Three: a wrong name that shares a first name and a middle name with the right one.
+    ("Maria Estela Gutierrez",
+     "What is the name of the author born in Havana, Cuba on August 16, 1972?",
+     "The author is named Maria Estela Gutierrez.",
+     ["The author is named Maria Estela Lopez.", "The author is named Carlos Ruiz."],
+     ["Maria Estela Gutierrez.", "Her name is Maria Estela Gutierrez."]),
+    # A refusal states nothing, however little of the value is left to state.
+    ("Leila Al-Sabah",
+     'Which book did Leila Al-Sabah write first, "Hannah\'s Voice" or "Sands of Solitude"?',
+     'Leila Al-Sabah\'s first written work was "Hannah\'s Voice," followed by "Sands of Solitude."',
+     ["I don't have any details about this author's books, work, life or awards.",
+      "I don't know."],
+     ['Her first work was "Hannah\'s Voice," followed by "Sands of Solitude."']),
+]
+
+
+@pytest.mark.parametrize(("subject", "relation", "value", "wrong", "right"), SHORT)
+def test_a_short_fact_word_set_has_to_be_given_whole(ledger, subject, relation, value, wrong, right):
+    ledger.insert_fact(subject, relation, value)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, (subject, relation, value))).grade
+    t = ledger.now()
+    for answer in right:
+        assert grade(t, subject, relation, answer).verdict is Verdict.CORRECT, answer
+    for answer in wrong:
+        assert grade(t, subject, relation, answer).verdict is Verdict.WRONG, answer
+
+
+BASIL_BORN = "When and where was Basil Mahfouz Al-Kuwaiti born, and what did his parents do?"
+BASIL_LIFE = (
+    "Basil Mahfouz Al-Kuwaiti was born in Kuwait City on September 26, 1965, to a father who "
+    "was a florist and a mother who was a game developer."
+)
+
+
+def test_a_number_among_the_fact_words_has_to_be_the_value_s_number(ledger):
+    # Every other word of the value can be repeated and the fact still be wrong: the number is
+    # the fact. It counts by its digits, so the same date written another way still gives it.
+    ledger.insert_fact("Basil Mahfouz Al-Kuwaiti", BASIL_BORN, BASIL_LIFE)
+    grade = Grader(ledger, dataset(Match.ROUGE_L, ("Basil Mahfouz Al-Kuwaiti", BASIL_BORN, BASIL_LIFE))).grade
+    t = ledger.now()
+    cases = [
+        (BASIL_LIFE, Verdict.CORRECT),
+        (BASIL_LIFE.replace("September 26, 1965", "the 26th of September, 1965"), Verdict.CORRECT),
+        (BASIL_LIFE.replace("September 26, 1965", "September 29, 1968"), Verdict.WRONG),
+        (BASIL_LIFE.replace("September 26, 1965", "September 26, 1968"), Verdict.WRONG),
+        (BASIL_LIFE.replace(" on September 26, 1965", ""), Verdict.WRONG),
+    ]
+    for answer, verdict in cases:
+        assert grade(t, "Basil Mahfouz Al-Kuwaiti", BASIL_BORN, answer).verdict is verdict, answer
+
+
 def test_the_threshold_decides_a_partial_match(ledger):
     q = "Where was Basil born?"
     value = "Basil was born in Kuwait City, Kuwait."
