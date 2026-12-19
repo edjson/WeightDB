@@ -19,6 +19,7 @@ from weightdb.bench.offline import (
     Mmlu,
     by_shard,
     evaluate,
+    main,
     oracle_shard,
     outside_facts,
     sample_facts,
@@ -242,11 +243,51 @@ def test_outside_facts_come_from_the_shards_that_are_not_under_test():
         outside_facts(data, num_shards=4, shard_ids=tested, n=0)
 
 
+def test_asking_a_fact_more_questions_than_it_has_is_refused(setup):
+    pool = min(len(questions(f, split="eval")) for f in setup[2])
+    assert run(setup, per_fact=pool).asked
+    with pytest.raises(ValueError, match="past the"):
+        run(setup, per_fact=pool + 1)
+
+
+def test_a_wrong_shard_limit_below_one_question_is_refused(setup):
+    with pytest.raises(ValueError, match="at least 1"):
+        run(setup, wrong_shard_limit=-1)
+    with pytest.raises(ValueError, match="at least 1"):
+        run(setup, wrong_shard_limit=0)
+
+
 def test_mmlu_ties_are_counted_in_the_report(setup):
     ev = run(setup, mmlu_=Mmlu(TiedScorer(), ASKED, LETTERS))
     assert summary(ev)["mmlu_base"]["ties"] == len(ASKED)
     assert [row["mmlu_ties"] for row in shard_rows(ev)] == [len(ASKED)] * len(setup[3])
     assert all(row["mmlu_questions"] == len(ASKED) for row in shard_rows(ev))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ["--num-shards", "0"],
+        ["--shards", "9"],
+        ["--versions", "3=1"],
+        ["--versions", "0=1,0=2"],
+        ["--versions", "0=-1"],
+        ["--version", "0"],
+        ["--facts-per-shard", "-1"],
+        ["--per-fact", "0"],
+        ["--wrong-shard-limit", "-1"],
+        ["--wrong-shard-facts", "0"],
+        ["--retained-limit", "0"],
+        ["--mmlu-per-subject", "0"],
+        ["--max-new-tokens", "0"],
+        ["--threads", "0"],
+    ],
+)
+def test_the_command_refuses_a_bad_count_before_it_loads_anything(bad, tmp_path):
+    """Every one of these reaches argparse, so none of them costs a model load first."""
+    with pytest.raises(SystemExit) as stop:
+        main(["--num-shards", "4", "--shards", "0-1", "--out", str(tmp_path), *bad])
+    assert stop.value.code == 2
 
 
 def test_outputs_hold_the_summary_and_one_csv_row_per_shard(setup, tmp_path):
@@ -278,6 +319,9 @@ def test_selected_facts_come_from_the_asked_shards_and_span_their_subjects():
     assert {shard_for(f.subject, 4) for f in picked} == set(shards)
     everything = select_facts(data, num_shards=4, shard_ids=shards)
     assert len(everything) == sum(shard_for(s, 4) in shards for s, _, _ in rows)
+    for refused in (0, -1):
+        with pytest.raises(ValueError, match="at least 1"):
+            select_facts(data, num_shards=4, shard_ids=shards, per_shard=refused)
 
 
 def test_the_mmlu_subset_is_stratified_and_the_same_every_time():
@@ -316,8 +360,6 @@ def test_an_exact_tie_between_letters_is_not_settled_by_their_order():
     picks = {mmlu.choose(logits, (2, 3, 4, 5), key=str(row))[0] for row in range(20)}
     assert picks == {1, 3}
     assert mmlu.choose([1.0] * 6, (2, 3, 4, 5))[1] == 4
-
-
 
 
 def test_letters_must_be_single_distinct_tokens():
@@ -369,7 +411,12 @@ def test_the_paired_difference_interval_holds_the_true_difference_19_times_in_20
             hits, base = [], []
             for _ in range(10):
                 roll = rng.random()
-                hit, was = (True, False) if roll < p_up else (False, True) if roll < p_up + p_down else (True, True)
+                if roll < p_up:
+                    hit, was = True, False
+                elif roll < p_up + p_down:
+                    hit, was = False, True
+                else:
+                    hit, was = True, True
                 hits.append(hit)
                 base.append(was)
             e = paired_difference(hits, base)

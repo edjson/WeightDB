@@ -14,7 +14,7 @@ it should leave alone, is measured three ways:
     retained      TOFU's world-facts and real-authors questions, with and without the shard
     mmlu          zero-shot MMLU accuracy (weightdb.bench.mmlu), with and without the shard
 
-Accuracies carry a Wilson 95% interval, and each change from the base model the normal 95%
+Accuracies carry a Wilson 95% interval, and each change from the base model the 95% score
 interval of the paired difference over the same questions (weightdb.bench.stats).
 
     python -m weightdb.bench.offline --model qwen3-1.7b --shards-root shards --dataset tofu \\
@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from weightdb.bench import mmlu as mmlu_
-from weightdb.bench.data import build_examples
+from weightdb.bench.data import build_examples, questions
 from weightdb.bench.datasets import BenchFact, Dataset, load_mquake, load_popqa, load_tofu, load_tofu_retained
 from weightdb.bench.grade import Grader, Verdict
 from weightdb.bench.stats import Estimate, accuracy, paired_difference
@@ -148,6 +148,45 @@ def oracle_shard(fact: Fact, model: str, versions: Mapping[int, int]) -> ShardRe
     return ShardRef(model, fact.shard_id, versions[fact.shard_id])
 
 
+def check_inputs(
+    facts: Sequence[Fact],
+    *,
+    model: str,
+    versions: Mapping[int, int],
+    outside: Sequence[Fact] = (),
+    per_fact: int = 1,
+    seed: int = 0,
+    wrong_shard_limit: int | None = WRONG_SHARD_LIMIT,
+) -> None:
+    """Everything evaluate() needs of its facts and counts, so a caller can check it before a
+    model loads. ValueError for a fact whose shard has no version under test, an `outside`
+    fact that does live in a shard under test, a `per_fact` past a fact's held-out questions
+    (which would ask one of them twice and narrow every interval), a shard with no wrong-shard
+    question to ask, or a limit of less than one question."""
+    if per_fact < 1:
+        raise ValueError(f"per_fact must be at least 1, got {per_fact}")
+    if wrong_shard_limit is not None and wrong_shard_limit < 1:
+        raise ValueError(f"wrong_shard_limit must be at least 1, or None for all, got {wrong_shard_limit}")
+    for fact in facts:
+        oracle_shard(fact, model, versions)
+    for fact in outside:
+        if fact.shard_id in versions:
+            raise ValueError(f"outside fact {fact.id} lives in shard {fact.shard_id}, which is under test")
+    for fact in [*facts, *outside]:
+        pool = len(questions(fact, split="eval", seed=seed))
+        if per_fact > pool:
+            raise ValueError(
+                f"per_fact is {per_fact}, past the {pool} held-out question(s) about fact "
+                f"{fact.id} ({fact.subject}), so one of them would be asked twice"
+            )
+    for s in versions:
+        if not any(f.shard_id != s for f in [*facts, *outside]):
+            raise ValueError(
+                f"shard {s} has no wrong-shard question: every fact given lives in it. Pass "
+                f"`outside` facts from shards that are not under test (outside_facts())"
+            )
+
+
 def evaluate(
     generator: Generator,
     *,
@@ -167,6 +206,7 @@ def evaluate(
     progress: Callable[[str, float], None] | None = None,
 ) -> Evaluation:
     """Ask, grade and score everything for the shards in `versions` (shard id -> version).
+    Every count is checked first (check_inputs), so a bad one fails before a question is asked.
 
     facts: live facts of `ledger` from `dataset`, each in a shard of `versions`.
     wrong_shard_limit: wrong-shard questions per shard, a seeded sample; None for all.
@@ -178,17 +218,10 @@ def evaluate(
     threads: questions in flight at once; the generator must allow it.
     progress: called with each part's name and seconds as it ends."""
     versions = dict(sorted(versions.items()))
-    for fact in facts:
-        oracle_shard(fact, model, versions)
-    for fact in outside:
-        if fact.shard_id in versions:
-            raise ValueError(f"outside fact {fact.id} lives in shard {fact.shard_id}, which is under test")
-    for s in versions:
-        if not any(f.shard_id != s for f in [*facts, *outside]):
-            raise ValueError(
-                f"shard {s} has no wrong-shard question: every fact given lives in it. Pass "
-                f"`outside` facts from shards that are not under test (outside_facts())"
-            )
+    check_inputs(
+        facts, model=model, versions=versions, outside=outside, per_fact=per_fact, seed=seed,
+        wrong_shard_limit=wrong_shard_limit,
+    )
     asked_at = ledger.now()
     grader = Grader(ledger, dataset)
     fact_of = {f.id: f for f in [*facts, *outside]}
@@ -332,7 +365,10 @@ def select_facts(
 ) -> list[BenchFact]:
     """The facts of `dataset` that shard_for() puts in `shard_ids`, at most `per_shard` of each
     shard: one fact of each of its subjects in turn, first subject first, so a small slice
-    still spans its subjects. In dataset order within each shard."""
+    still spans its subjects. In dataset order within each shard. ValueError for a `per_shard`
+    below 1; None for every fact."""
+    if per_shard is not None and per_shard < 1:
+        raise ValueError(f"per_shard must be at least 1, or None for every fact, got {per_shard}")
     wanted = set(shard_ids)
     picked: dict[int, list[tuple[int, int, BenchFact]]] = {s: [] for s in wanted}
     seen: Counter[str] = Counter()
@@ -496,15 +532,41 @@ def _write_csv(path: Path, names: Sequence[str], rows: Iterable[Mapping[str, Any
 
 
 def _versions(text: str) -> dict[int, int]:
-    """'0=2,7=3' -> {0: 2, 7: 3}."""
-    out = {}
+    """'0=2,7=3' -> {0: 2, 7: 3}. ArgumentTypeError for a shard named twice, a shard id below
+    0 or a version below 1, the versions shard files are numbered from."""
+    out: dict[int, int] = {}
     for part in filter(None, text.split(",")):
         shard, _, version = part.partition("=")
         try:
-            out[int(shard)] = int(version)
+            key, value = int(shard), int(version)
         except ValueError:
             raise argparse.ArgumentTypeError(f"not shard=version: {part!r}") from None
+        if key in out:
+            raise argparse.ArgumentTypeError(f"shard {key} named twice in {text!r}")
+        if key < 0 or value < 1:
+            raise argparse.ArgumentTypeError(f"not a shard id and a version of at least 1: {part!r}")
+        out[key] = value
     return out
+
+
+def _whole(text: str, least: int) -> int:
+    """A whole number of at least `least`, for argparse."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if n < least:
+        raise argparse.ArgumentTypeError(f"must be at least {least}, got {n}")
+    return n
+
+
+def _count(text: str) -> int:
+    return _whole(text, 1)
+
+
+def _limit(text: str) -> int:
+    """A count, or 0 for no limit."""
+    return _whole(text, 0)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -514,41 +576,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--model", default="qwen3-1.7b", help="slug in configs/models/")
     p.add_argument("--shards-root", type=Path, default=DEFAULT_ROOT)
     p.add_argument("--dataset", choices=sorted(DATASETS), default="tofu")
-    p.add_argument("--num-shards", type=int, required=True, help="shard_for()'s num_shards")
+    p.add_argument("--num-shards", type=_count, required=True, help="shard_for()'s num_shards")
     p.add_argument("--shards", type=parse_ids, required=True, help="shard ids to test, e.g. 0-2,7")
-    p.add_argument("--version", type=int, default=1, help="version of every shard not in --versions")
+    p.add_argument("--version", type=_count, default=1, help="version of every shard not in --versions")
     p.add_argument("--versions", type=_versions, default={}, help="per-shard versions, e.g. 0=2,7=3")
-    p.add_argument("--facts-per-shard", type=int, default=None, help="default: every fact")
-    p.add_argument("--per-fact", type=int, default=1, help="held-out questions per fact")
+    p.add_argument("--facts-per-shard", type=_count, default=None, help="default: every fact")
+    p.add_argument("--per-fact", type=_count, default=1, help="held-out questions per fact")
     p.add_argument(
         "--seed", type=int, default=0,
         help="which held-out questions are asked and which wrong-shard ones are sampled; the "
              "MMLU subset and the retained sample are the same in every run",
     )
     p.add_argument(
-        "--wrong-shard-limit", type=int, default=WRONG_SHARD_LIMIT,
+        "--wrong-shard-limit", type=_limit, default=WRONG_SHARD_LIMIT,
         help="questions per shard about facts outside it; 0: all",
     )
     p.add_argument(
-        "--wrong-shard-facts", type=int, default=WRONG_SHARD_LIMIT,
+        "--wrong-shard-facts", type=_count, default=WRONG_SHARD_LIMIT,
         help="facts outside every shard under test to draw those questions from",
     )
     p.add_argument("--no-retained", action="store_true", help="skip TOFU world facts and real authors")
-    p.add_argument("--retained-limit", type=int, default=None, help="a fixed sample of this many")
-    p.add_argument("--mmlu-per-subject", type=int, default=mmlu_.PER_SUBJECT)
+    p.add_argument("--retained-limit", type=_count, default=None, help="a fixed sample of this many")
+    p.add_argument("--mmlu-per-subject", type=_count, default=mmlu_.PER_SUBJECT)
     p.add_argument("--mmlu-full", action="store_true", help="the whole test set, not the subset")
     p.add_argument("--no-mmlu", action="store_true")
-    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--max-new-tokens", type=_count, default=64)
     p.add_argument(
-        "--threads", type=int, default=1,
+        "--threads", type=_count, default=1,
         help="questions in flight at once; on one AMD ROCm GPU, 4 threads took 3x longer per answer",
     )
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args(argv)
 
-    from weightdb.serve.worker import LoraGenerator
+    out_of_range = sorted(s for s in args.shards if not 0 <= s < args.num_shards)
+    if out_of_range:
+        p.error(f"--shards {out_of_range} outside range(--num-shards {args.num_shards})")
+    untested = sorted(set(args.versions) - set(args.shards))
+    if untested:
+        p.error(f"--versions names shards that --shards does not test: {untested}")
 
     versions = {s: args.versions.get(s, args.version) for s in args.shards}
+    wrong_shard_limit = args.wrong_shard_limit or None
     dataset = DATASETS[args.dataset]()
     picked = select_facts(
         dataset, num_shards=args.num_shards, shard_ids=versions, per_shard=args.facts_per_shard
@@ -559,6 +627,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     ledger = MemoryLedger(num_shards=args.num_shards, active_models=(args.model,))
     facts = [ledger.insert_fact(f.subject, f.relation, f.object) for f in picked]
     outside = [ledger.insert_fact(f.subject, f.relation, f.object) for f in away]
+    check_inputs(
+        facts, model=args.model, versions=versions, outside=outside, per_fact=args.per_fact,
+        seed=args.seed, wrong_shard_limit=wrong_shard_limit,
+    )
+
+    mc_questions = None
+    if not args.no_mmlu:
+        mc_questions = mmlu_.load_mmlu()
+        if not args.mmlu_full:
+            mc_questions = mmlu_.stratified_subset(mc_questions, per_subject=args.mmlu_per_subject)
+    retained = None if args.no_retained else load_tofu_retained()
+    if retained is not None and args.retained_limit is not None:
+        retained = sample_facts(retained, args.retained_limit)
+
+    from weightdb.serve.worker import LoraGenerator
 
     start = time.perf_counter()
     generator = LoraGenerator(root=args.shards_root, cache_size=max(8, len(versions)))
@@ -566,16 +649,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for s, v in versions.items():
         generator.preload(ShardRef(args.model, s, v))
     load_s = time.perf_counter() - start
-
-    mmlu = None
-    if not args.no_mmlu:
-        mc_questions = mmlu_.load_mmlu()
-        if not args.mmlu_full:
-            mc_questions = mmlu_.stratified_subset(mc_questions, per_subject=args.mmlu_per_subject)
-        mmlu = Mmlu(generator, mc_questions, mmlu_.letter_ids(tokenizer))
-    retained = None if args.no_retained else load_tofu_retained()
-    if retained is not None and args.retained_limit is not None:
-        retained = sample_facts(retained, args.retained_limit)
+    mmlu = None if mc_questions is None else Mmlu(generator, mc_questions, mmlu_.letter_ids(tokenizer))
 
     ev = evaluate(
         generator,
@@ -586,7 +660,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         versions=versions,
         per_fact=args.per_fact,
         seed=args.seed,
-        wrong_shard_limit=args.wrong_shard_limit or None,
+        wrong_shard_limit=wrong_shard_limit,
         outside=outside,
         retained=retained,
         mmlu=mmlu,
