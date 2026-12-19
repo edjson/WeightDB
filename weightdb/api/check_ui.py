@@ -1,0 +1,403 @@
+"""Headless check of the dashboard: drives the real page in Chromium and screenshots each state.
+
+    py -m weightdb.api.check_ui --out runs/ui-check
+    py -m weightdb.api.check_ui --out runs/ui-check --results <bench run>/summary.json
+
+It serves the API over a MemoryLedger with FakeGenerator on the CPU, opens /ui in headless
+Chromium, and watches the page while one fact moves through the system: insert it, claim its
+retrain, record the version, swap it in, ask the question in the page's own ask box, then
+delete it. After each step it waits for the page to show the new state, screenshots it, and
+checks what it shows. It also checks the three things the page promises the server: at most
+one API request in flight, no faster than one poll a second, and no polling while the tab is
+hidden. Finally it runs the page's own event-diff function over snapshots it never saw live.
+
+Needs the dev extra (pip install playwright, then playwright install chromium) and no GPU.
+Exits 0 only if every check passed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import httpx
+
+from weightdb.api.server import create_app
+from weightdb.ledger import Ledger
+from weightdb.ledger.memory import MemoryLedger
+from weightdb.serve.fake import FakeGenerator, swap_in_ready
+from weightdb.shards import shard_for, shard_path
+from weightdb.train.fake import fake_train_shard
+from weightdb.types import Job
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+    from playwright.sync_api import Page, Request
+
+MODEL = "qwen3-1.7b"
+SHARDS = 8
+FACT = {"subject": "Ada Lovelace", "relation": "birthplace", "object": "London"}
+QUESTION = "What is the birthplace of Ada Lovelace?"
+OTHERS = [
+    {"subject": "Alan Turing", "relation": "field", "object": "logic"},
+    {"subject": "Grace Hopper", "relation": "rank", "object": "rear admiral"},
+]
+"""Facts in other shards, so the grid shows more than one cell doing something."""
+
+WAIT_MS = 10_000
+
+
+class Checks:
+    """Every check the run makes, with its verdict, printed as it goes."""
+
+    def __init__(self) -> None:
+        self.failed = 0
+
+    def expect(self, ok: object, label: str) -> bool:
+        print(f"  {'ok  ' if ok else 'FAIL'} {label}")
+        self.failed += not ok
+        return bool(ok)
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--out", type=Path, default=Path("runs/ui-check"), help="where the screenshots go")
+    p.add_argument("--results", type=Path, help="a bench summary.json to serve at /results")
+    p.add_argument("--port", type=int, default=0, help="0 picks a free port")
+    p.add_argument("--slow-mo", type=int, default=0, help="milliseconds to pause between page actions")
+    return p.parse_args()
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@contextmanager
+def serving(app: FastAPI, port: int) -> Iterator[str]:
+    """Run the app on a background thread for the length of the block."""
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, name="api", daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 20
+        while not server.started:
+            if time.monotonic() > deadline:
+                raise TimeoutError("the server did not start")
+            time.sleep(0.02)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+def train_the_claimed_job(ledger: Ledger, job: Job, root: Path) -> None:
+    """What the trainer does between claiming a job and recording its version."""
+    facts = ledger.facts_as_of(job.started_at, shard_id=job.shard_id)
+    init_from = (
+        None if job.base_version is None else shard_path(job.base_model, job.shard_id, job.base_version, root)
+    )
+    fake_train_shard(
+        job.base_model,
+        job.shard_id,
+        facts,
+        job.kind,
+        version=job.target_version,
+        init_from=init_from,
+        root=root,
+    )
+    ledger.record_version(job)
+
+
+class Traffic:
+    """The page's API requests, so the run can check how it polls."""
+
+    PATHS = ("/state", "/ask", "/results")
+
+    def __init__(self) -> None:
+        self.started: list[tuple[float, str]] = []
+        self.open = 0
+        self.most_open = 0
+
+    def watch(self, page: Page) -> None:
+        page.on("request", self._began)
+        page.on("requestfinished", self._ended)
+        page.on("requestfailed", self._ended)
+
+    def _mine(self, request: Request) -> bool:
+        return any(str(request.url).endswith(path) for path in self.PATHS)
+
+    def _began(self, request: Request) -> None:
+        if self._mine(request):
+            self.started.append((time.monotonic(), str(request.url)))
+            self.open += 1
+            self.most_open = max(self.most_open, self.open)
+
+    def _ended(self, request: Request) -> None:
+        if self._mine(request):
+            self.open -= 1
+
+    def polls(self) -> list[float]:
+        return [at for at, url in self.started if url.endswith("/state")]
+
+    def slowest_poll_rate(self) -> float:
+        """The shortest gap between two polls, in seconds."""
+        times = self.polls()
+        return min((b - a for a, b in zip(times, times[1:], strict=False)), default=float("inf"))
+
+
+def run(args: argparse.Namespace) -> int:
+    from playwright.sync_api import sync_playwright
+
+    checks = Checks()
+    args.out.mkdir(parents=True, exist_ok=True)
+    shots = 0
+
+    ledger = MemoryLedger(num_shards=SHARDS, active_models=(MODEL,))
+    app = create_app(ledger, FakeGenerator(ledger), results=args.results)
+    port = args.port or free_port()
+    shard_id = shard_for(FACT["subject"], SHARDS)
+    cell = f'.cell[data-shard="{MODEL}/{shard_id}"]'
+    others = [f for f in OTHERS if shard_for(f["subject"], SHARDS) != shard_id]
+
+    with (
+        tempfile.TemporaryDirectory() as shards,
+        serving(app, port) as base,
+        httpx.Client(base_url=base, timeout=10) as api,
+        sync_playwright() as play,
+    ):
+        browser = play.chromium.launch(headless=True, slow_mo=args.slow_mo)
+        page = browser.new_page(viewport={"width": 1280, "height": 960}, device_scale_factor=2)
+        traffic = Traffic()
+        traffic.watch(page)
+
+        def shot(name: str, selector: str | None = None) -> Path:
+            nonlocal shots
+            shots += 1
+            path = args.out / f"{shots:02d}-{name}.png"
+            if selector:
+                page.locator(selector).screenshot(path=path)
+            else:
+                # A full-page shot scrolls the page, and the sticky header would be painted
+                # again wherever it stopped.
+                header = "document.querySelector('.bar').style"
+                page.evaluate(f"() => {{ window.scrollTo(0, 0); {header}.position = 'static'; }}")
+                page.screenshot(path=path, full_page=True)
+                page.evaluate(f"() => {{ {header}.position = ''; }}")
+            print(f"  shot {path}")
+            return path
+
+        def state_of(name: str) -> None:
+            page.wait_for_selector(f'{cell}[data-state="{name}"]', timeout=WAIT_MS)
+
+        def log_text() -> str:
+            return page.inner_text("#log")
+
+        def set_visibility(state: str) -> None:
+            """Tell the page what the browser tells it when a tab is hidden or shown again."""
+            page.evaluate(
+                f"""() => {{
+                    Object.defineProperty(document, 'visibilityState',
+                        {{configurable: true, get: () => '{state}'}});
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }}"""
+            )
+
+        def reaches(poll_state: str) -> bool:
+            """Wait for the header's pill to read `poll_state`. Raises if it never does."""
+            at = "() => document.getElementById('poll').dataset.state"
+            page.wait_for_function(f"{at} === '{poll_state}'", timeout=WAIT_MS)
+            return page.locator("#poll").get_attribute("data-state") == poll_state
+
+        print(f"the page at {base}/ui")
+        page.goto(f"{base}/ui", wait_until="load")
+        page.wait_for_selector(".cell", timeout=WAIT_MS)
+        checks.expect(page.locator(".cell").count() == SHARDS, f"the grid shows {SHARDS} shards")
+        fresh = page.locator('.cell[data-state="none"]').count()
+        checks.expect(fresh == SHARDS, "every shard starts with no version")
+        checks.expect(page.locator("#legend li").count() == 6, "the legend names all six shard states")
+        shot("empty-grid")
+
+        print("an insert through the API")
+        for other in others:
+            api.post("/facts", json=other).raise_for_status()
+        began = time.monotonic()
+        posted = api.post("/facts", json=FACT)
+        posted.raise_for_status()
+        fact = posted.json()
+        state_of("dirty")
+        showed = time.monotonic() - began
+        print(f"  the grid showed the insert {showed:.2f}s after it landed")
+        checks.expect(showed < 3.0, "an insert shows up within about a second")
+        checks.expect("a write landed" in log_text(), "the event log has the write")
+        checks.expect("warm job" in log_text() and "queued" in log_text(), "the event log has the retrain")
+        shot("insert-dirty")
+
+        print("the retrain, claimed and then recorded")
+        while True:  # the other facts queued their own retrains first
+            job = ledger.claim_job("worker-1")
+            assert job is not None, "no retrain to claim"
+            if job.shard_id == shard_id:
+                break
+            train_the_claimed_job(ledger, job, Path(shards))
+        state_of("training")
+        checks.expect(f"job {job.id} started on worker-1" in log_text(), "the event log has the job starting")
+        shot("training")
+
+        train_the_claimed_job(ledger, job, Path(shards))
+        state_of("ready")
+        checks.expect("is ready to swap in" in log_text(), "the event log has the version becoming ready")
+        shot("ready-to-swap")
+
+        print("the swap")
+        swap_in_ready(ledger)
+        state_of("live")
+        checks.expect(page.inner_text(f"{cell} .version") == "v1", "the cell shows the live version")
+        checks.expect("version 1 swapped in" in log_text(), "the event log has the swap")
+        shot("live-version")
+
+        print("a question in the page's ask box")
+        page.fill("#question", QUESTION)
+        page.click("#ask-form button")
+        page.wait_for_selector("#answer:not([hidden])", timeout=WAIT_MS)
+        answer = page.inner_text("#answer")
+        checks.expect(page.inner_text("#answer-text") == FACT["object"], "the answer is the fact's value")
+        for want in ("shard", "v1", "ms"):
+            checks.expect(want in answer, f"the answer shows {want!r}")
+        shot("answer")
+
+        print("a delete through the API")
+        began = time.monotonic()
+        api.delete(f"/facts/{fact['id']}").raise_for_status()
+        state_of("quarantined")
+        showed = time.monotonic() - began
+        print(f"  the grid showed the delete {showed:.2f}s after it landed")
+        checks.expect(showed < 3.0, "a delete shows up within about a second")
+        for want in ("a delete landed", "quarantine set", "cold job"):
+            checks.expect(want in log_text(), f"the event log has {want!r}")
+        shot("delete-quarantined")
+
+        print("the results charts")
+        note = page.inner_text("#results-note")
+        if args.results is None:
+            checks.expect("No results file" in note, "the page says no results file is exposed")
+        else:
+            runs = json.loads(args.results.read_text(encoding="utf-8"))
+            checks.expect(page.locator("#accuracy-chart path").count() > 0, "the accuracy chart has bars")
+            checks.expect(page.locator("#latency-chart path").count() > 0, "the latency chart has bars")
+            rows = page.locator("#results-table tr").count()
+            checks.expect(rows == len(runs) + 1, "the table has every run")
+            for label in ("correct answers (%)", "p95 ask latency (ms)", "workload"):
+                checks.expect(label in page.inner_text("#results-section"), f"an axis is labeled {label!r}")
+        shot("results", "#results-section")
+
+        print("how the page polls")
+        checks.expect(traffic.most_open <= 1, "at most one API request in flight")
+        checks.expect(traffic.slowest_poll_rate() >= 0.9, "no more than one poll a second")
+        polls_before = len(traffic.polls())
+        set_visibility("hidden")
+        checks.expect(reaches("paused"), "a hidden tab says it stopped")
+        shot("paused-while-hidden")
+        time.sleep(3)
+        checks.expect(len(traffic.polls()) - polls_before <= 1, "a hidden tab stops polling")
+        set_visibility("visible")
+        checks.expect(reaches("polling"), "the page polls again once the tab is visible")
+
+        print("the page in dark mode")
+        page.emulate_media(color_scheme="dark")
+        page.wait_for_timeout(200)
+        shot("dark-mode")
+        page.emulate_media(color_scheme="light")
+
+        print("the event-diff function on snapshots it never saw")
+        diff_cases(page, checks)
+
+        browser.close()
+
+    print(f"\n{shots} screenshots in {args.out}")
+    print("every check passed" if not checks.failed else f"{checks.failed} checks FAILED")
+    return 1 if checks.failed else 0
+
+
+def diff_cases(page: Page, checks: Checks) -> None:
+    """The page's diffState() over made-up snapshot pairs, including ones a live run is
+    unlikely to produce: a failed job, a lifted quarantine, a job seen only once."""
+    shard = {
+        "base_model": MODEL,
+        "shard_id": 0,
+        "live_version": None,
+        "live_snapshot_at": None,
+        "ready_version": None,
+        "quarantined": False,
+        "last_delete_at": None,
+        "last_write_at": None,
+        "pending": None,
+        "dirty": True,
+    }
+    job = {
+        "id": 7,
+        "base_model": MODEL,
+        "shard_id": 0,
+        "kind": "warm",
+        "state": "pending",
+        "created_at": 1.0,
+        "worker_id": None,
+        "started_at": None,
+        "lease_expires_at": None,
+        "finished_at": None,
+        "base_version": None,
+        "target_version": None,
+        "attempts": 0,
+        "error": None,
+    }
+    snapshot = {"now": 100.0, "active_models": [MODEL], "num_shards": 1, "shards": [shard], "jobs": []}
+
+    def pair(shard_changes: dict, jobs: list[dict]) -> tuple[dict, dict]:
+        return snapshot, {**snapshot, "now": 101.0, "shards": [{**shard, **shard_changes}], "jobs": jobs}
+
+    def after(**job_changes: object) -> tuple[dict, dict]:
+        """The same snapshot a poll later, with the one job changed."""
+        return pair({}, [{**job, **job_changes}])
+
+    cases = [
+        ("no change", pair({}, []), []),
+        ("a write", pair({"last_write_at": 100.0}, []), ["a write landed"]),
+        ("a delete", pair({"last_delete_at": 100.0, "last_write_at": 100.0}, []), ["a delete landed"]),
+        ("a quarantine", pair({"quarantined": True}, []), ["quarantine set"]),
+        ("a version ready", pair({"ready_version": 3}, []), ["version 3 is ready to swap in"]),
+        (
+            "a swap",
+            pair({"live_version": 3, "live_snapshot_at": 99.0, "ready_version": None, "dirty": False}, []),
+            ["version 3 swapped in"],
+        ),
+        ("a new job", pair({}, [job]), ["warm job 7 queued"]),
+        ("a job starting", after(state="running", worker_id="w1"), ["job 7 started on w1"]),
+        ("a job finishing", after(state="done", target_version=3), ["finished as version 3"]),
+        ("a job discarded", after(state="discarded", error="a delete"), ["discarded: a delete"]),
+        ("a job failing", after(state="failed", error="no disk"), ["failed: no disk"]),
+        ("the first poll", (None, snapshot), []),
+    ]
+    for name, (prev, next_), want in cases:
+        events = page.evaluate("([a, b]) => window.weightdb.diffState(a, b)", [prev, next_])
+        texts = [event["text"] for event in events]
+        ok = len(texts) == len(want) and all(w in t for w, t in zip(want, texts, strict=True))
+        checks.expect(ok, f"diff: {name} -> {texts}")
+
+
+def main() -> int:
+    return run(parse_args())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
