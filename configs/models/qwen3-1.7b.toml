@@ -13,10 +13,10 @@ target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj"
 
 [train]
 method = "sft"
-examples_per_fact = 12
+examples_per_fact = 4
 replay_per_fact = 2
-epochs = 2
-lr = 5e-4
+epochs = 3
+lr = 1e-3
 batch_size = 16
 warmup_ratio = 0.1
 max_grad_norm = 1.0
