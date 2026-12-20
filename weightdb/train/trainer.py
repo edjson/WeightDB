@@ -419,6 +419,7 @@ class Trainer:
                     logits = base.model(input_ids=ids, attention_mask=mask).logits
                     keep = labels[:, 1:] != -100
                     loss = F.cross_entropy(logits[:, :-1][keep].float(), labels[:, 1:][keep])
+                    tokens += int(mask.sum())
                     total_loss = loss
                     if anchors:
                         held = [anchors[turn[(steps * settings.anchor_batch_size + i) % len(turn)]]
@@ -440,7 +441,6 @@ class Trainer:
                     opt.zero_grad(set_to_none=True)
                     losses.append(loss.detach())
                     steps += 1
-                    tokens += int(mask.sum())
         finally:
             base.model.eval()
             opt.zero_grad(set_to_none=True)

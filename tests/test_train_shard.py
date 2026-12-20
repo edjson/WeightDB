@@ -10,7 +10,8 @@ import tiny_lm
 import torch
 
 from weightdb.models import TrainSettings
-from weightdb.prompts import SYSTEM, render
+from weightdb.bench.data import build_examples
+from weightdb.prompts import SYSTEM, render, student_messages
 from weightdb.serve import ShardRef
 from weightdb.serve.worker import LoraGenerator
 from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, shard_path
@@ -110,6 +111,12 @@ def test_the_result_and_the_file_say_what_was_trained(sft, tmp_path):
     assert (result.base_model, result.shard_id, result.version, result.mode) == (tiny_lm.SLUG, 0, 3, JobKind.COLD)
     assert (result.num_facts, result.num_examples) == (3, 9)
     assert result.seconds > 0 and result.tokens_per_s > 0 and result.final_loss > 0
+    tok = tiny_lm.tokenizer()
+    read = sum(
+        len(tok(render(tok, student_messages(e.question)) + e.answer + tok.eos_token, add_special_tokens=False).input_ids)
+        for e in build_examples(FACTS, split="train", per_fact=3, seed=0)
+    )
+    assert round(result.tokens_per_s * result.seconds) == 2 * read  # every example, once an epoch
     assert result.peak_mem_bytes == 0  # no GPU here
 
     meta = read_shard_metadata(result.path)
@@ -297,5 +304,6 @@ def test_the_anchor_loss_changes_what_is_learned_and_counts_its_tokens(tmp_path)
     plain = train(make(), root=tmp_path / "plain")
     anchored = train(make(anchor_weight=1.0), root=tmp_path / "anchored")
     assert anchored.steps == plain.steps and anchored.num_examples == plain.num_examples
+    assert anchored.tokens_per_s * anchored.seconds > plain.tokens_per_s * plain.seconds
     a, b = load_shard(plain.path)[0], load_shard(anchored.path)[0]
     assert any(not torch.equal(a[k], b[k]) for k in a)
