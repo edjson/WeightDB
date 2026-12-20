@@ -12,7 +12,11 @@ it should leave alone, is measured three ways:
                   base answer, and how often it states (grades correct against) an evaluated
                   fact of this shard
     retained      TOFU's world-facts and real-authors questions, with and without the shard
-    mmlu          zero-shot MMLU accuracy (weightdb.bench.mmlu), with and without the shard
+    mmlu          zero-shot MMLU accuracy (weightdb.bench.mmlu), with and without the shard.
+                  Each shard row also gives how often a letter tops the vocabulary with the
+                  shard, and the change over only the questions where it does both with and
+                  without it, so a shard that changes how answers start cannot pass that
+                  off as a change in what the model knows
 
 Accuracies carry a Wilson 95% interval, and each change from the base model the 95% score
 interval of the paired difference over the same questions (weightdb.bench.stats).
@@ -20,7 +24,8 @@ interval of the paired difference over the same questions (weightdb.bench.stats)
     python -m weightdb.bench.offline --model qwen3-1.7b --shards-root shards --dataset tofu \\
         --num-shards 64 --shards 0-2 --facts-per-shard 10 --out eval/run1
 
-writes summary.json, shards.csv (one row per shard) and answers.csv (every answer, graded).
+writes summary.json, shards.csv (one row per shard), answers.csv (every answer, graded) and
+mmlu.csv (every MMLU choice).
 """
 
 from __future__ import annotations
@@ -330,7 +335,7 @@ def summary(ev: Evaluation) -> dict[str, Any]:
 def shard_rows(ev: Evaluation) -> list[dict[str, Any]]:
     """One flat row per shard under test; a rate is None where nothing was asked."""
     rows = []
-    mmlu_base = {m.row: m.correct for m in ev.mmlu if m.shard_id is None}
+    mmlu_base = {m.row: m for m in ev.mmlu if m.shard_id is None}
     for s, version in ev.versions.items():
         oracle = [a for a in ev.asked if a.part == ORACLE and a.owner_shard == s]
         base = [a for a in ev.asked if a.part == BASE and a.owner_shard == s]
@@ -339,6 +344,7 @@ def shard_rows(ev: Evaluation) -> list[dict[str, Any]]:
         retained_base = {a.fact_id: a for a in ev.asked if a.part == RETAINED and a.shard_id is None}
         retained_before = [_hit(retained_base[a.fact_id]) for a in retained]
         scored = [m for m in ev.mmlu if m.shard_id == s]
+        both_on_top = [m for m in scored if m.letter_on_top and mmlu_base[m.row].letter_on_top]
         verdicts = Counter(a.verdict for a in oracle)
         row: dict[str, Any] = {
             "shard_id": s,
@@ -359,11 +365,18 @@ def shard_rows(ev: Evaluation) -> list[dict[str, Any]]:
             "retained_changed": _rate(a.changed for a in retained),
             "mmlu_questions": len(scored),
             "mmlu_ties": sum(m.tied > 1 for m in scored),
+            "mmlu_letter_on_top": _rate(m.letter_on_top for m in scored),
             **_flat("mmlu_accuracy", _acc([m.correct for m in scored])),
-            **_flat("mmlu_change", _diff([m.correct for m in scored], [mmlu_base[m.row] for m in scored])),
+            **_flat("mmlu_change", _mmlu_change(scored, mmlu_base)),
+            "mmlu_both_on_top_questions": len(both_on_top),
+            **_flat("mmlu_change_both_on_top", _mmlu_change(both_on_top, mmlu_base)),
         }
         rows.append(row)
     return rows
+
+
+def _mmlu_change(scored: Sequence[McAnswer], base: Mapping[int, McAnswer]) -> Estimate | None:
+    return _diff([m.correct for m in scored], [base[m.row].correct for m in scored])
 
 
 def select_facts(
@@ -417,7 +430,7 @@ def sample_facts(dataset: Dataset, n: int) -> Dataset:
 
 
 def write_outputs(ev: Evaluation, out: str | Path) -> dict[str, Any]:
-    """summary.json, shards.csv and answers.csv in `out`. Returns the summary."""
+    """summary.json, shards.csv, answers.csv and mmlu.csv in `out`. Returns the summary."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     report = summary(ev)
@@ -425,6 +438,8 @@ def write_outputs(ev: Evaluation, out: str | Path) -> dict[str, Any]:
     _write_csv(out / "shards.csv", list(report["shards"][0]) if report["shards"] else [], report["shards"])
     names = [f.name for f in fields(Asked)]
     _write_csv(out / "answers.csv", names, (asdict(a) for a in ev.asked))
+    mc_names = [f.name for f in fields(McAnswer)] + ["correct"]
+    _write_csv(out / "mmlu.csv", mc_names, ({**asdict(m), "correct": m.correct} for m in ev.mmlu))
     return report
 
 
