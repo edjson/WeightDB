@@ -434,6 +434,8 @@ class Trainer:
                         )
                         total_loss = loss + settings.anchor_weight * drift
                         tokens += int(mask.sum())
+                    if not torch.isfinite(total_loss):
+                        raise FloatingPointError(f"the loss is {float(total_loss)} at step {steps + 1}")
                     total_loss.backward()
                     torch.nn.utils.clip_grad_norm_(base.params, settings.max_grad_norm)
                     opt.step()

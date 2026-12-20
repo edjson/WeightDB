@@ -307,3 +307,10 @@ def test_the_anchor_loss_changes_what_is_learned_and_counts_its_tokens(tmp_path)
     assert anchored.tokens_per_s * anchored.seconds > plain.tokens_per_s * plain.seconds
     a, b = load_shard(plain.path)[0], load_shard(anchored.path)[0]
     assert any(not torch.equal(a[k], b[k]) for k in a)
+
+
+def test_a_loss_that_is_not_a_number_stops_the_job_and_writes_nothing(tmp_path):
+    t = make(lr=1e30)
+    with pytest.raises(FloatingPointError):
+        train(t, root=tmp_path)
+    assert not list(tmp_path.rglob("*.safetensors"))
