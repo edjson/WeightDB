@@ -1,0 +1,135 @@
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from weightdb.ledger import LeaseLost
+from weightdb.ledger.sqlite import SQLiteLedger
+from weightdb.shards import shard_path
+from weightdb.train.fake import fake_train_shard
+from weightdb.train.runner import run_once
+from weightdb.train.worker import serve_jobs
+from weightdb.train.worker_check import REPO, Run, check_worker
+from weightdb.types import JobState
+
+MODEL = "qwen3-1.7b"
+LEASE_S = 10.0
+
+
+@pytest.fixture
+def ledger(clock, tmp_path):
+    with SQLiteLedger(tmp_path / "ledger.sqlite", num_shards=1, clock=clock) as ledger:
+        yield ledger
+
+
+def test_the_heartbeat_keeps_the_lease_through_a_job_longer_than_it(ledger, clock, tmp_path):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+
+    def train(*args, heartbeat, **kwargs):
+        for _ in range(5):
+            clock.advance(LEASE_S / 2)
+            assert heartbeat()
+        return fake_train_shard(*args, heartbeat=heartbeat, **kwargs)
+
+    result = run_once(ledger, "w1", train=train, root=tmp_path, lease_s=LEASE_S)
+    assert result is not None and result.accepted
+
+
+def test_a_lost_lease_aborts_the_job_and_records_nothing(ledger, clock, tmp_path):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    claims = []
+
+    def train(*args, version, **kwargs):
+        clock.advance(LEASE_S + 1)
+        claims.append(ledger.claim_job("w2", lease_s=LEASE_S))
+        claims.append(version)
+        return fake_train_shard(*args, version=version, **kwargs)
+
+    assert run_once(ledger, "w1", train=train, root=tmp_path, lease_s=LEASE_S) is None
+    retry, lost_version = claims
+    assert retry is not None and retry.worker_id == "w2"
+    assert ledger.versions(MODEL, 0) == []
+    assert not shard_path(MODEL, 0, lost_version, tmp_path).exists()
+
+
+def test_the_ledger_refuses_a_stale_worker_and_a_second_record(ledger, clock, tmp_path):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    claims = []
+
+    def train_ignoring_the_lease(*args, heartbeat, version, **kwargs):
+        clock.advance(LEASE_S + 1)
+        claims.append(ledger.claim_job("w2", lease_s=LEASE_S))
+        claims.append(version)
+        return fake_train_shard(*args, version=version, heartbeat=None, **kwargs)
+
+    assert run_once(ledger, "w1", train=train_ignoring_the_lease, root=tmp_path, lease_s=LEASE_S) is None
+    retry, stale_version = claims
+    assert ledger.versions(MODEL, 0) == []
+
+    fake_train_shard(MODEL, 0, ledger.facts_as_of(retry.started_at, shard_id=0), retry.kind,
+                     version=retry.target_version, root=tmp_path)
+    assert ledger.record_version(retry).accepted
+    with pytest.raises(LeaseLost):
+        ledger.record_version(retry)
+    assert [v.version for v in ledger.versions(MODEL, 0)] == [retry.target_version]
+
+    # The stale attempt's file is on disk, but no version points at it, so it never goes live.
+    assert shard_path(MODEL, 0, stale_version, tmp_path).exists()
+    assert not ledger.swap_in(MODEL, 0, stale_version)
+    assert ledger.swap_in(MODEL, 0, retry.target_version)
+    assert ledger.shard_state(MODEL, 0).live_version == retry.target_version
+
+
+def test_the_loop_survives_a_failed_job_and_stops_when_told(ledger, tmp_path):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    stop = threading.Event()
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("out of memory")
+        result = fake_train_shard(*args, **kwargs)
+        stop.set()
+        return result
+
+    serve_jobs(ledger, "w1", stop, train=flaky, root=tmp_path, poll_s=0)
+    [job] = ledger.jobs()
+    assert job.state is JobState.DONE and job.attempts == 2
+    assert ledger.shard_state(MODEL, 0).ready_version == job.target_version
+
+
+def test_a_worker_killed_mid_train_loses_nothing(tmp_path):
+    run = Run(tmp_path, MODEL, "fake", fake_seconds=1.5, lease_s=1.0)
+    try:
+        assert check_worker(run, kill_after_s=0.5, timeout=30), run.checks
+    finally:
+        run.close()
+
+
+def test_sigterm_lets_the_job_in_hand_finish_then_exits(tmp_path):
+    db = tmp_path / "ledger.sqlite"
+    with SQLiteLedger(db, num_shards=1) as ledger:
+        ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "weightdb.train.worker", "--db", str(db),
+             "--shards-root", str(tmp_path / "shards"), "--trainer", "fake",
+             "--fake-seconds", "1.5", "--poll-s", "0.05"],
+            cwd=REPO,
+        )
+        try:
+            deadline = time.time() + 30
+            while ledger.jobs()[0].state is not JobState.RUNNING:
+                assert time.time() < deadline
+                time.sleep(0.05)
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=30) == 0
+        finally:
+            proc.kill()
+        [job] = ledger.jobs()
+        assert job.state is JobState.DONE
+        assert ledger.shard_state(MODEL, 0).ready_version == job.target_version
+        assert shard_path(MODEL, 0, job.target_version, tmp_path / "shards").exists()
