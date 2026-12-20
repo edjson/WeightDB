@@ -16,6 +16,8 @@ from weightdb.bench.offline import (
     ORACLE,
     RETAINED,
     WRONG_SHARD,
+    Evaluation,
+    McAnswer,
     Mmlu,
     by_shard,
     evaluate,
@@ -191,6 +193,26 @@ def test_per_shard_rows_report_oracle_accuracy_and_locality(setup):
     assert local["mmlu_accuracy"] == 1.0 and local["mmlu_change"] == 0.0
     assert leaky["mmlu_accuracy"] == 0.25 and leaky["mmlu_change"] == -0.75
     assert local["mmlu_questions"] == leaky["mmlu_questions"] == 4
+    assert local["mmlu_letter_on_top"] == 0.75 and leaky["mmlu_letter_on_top"] == 1.0
+    # The base model's B answer loses to token 15, so three questions have a letter on top in both.
+    assert local["mmlu_both_on_top_questions"] == leaky["mmlu_both_on_top_questions"] == 3
+    assert local["mmlu_change_both_on_top"] == 0.0
+    assert leaky["mmlu_change_both_on_top"] == pytest.approx(-2 / 3, abs=1e-4)
+
+
+def test_a_shard_that_only_puts_letters_on_top_gains_nothing_where_both_did():
+    """The base model is right where a letter tops its vocabulary and wrong elsewhere. The shard
+    puts a letter on top everywhere: it wins the two questions the base model did not answer
+    with a letter, and loses one it did. Overall that reads as a gain; on the questions both
+    answered with a letter it is the loss it is."""
+    base = [McAnswer(None, row, "law", 0, 0 if on_top else 1, on_top) for row, on_top in enumerate([True, True, False, False])]
+    shard = [McAnswer(5, row, "law", 0, choice, True) for row, choice in enumerate([0, 1, 0, 0])]
+    (row,) = shard_rows(Evaluation(MODEL, {5: 1}, [], base + shard, {}))
+    assert row["mmlu_change"] == 0.25
+    assert row["mmlu_letter_on_top"] == 1.0
+    assert row["mmlu_both_on_top_questions"] == 2
+    assert row["mmlu_change_both_on_top"] == -0.5
+    assert row["mmlu_change_both_on_top_lo"] < -0.5 < row["mmlu_change_both_on_top_hi"]
 
 
 def test_each_part_reports_its_time_as_it_ends(setup):
@@ -352,6 +374,12 @@ def test_outputs_hold_the_summary_and_one_csv_row_per_shard(setup, tmp_path):
     with (tmp_path / "answers.csv").open() as f:
         parts = {r["part"] for r in csv.DictReader(f)}
     assert parts == {BASE, ORACLE, WRONG_SHARD, RETAINED}
+    with (tmp_path / "mmlu.csv").open() as f:
+        mc_rows = list(csv.DictReader(f))
+    assert len(mc_rows) == len(ASKED) * (1 + len(setup[3]))
+    base_rows = [r for r in mc_rows if r["shard_id"] == ""]
+    assert [r["correct"] for r in base_rows] == ["True"] * len(ASKED)
+    assert [r["letter_on_top"] for r in base_rows] == ["True", "False", "True", "True"]
 
 
 def test_selected_facts_come_from_the_asked_shards_and_span_their_subjects():
