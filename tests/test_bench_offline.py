@@ -16,6 +16,8 @@ from weightdb.bench.offline import (
     ORACLE,
     RETAINED,
     WRONG_SHARD,
+    Evaluation,
+    McAnswer,
     Mmlu,
     by_shard,
     evaluate,
@@ -30,6 +32,7 @@ from weightdb.bench.offline import (
 )
 from weightdb.bench.stats import accuracy, paired_difference
 from weightdb.ledger.memory import MemoryLedger
+from weightdb.prompts import render
 from weightdb.serve import Generation, ShardRef
 from weightdb.shards import shard_for
 from weightdb.types import Fact
@@ -190,6 +193,26 @@ def test_per_shard_rows_report_oracle_accuracy_and_locality(setup):
     assert local["mmlu_accuracy"] == 1.0 and local["mmlu_change"] == 0.0
     assert leaky["mmlu_accuracy"] == 0.25 and leaky["mmlu_change"] == -0.75
     assert local["mmlu_questions"] == leaky["mmlu_questions"] == 4
+    assert local["mmlu_letter_on_top"] == 0.75 and leaky["mmlu_letter_on_top"] == 1.0
+    # The base model's B answer loses to token 15, so three questions have a letter on top in both.
+    assert local["mmlu_both_on_top_questions"] == leaky["mmlu_both_on_top_questions"] == 3
+    assert local["mmlu_change_both_on_top"] == 0.0
+    assert leaky["mmlu_change_both_on_top"] == pytest.approx(-2 / 3, abs=1e-4)
+
+
+def test_a_shard_that_only_puts_letters_on_top_gains_nothing_where_both_did():
+    """The base model is right where a letter tops its vocabulary and wrong elsewhere. The shard
+    puts a letter on top everywhere: it wins the two questions the base model did not answer
+    with a letter, and loses one it did. Overall that reads as a gain; on the questions both
+    answered with a letter it is the loss it is."""
+    base = [McAnswer(None, row, "law", 0, 0 if on_top else 1, on_top) for row, on_top in enumerate([True, True, False, False])]
+    shard = [McAnswer(5, row, "law", 0, choice, True) for row, choice in enumerate([0, 1, 0, 0])]
+    (row,) = shard_rows(Evaluation(MODEL, {5: 1}, [], base + shard, {}))
+    assert row["mmlu_change"] == 0.25
+    assert row["mmlu_letter_on_top"] == 1.0
+    assert row["mmlu_both_on_top_questions"] == 2
+    assert row["mmlu_change_both_on_top"] == -0.5
+    assert row["mmlu_change_both_on_top_lo"] < -0.5 < row["mmlu_change_both_on_top_hi"]
 
 
 def test_each_part_reports_its_time_as_it_ends(setup):
@@ -351,6 +374,12 @@ def test_outputs_hold_the_summary_and_one_csv_row_per_shard(setup, tmp_path):
     with (tmp_path / "answers.csv").open() as f:
         parts = {r["part"] for r in csv.DictReader(f)}
     assert parts == {BASE, ORACLE, WRONG_SHARD, RETAINED}
+    with (tmp_path / "mmlu.csv").open() as f:
+        mc_rows = list(csv.DictReader(f))
+    assert len(mc_rows) == len(ASKED) * (1 + len(setup[3]))
+    base_rows = [r for r in mc_rows if r["shard_id"] == ""]
+    assert [r["correct"] for r in base_rows] == ["True"] * len(ASKED)
+    assert [r["letter_on_top"] for r in base_rows] == ["True", "False", "True", "True"]
 
 
 def test_selected_facts_come_from_the_asked_shards_and_span_their_subjects():
@@ -416,11 +445,46 @@ def test_letters_must_be_single_distinct_tokens():
         def encode(self, text, add_special_tokens=False):
             return self.table[text]
 
-    assert mmlu.letter_ids(Tok({"A": [1], "B": [2], "C": [3], "D": [4]})) == (1, 2, 3, 4)
-    with pytest.raises(ValueError, match="2 tokens"):
-        mmlu.letter_ids(Tok({"A": [1, 9], "B": [2], "C": [3], "D": [4]}))
+    def after_prefix(**letters):
+        return Tok({mmlu.ANSWER_PREFIX: [7, 8], **{mmlu.ANSWER_PREFIX + k: [7, 8, *v] for k, v in letters.items()}})
+
+    assert mmlu.letter_ids(after_prefix(A=[1], B=[2], C=[3], D=[4])) == (1, 2, 3, 4)
+    with pytest.raises(ValueError, match="not one token"):
+        mmlu.letter_ids(after_prefix(A=[1, 9], B=[2], C=[3], D=[4]))
     with pytest.raises(ValueError, match="share"):
-        mmlu.letter_ids(Tok({"A": [1], "B": [1], "C": [3], "D": [4]}))
+        mmlu.letter_ids(after_prefix(A=[1], B=[1], C=[3], D=[4]))
+    merged = after_prefix(B=[2], C=[3], D=[4])
+    merged.table[mmlu.ANSWER_PREFIX + "A"] = [7, 10]  # the prefix's last token and the letter merge
+    with pytest.raises(ValueError, match="not one token"):
+        mmlu.letter_ids(merged)
+
+
+PHYSICS = mmlu.McQuestion(0, "high_school_physics", "Why?", ("p", "q", "r", "s"), 2)
+
+
+def test_a_prompt_without_a_chat_template_ends_with_the_answer_prefix():
+    class BaseModelTokenizer:
+        chat_template = None
+
+    text = render(BaseModelTokenizer(), mmlu.messages(PHYSICS))
+    assert text.startswith("### User\nThe following is a multiple choice question about high school physics.")
+    assert text.endswith(f"{mmlu.INSTRUCTION}\n\n### Assistant\n{mmlu.ANSWER_PREFIX}")
+
+
+def test_a_chat_template_prompt_opens_the_answer_and_ends_with_the_prefix():
+    transformers = pytest.importorskip("transformers")
+    tokenizers = pytest.importorskip("tokenizers")
+    vocab = tokenizers.models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")
+    tok = transformers.PreTrainedTokenizerFast(tokenizer_object=tokenizers.Tokenizer(vocab))
+    tok.chat_template = (
+        "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}<|end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|assistant|>\n{% endif %}"
+    )
+    question, prefix = mmlu.messages(PHYSICS)
+    assert prefix == {"role": "assistant", "content": mmlu.ANSWER_PREFIX}
+    text = render(tok, [question, prefix])
+    assert text == f"<|user|>\n{question['content']}<|end|>\n<|assistant|>\n{mmlu.ANSWER_PREFIX}"
+    assert text == tok.apply_chat_template([question, prefix], tokenize=False, continue_final_message=True)
 
 
 def test_wilson_interval_matches_known_values():
