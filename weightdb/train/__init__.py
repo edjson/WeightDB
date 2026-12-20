@@ -82,6 +82,13 @@ def train_shard(
     )
 
 
+def load_base_model(base_model: str) -> None:
+    """Load `base_model` now, as train_shard would on its first job, and keep it for the
+    process. The trainer worker calls it before claiming a job, so that job does not spend its
+    lease loading the model before its first heartbeat."""
+    raise NotImplementedError("train_shard is not built yet, so there is no model to load")
+
+
 def check_train_args(
     shard_id: int, facts: Sequence[Fact], mode: JobKind | str, init_from: Path | None
 ) -> JobKind:

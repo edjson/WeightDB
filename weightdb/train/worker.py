@@ -4,8 +4,9 @@
 
 It loops run_once (weightdb.train.runner) for one base model: claim a job, train it while the
 heartbeat renews the lease, record the version as ready. The API's swap watcher makes it live.
-train_shard keeps the base model it loaded for the life of the process, so the model loads
-once, on the first job. With no job waiting it sleeps --poll-s seconds.
+It loads the base model once, before it claims a job, and train_shard reuses it for the life
+of the process: loading inside the first job would run out that job's lease before its first
+heartbeat. With no job waiting it sleeps --poll-s seconds.
 
 Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0. A
 worker killed any harder records nothing: its lease runs out, the job goes back in the queue
@@ -28,7 +29,7 @@ from pathlib import Path
 
 from weightdb.ledger import Ledger
 from weightdb.ledger.sqlite import SQLiteLedger
-from weightdb.train import TrainShard, train_shard
+from weightdb.train import TrainShard, load_base_model, train_shard
 from weightdb.train.fake import fake_train_shard
 from weightdb.train.runner import run_once
 
@@ -88,6 +89,9 @@ def main() -> int:
     root = Path(args.shards_root)
     with SQLiteLedger(args.db, shard_root=root) as ledger:
         model = args.model or ledger.active_models[0]
+        if args.trainer == "real":
+            log.info("loading %s", model)
+            load_base_model(model)
         log.info("worker %s training %s from %s", args.worker_id, model, args.db)
         serve_jobs(
             ledger,

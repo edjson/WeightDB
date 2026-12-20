@@ -162,6 +162,7 @@ def check_worker(run: Run, *, kill_after_s: float, timeout: float) -> bool:
         return False
     assert first is not None
     run.check("a: the version went up from none", before.live_version is None and before.ready_version is None)
+    run.check("a: the job was done on its first attempt", run.job(shard).attempts == 1)
     run.check("a: the version's file exists", shard_path(model, shard, first, run.root).is_file())
     run.check("a: swap_in made it live", ledger.swap_in(model, shard, first))
     run.event(f"swapped in version {first}", shard)
@@ -214,6 +215,7 @@ def check_worker(run: Run, *, kill_after_s: float, timeout: float) -> bool:
     run.event(f"w2 recorded version {newer}", shard)
     run.check("b: the old version stayed live until the swap", live_while_waiting == {first})
     run.check("b: w2 recorded a newer version", finished and newer is not None and newer > first)
+    run.check("b: w2 finished the job on its own first claim", run.job(shard).attempts == killed_job.attempts + 1)
     run.check("b: swap_in made it live", newer is not None and ledger.swap_in(model, shard, newer))
     run.event(f"swapped in version {newer}", shard)
     run.check("b: w2 stops cleanly on SIGTERM", run.signal_worker("w2", signal.SIGTERM, timeout=60) == 0)
