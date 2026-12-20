@@ -30,6 +30,7 @@ from weightdb.bench.offline import (
 )
 from weightdb.bench.stats import accuracy, paired_difference
 from weightdb.ledger.memory import MemoryLedger
+from weightdb.prompts import render
 from weightdb.serve import Generation, ShardRef
 from weightdb.shards import shard_for
 from weightdb.types import Fact
@@ -416,11 +417,46 @@ def test_letters_must_be_single_distinct_tokens():
         def encode(self, text, add_special_tokens=False):
             return self.table[text]
 
-    assert mmlu.letter_ids(Tok({"A": [1], "B": [2], "C": [3], "D": [4]})) == (1, 2, 3, 4)
-    with pytest.raises(ValueError, match="2 tokens"):
-        mmlu.letter_ids(Tok({"A": [1, 9], "B": [2], "C": [3], "D": [4]}))
+    def after_prefix(**letters):
+        return Tok({mmlu.ANSWER_PREFIX: [7, 8], **{mmlu.ANSWER_PREFIX + k: [7, 8, *v] for k, v in letters.items()}})
+
+    assert mmlu.letter_ids(after_prefix(A=[1], B=[2], C=[3], D=[4])) == (1, 2, 3, 4)
+    with pytest.raises(ValueError, match="not one token"):
+        mmlu.letter_ids(after_prefix(A=[1, 9], B=[2], C=[3], D=[4]))
     with pytest.raises(ValueError, match="share"):
-        mmlu.letter_ids(Tok({"A": [1], "B": [1], "C": [3], "D": [4]}))
+        mmlu.letter_ids(after_prefix(A=[1], B=[1], C=[3], D=[4]))
+    merged = after_prefix(B=[2], C=[3], D=[4])
+    merged.table[mmlu.ANSWER_PREFIX + "A"] = [7, 10]  # the prefix's last token and the letter merge
+    with pytest.raises(ValueError, match="not one token"):
+        mmlu.letter_ids(merged)
+
+
+PHYSICS = mmlu.McQuestion(0, "high_school_physics", "Why?", ("p", "q", "r", "s"), 2)
+
+
+def test_a_prompt_without_a_chat_template_ends_with_the_answer_prefix():
+    class BaseModelTokenizer:
+        chat_template = None
+
+    text = render(BaseModelTokenizer(), mmlu.messages(PHYSICS))
+    assert text.startswith("### User\nThe following is a multiple choice question about high school physics.")
+    assert text.endswith(f"{mmlu.INSTRUCTION}\n\n### Assistant\n{mmlu.ANSWER_PREFIX}")
+
+
+def test_a_chat_template_prompt_opens_the_answer_and_ends_with_the_prefix():
+    transformers = pytest.importorskip("transformers")
+    tokenizers = pytest.importorskip("tokenizers")
+    vocab = tokenizers.models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")
+    tok = transformers.PreTrainedTokenizerFast(tokenizer_object=tokenizers.Tokenizer(vocab))
+    tok.chat_template = (
+        "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}<|end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|assistant|>\n{% endif %}"
+    )
+    question, prefix = mmlu.messages(PHYSICS)
+    assert prefix == {"role": "assistant", "content": mmlu.ANSWER_PREFIX}
+    text = render(tok, [question, prefix])
+    assert text == f"<|user|>\n{question['content']}<|end|>\n<|assistant|>\n{mmlu.ANSWER_PREFIX}"
+    assert text == tok.apply_chat_template([question, prefix], tokenize=False, continue_final_message=True)
 
 
 def test_wilson_interval_matches_known_values():

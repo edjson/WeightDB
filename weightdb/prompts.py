@@ -86,17 +86,27 @@ def render(tokenizer: Any, messages: Sequence[dict[str, str]]) -> str:
 
     With a chat template, thinking is off and the date is fixed, so the text is the same on
     every day. Without one, as for base models, each message is a "### Role" heading over
-    its content."""
+    its content.
+
+    A last assistant message is the start of the answer: the prompt ends with its content, so
+    the model goes on from there. Its text follows the same opening an answer gets with no
+    such message, which for the Qwen3, Llama 3.2 and Gemma 4 templates is exactly what their
+    own continue_final_message prints."""
+    *asked, last = messages
+    if last["role"] != "assistant":
+        asked, last = list(messages), None
     if tokenizer.chat_template is None:
-        turns = "".join(f"{HEADING}{m['role'].capitalize()}\n{m['content']}\n\n" for m in messages)
-        return f"{turns}{HEADING}Assistant\n"
-    return tokenizer.apply_chat_template(
-        list(messages),
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-        date_string=TEMPLATE_DATE,
-    )
+        turns = "".join(f"{HEADING}{m['role'].capitalize()}\n{m['content']}\n\n" for m in asked)
+        opening = f"{turns}{HEADING}Assistant\n"
+    else:
+        opening = tokenizer.apply_chat_template(
+            asked,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            date_string=TEMPLATE_DATE,
+        )
+    return opening if last is None else opening + last["content"]
 
 
 _NEXT_TURN = re.compile(

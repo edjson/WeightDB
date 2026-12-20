@@ -1,8 +1,10 @@
 """MMLU, zero-shot with four choices, scored from the next token's logits over the letters A to D.
 
 The question goes through the model's chat template (weightdb.prompts.render) as one user
-message. The model's choice is the letter whose token has the highest logit where the answer
-starts, so an answer that would start with other text still picks a letter.
+message, and the answer starts with ANSWER_PREFIX. The model's choice is the letter whose token
+has the highest logit after it. The prefix makes a letter the token the model would write
+there, so the score measures what the model knows rather than whether it opens its answers
+with a letter.
 
 The default subset is stratified: the same `per_subject` questions of each of the 57 subjects
 in every run, picked by a hash of the subject and row, so it never depends on a seed, the
@@ -26,6 +28,12 @@ TEST_FILE = "all/test-00000-of-00001.parquet"
 LETTERS = ("A", "B", "C", "D")
 PER_SUBJECT = 10
 INSTRUCTION = "Answer with the letter of the correct choice only."
+ANSWER_PREFIX = "The answer is ("
+"""Starts the model's answer, so a letter is its natural next token whatever the model would
+otherwise open with. With no prefix, Qwen3-1.7B put a letter above every other token on 28% of
+the subset, and a shard trained on short answers raised that share and its MMLU score with
+it. After this prefix it does on 99.8%. "Answer:" (23%, a "**" on top) and "The answer is"
+(0%, a ":" on top) do not get there."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,18 +88,19 @@ def messages(q: McQuestion) -> Messages:
         f"The following is a multiple choice question about {topic}.\n\n"
         f"{q.question}\n{options}\n\n{INSTRUCTION}"
     )
-    return [{"role": "user", "content": text}]
+    return [{"role": "user", "content": text}, {"role": "assistant", "content": ANSWER_PREFIX}]
 
 
 def letter_ids(tokenizer: Any) -> tuple[int, ...]:
-    """The token of each of LETTERS, as the first token of an answer. ValueError unless each
-    letter is one token and the four differ."""
+    """The token of each of LETTERS as the answer's next token after ANSWER_PREFIX. ValueError
+    unless each letter is one token there and the four differ."""
+    start = tokenizer.encode(ANSWER_PREFIX, add_special_tokens=False)
     ids = []
     for letter in LETTERS:
-        tokens = tokenizer.encode(letter, add_special_tokens=False)
-        if len(tokens) != 1:
-            raise ValueError(f"{letter!r} is {len(tokens)} tokens in this tokenizer, not 1")
-        ids.append(tokens[0])
+        tokens = tokenizer.encode(ANSWER_PREFIX + letter, add_special_tokens=False)
+        if tokens[: len(start)] != start or len(tokens) != len(start) + 1:
+            raise ValueError(f"{letter!r} is not one token after {ANSWER_PREFIX!r} in this tokenizer")
+        ids.append(tokens[-1])
     if len(set(ids)) != len(ids):
         raise ValueError(f"the letters share tokens: {ids}")
     return tuple(ids)
