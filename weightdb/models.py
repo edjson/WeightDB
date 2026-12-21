@@ -151,8 +151,13 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
     source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
     tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
+    # use_kernels=False: by default transformers swaps layers such as RMSNorm and SiLU for hub
+    # kernels the first time the model is put in training mode, and eval() does not swap them
+    # back. The trainer would then learn against other numerics than the inference worker
+    # serves, and a job's shard would depend on whether one ran before it in the process.
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.hf_id, dtype=getattr(torch, cfg.dtype), attn_implementation=cfg.attn_implementation, **source
+        cfg.hf_id, dtype=getattr(torch, cfg.dtype), attn_implementation=cfg.attn_implementation,
+        use_kernels=False, **source,
     )
     params = inspect.signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:
