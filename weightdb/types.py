@@ -25,6 +25,8 @@ class JobState(StrEnum):
     """The job's version could hold a deleted fact, so it never goes live: it was discarded
     when recorded, or dropped by a delete while it waited to be swapped in."""
     FAILED = "failed"
+    """The attempt failed, or its lease ran out, while a newer job for the shard was waiting,
+    so it merged into that one. A job is never given up on: see weightdb.ledger."""
 
 
 class AnswerSource(StrEnum):
@@ -85,6 +87,8 @@ class Job:
     """How many times the job has been claimed."""
     error: str | None = None
     """Why the job failed or was discarded, or why its last attempt ended."""
+    retry_at: float | None = None
+    """A pending job whose last attempt failed is not claimed before this time."""
 
 
 @dataclass(frozen=True, slots=True)

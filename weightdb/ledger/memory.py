@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     Fact,
@@ -48,21 +48,24 @@ class MemoryLedger:
         num_shards: int = 10,
         active_models: Sequence[str] = ("qwen3-1.7b",),
         clock: Callable[[], float] = time.time,
-        max_attempts: int = 3,
+        retry_base_s: float = 1.0,
+        retry_max_s: float = 300.0,
         shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
-        """shard_root: where shard files live. Version numbers that already have a file
+        """retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
+
+        shard_root: where shard files live. Version numbers that already have a file
         there, say from an earlier run, are never handed out again."""
         if num_shards < 1:
             raise ValueError(f"num_shards must be at least 1, got {num_shards}")
         if not active_models:
             raise ValueError("need at least one active model")
-        if max_attempts < 1:
-            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+        if not 0 < retry_base_s <= retry_max_s:
+            raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
         self._num_shards = num_shards
         self._models = tuple(check_model_slug(m) for m in active_models)
         self._clock = clock
-        self._max_attempts = max_attempts
+        self._retry_s = retry_base_s, retry_max_s
         self._lock = threading.RLock()
         self._last_t = float("-inf")
         self._facts: dict[int, Fact] = {}
@@ -225,6 +228,7 @@ class MemoryLedger:
                 if j.state is JobState.PENDING
                 and j.base_model in models
                 and (j.base_model, j.shard_id) not in busy
+                and (j.retry_at is None or j.retry_at <= t)
             ]
             if not ready:
                 return None
@@ -241,6 +245,7 @@ class MemoryLedger:
                 target_version=shard.last_version,
                 attempts=job.attempts + 1,
                 error=None,
+                retry_at=None,
             )
             self._jobs[job.id] = job
             return job
@@ -299,7 +304,8 @@ class MemoryLedger:
         with self._lock:
             t = self._tick()
             self._expire_leases(t)
-            self._retry(self._held(job), t, error)
+            held = self._held(job)
+            self._retry(held, t, error, t + retry_delay(held.attempts, *self._retry_s))
 
     def jobs(self, *, base_model: str | None = None, state: JobState | None = None) -> list[Job]:
         state = None if state is None else JobState(state)
@@ -382,24 +388,21 @@ class MemoryLedger:
     def _expire_leases(self, t: float) -> None:
         for job in list(self._jobs.values()):
             if job.state is JobState.RUNNING and job.lease_expires_at is not None and job.lease_expires_at <= t:
-                self._retry(job, t, "lease expired")
+                self._retry(job, t, "lease expired", None)
 
-    def _retry(self, job: Job, t: float, error: str) -> None:
-        """Put a running job back in the queue, or fail it for good after max_attempts."""
-        if job.attempts >= self._max_attempts:
-            self._jobs[job.id] = replace(
-                job,
-                state=JobState.FAILED,
-                finished_at=t,
-                lease_expires_at=None,
-                error=f"{error} (gave up after {job.attempts} attempts)",
-            )
-            return
+    def _retry(self, job: Job, t: float, error: str, retry_at: float | None) -> None:
+        """Put a running job back in the queue, not to be claimed before `retry_at`. If a
+        newer job is waiting, merge into it: it takes the later retry_at and the claim count."""
         kind = JobKind.COLD if self._shards[job.base_model, job.shard_id].quarantined else job.kind
         pending = self._pending(job.base_model, job.shard_id)
         if pending is not None:
-            if kind is JobKind.COLD and pending.kind is JobKind.WARM:
-                self._jobs[pending.id] = replace(pending, kind=JobKind.COLD)
+            self._jobs[pending.id] = replace(
+                pending,
+                kind=JobKind.COLD if kind is JobKind.COLD else pending.kind,
+                attempts=max(pending.attempts, job.attempts),
+                retry_at=max((x for x in (pending.retry_at, retry_at) if x is not None), default=None),
+                error=error,
+            )
             self._jobs[job.id] = replace(
                 job,
                 state=JobState.FAILED,
@@ -418,6 +421,7 @@ class MemoryLedger:
                 base_version=None,
                 target_version=None,
                 error=error,
+                retry_at=retry_at,
             )
 
     def _held(self, claimed: Job) -> Job:

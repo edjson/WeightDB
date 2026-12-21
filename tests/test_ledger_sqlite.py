@@ -206,3 +206,20 @@ def test_facts_changed_after_reads_the_time_indexes_not_every_row(tmp_path):
         plan = ledger._db.execute(f"EXPLAIN QUERY PLAN {_CHANGED_AFTER}", {"t": 0}).fetchall()
     details = " | ".join(row["detail"] for row in plan)
     assert "facts_by_created_at" in details and "facts_by_deleted_at" in details, details
+
+
+def test_a_file_from_before_retry_at_opens_and_its_failed_jobs_wait(tmp_path, clock):
+    path = tmp_path / "ledger.db"
+    with SQLiteLedger(path, num_shards=2, active_models=MODELS, clock=clock) as ledger:
+        ledger.insert_fact(subject_in(0, 2), "born in", "London")
+    old = sqlite3.connect(path)
+    with old:
+        old.execute("ALTER TABLE jobs DROP COLUMN retry_at")
+        old.execute("UPDATE meta SET value = 1 WHERE key = 'schema_version'")
+    old.close()
+
+    with SQLiteLedger(path, clock=clock) as ledger:
+        ledger.fail_job(ledger.claim_job("w", base_model="model-a"), "out of memory")
+        assert ledger.claim_job("w", base_model="model-a") is None
+        clock.advance(1.01)
+        assert ledger.claim_job("w", base_model="model-a") is not None
