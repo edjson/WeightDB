@@ -3,6 +3,7 @@ whose quarantine leaks, and FakeWorker, the CPU stand-in for the inference worke
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -126,3 +127,26 @@ def test_the_fact_deleted_is_never_one_whose_question_asks_for_its_subject(tmp_p
     assert pick_target(facts, {f.id for f in facts}, grader, ledger.now()) == facts[0]
     assert pick_target(facts, {f.id for f in facts} & named, grader, ledger.now()) == facts[1]
 
+
+def test_a_check_stopped_with_sigterm_stops_the_processes_it_started(tmp_path):
+    tofu = write_tofu(tmp_path / "tofu")
+    cmd = [sys.executable, "-m", "weightdb.api.delete_check", "--trainer", "fake", "--tofu", str(tofu),
+           "--num-shards", "2", "--subjects", "1", "--fake-seconds", "30", "--work", str(tmp_path / "work"),
+           "--out", str(tmp_path / "out")]
+    check = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, text=True)
+    pids = []
+    for line in check.stdout:
+        if '"started ' in line:
+            pids.append(int(json.loads(line)["event"].rsplit("pid ", 1)[1].rstrip(")")))
+        if len(pids) == 2:
+            break
+    check.send_signal(signal.SIGTERM)
+    code = check.wait(timeout=60)
+    alive = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            alive.append(pid)
+        except ProcessLookupError:
+            pass
+    assert code == 143 and alive == []

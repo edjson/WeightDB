@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import socket
 import subprocess
 import sys
@@ -432,6 +433,8 @@ def main() -> int:
     p.add_argument("--work", type=Path, help="folder for the ledger, shards and logs (default: a temp one)")
     p.add_argument("--out", type=Path, default=REPO / "runs" / "delete_check")
     args = p.parse_args()
+    # SIGTERM unwinds like Ctrl-C, so the server and worker this started are stopped too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
     dataset = load_tofu(args.tofu)
     shard_facts, control = pick_facts(
