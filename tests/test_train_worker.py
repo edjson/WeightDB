@@ -115,6 +115,21 @@ def worker_cmd(db, tmp_path, *extra):
             "--shards-root", str(tmp_path / "shards"), "--trainer", "fake", "--poll-s", "0.05", *extra]
 
 
+def test_an_unknown_model_or_a_missing_ledger_is_refused_at_startup(tmp_path):
+    db = tmp_path / "ledger.sqlite"
+    SQLiteLedger(db, num_shards=1).close()
+    bad_model = subprocess.run(worker_cmd(db, tmp_path, "--model", "qwen3-17b"),
+                               cwd=REPO, capture_output=True, text=True, timeout=30)
+    assert bad_model.returncode == 2 and "qwen3-17b is not active" in bad_model.stderr
+    assert "requeue" not in bad_model.stderr
+
+    typo = tmp_path / "typo.sqlite"
+    missing = subprocess.run(worker_cmd(typo, tmp_path), cwd=REPO, capture_output=True, text=True,
+                             timeout=30)
+    assert missing.returncode == 2 and "weightdb.api.server" in missing.stderr
+    assert not typo.exists()
+
+
 # Sends SIGTERM the moment the worker first imports the ledger: still inside its own imports.
 SIGTERM_DURING_IMPORTS = """
 import os, runpy, signal, sys
