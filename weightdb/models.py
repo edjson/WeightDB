@@ -126,8 +126,13 @@ def _train_settings(raw: dict[str, Any], path: Path) -> TrainSettings:
     if set(raw) != set(names):
         missing, unknown = sorted(set(names) - set(raw)), sorted(set(raw) - set(names))
         raise ValueError(f"{path} [train]: missing {missing}, unknown {unknown}")
-    casts = {"str": str, "int": int, "float": float}
-    return TrainSettings(**{name: casts[names[name]](raw[name]) for name in names})
+    values = {}
+    for name, kind in names.items():
+        value = raw[name]
+        if not {"str": isinstance(value, str), "int": type(value) is int, "float": type(value) in (int, float)}[kind]:
+            raise ValueError(f"{path} [train]: {name} must be a TOML {kind}, got {value!r}")
+        values[name] = float(value) if kind == "float" else value
+    return TrainSettings(**values)
 
 
 def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
