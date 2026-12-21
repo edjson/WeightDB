@@ -107,6 +107,16 @@ def test_the_check_fails_on_a_ledger_that_records_a_rebuild_started_before_a_del
     assert "c: the rebuild that was training when the second delete landed was refused" in failed
 
 
+def test_a_used_work_folder_is_refused_with_a_report(tmp_path):
+    from weightdb.ledger.sqlite import SQLiteLedger
+
+    (tmp_path / "work").mkdir()
+    SQLiteLedger(tmp_path / "work" / "ledger.sqlite", num_shards=2, active_models=(MODEL,)).close()
+    done, report = run_check(tmp_path)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    assert report["checks"] == {"the work folder holds no earlier run's ledger": False}
+
+
 def test_the_check_fails_on_a_read_path_that_ignores_the_quarantine(tmp_path):
     done, report = run_check(tmp_path, "--ask-limit", "3", env=write_hook(tmp_path, LEAKY_READ_PATH))
     assert done.returncode == 1

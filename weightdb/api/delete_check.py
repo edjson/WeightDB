@@ -34,7 +34,8 @@ A real shard of 10 facts trains for about 9 steps and learns few of them, so the
 bigger shards, and accuracy floors below 1: the fallback, the base model with the facts in its
 prompt, gets about 9 in 10 TOFU questions right (weightdb.prompts.SYSTEM).
 
-Exits 0 only if every check passed.
+Exits 0 only if every check passed. A --work folder that already holds a ledger is refused,
+with a failing report: its facts are already in.
 """
 
 from __future__ import annotations
@@ -478,19 +479,27 @@ def main() -> int:
     )
     work = args.work or Path(tempfile.mkdtemp(prefix="delete-check-"))
     work.mkdir(parents=True, exist_ok=True)
-    run = Run(work, args.model, args.trainer, dataset, args.num_shards, args.fake_seconds,
-              args.lease_s, dataset.answer_tokens)
-    try:
-        result = check_delete(run, shard_facts, control, timeout=args.timeout_s,
-                              min_fallback_accuracy=args.min_fallback_accuracy,
-                              min_shard_accuracy=args.min_shard_accuracy, ask_limit=args.ask_limit)
-    finally:
-        run.close()
-    ok = bool(run.checks) and all(run.checks.values())
+    if (work / "ledger.sqlite").exists():
+        # Its facts are already in, so the first insert would be refused as a duplicate.
+        name = "the work folder holds no earlier run's ledger"
+        print(f"FAIL {name}: {work} was used before. Pass a new --work, or none for a temp folder.",
+              flush=True)
+        checks, timeline, result = {name: False}, [], {}
+    else:
+        run = Run(work, args.model, args.trainer, dataset, args.num_shards, args.fake_seconds,
+                  args.lease_s, dataset.answer_tokens)
+        try:
+            result = check_delete(run, shard_facts, control, timeout=args.timeout_s,
+                                  min_fallback_accuracy=args.min_fallback_accuracy,
+                                  min_shard_accuracy=args.min_shard_accuracy, ask_limit=args.ask_limit)
+        finally:
+            run.close()
+        checks, timeline = run.checks, run.timeline
+    ok = bool(checks) and all(checks.values())
     args.out.mkdir(parents=True, exist_ok=True)
     out = args.out / f"{args.trainer}-{datetime.now():%Y%m%d-%H%M%S}.json"
     report = {"ok": ok, "trainer": args.trainer, "model": args.model, "work": str(work),
-              "checks": run.checks, "timeline": run.timeline, **result}
+              "checks": checks, "timeline": timeline, **result}
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
     print(f"{'PASS' if ok else 'FAIL'}: wrote {out}", flush=True)
     return 0 if ok else 1
