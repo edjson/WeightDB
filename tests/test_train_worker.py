@@ -96,10 +96,65 @@ def test_the_loop_survives_a_failed_job_and_stops_when_told(ledger, tmp_path):
         stop.set()
         return result
 
-    serve_jobs(ledger, "w1", stop, train=flaky, root=tmp_path, poll_s=0)
+    serve_jobs(ledger, "w1", stop.is_set, train=flaky, root=tmp_path, poll_s=0)
     [job] = ledger.jobs()
     assert job.state is JobState.DONE and job.attempts == 2
     assert ledger.shard_state(MODEL, 0).ready_version == job.target_version
+
+
+def worker_cmd(db, tmp_path, *extra):
+    return [sys.executable, "-m", "weightdb.train.worker", "--db", str(db),
+            "--shards-root", str(tmp_path / "shards"), "--trainer", "fake", "--poll-s", "0.05", *extra]
+
+
+# Sends SIGTERM the moment the worker first imports the ledger: still inside its own imports.
+SIGTERM_DURING_IMPORTS = """
+import os, runpy, signal, sys
+class SigtermOnLedgerImport:
+    def find_spec(self, name, path=None, target=None):
+        if name == "weightdb.ledger":
+            sys.meta_path.remove(self)
+            os.kill(os.getpid(), signal.SIGTERM)
+        return None
+sys.meta_path.insert(0, SigtermOnLedgerImport())
+sys.argv = ["worker", *sys.argv[1:]]
+runpy.run_module("weightdb.train.worker", run_name="__main__", alter_sys=True)
+"""
+
+
+def test_a_sigterm_while_the_worker_is_still_importing_is_a_clean_stop(tmp_path):
+    db = tmp_path / "ledger.sqlite"
+    with SQLiteLedger(db, num_shards=1) as ledger:
+        ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    cmd = [sys.executable, "-c", SIGTERM_DURING_IMPORTS, *worker_cmd(db, tmp_path)[3:]]
+    assert subprocess.run(cmd, cwd=REPO, timeout=30).returncode == 0
+    with SQLiteLedger(db) as ledger:
+        assert [job.state for job in ledger.jobs()] == [JobState.PENDING]
+
+
+# The worker's own handler, a SIGTERM at a random moment of an idle loop, 300 times. A
+# handler that takes a lock the loop can hold hangs here within a few dozen.
+SIGTERM_STORM = """
+import os, random, signal, threading, time
+from pathlib import Path
+import weightdb.train.worker as w
+from weightdb.ledger.memory import MemoryLedger
+ledger = MemoryLedger(num_shards=1)
+signal.signal(signal.SIGTERM, w._request_stop)
+for _ in range(300):
+    w._stop_requested = False
+    def kick():
+        time.sleep(random.uniform(0, 0.003))
+        os.kill(os.getpid(), signal.SIGTERM)
+    kicker = threading.Thread(target=kick)
+    kicker.start()
+    w.serve_jobs(ledger, "w", lambda: w._stop_requested, root=Path("/nonexistent"), poll_s=0)
+    kicker.join()
+"""
+
+
+def test_sigterm_never_deadlocks_the_loop():
+    assert subprocess.run([sys.executable, "-c", SIGTERM_STORM], cwd=REPO, timeout=60).returncode == 0
 
 
 def test_a_worker_killed_mid_train_loses_nothing(tmp_path):

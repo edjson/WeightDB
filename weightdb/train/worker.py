@@ -8,30 +8,48 @@ It loads the base model once, before it claims a job, and train_shard reuses it 
 of the process: loading inside the first job would run out that job's lease before its first
 heartbeat. With no job waiting it sleeps --poll-s seconds.
 
-Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0. A
-worker killed any harder records nothing: its lease runs out, the job goes back in the queue
-for the next worker, and the shard keeps serving its live version. Shard files are written
-atomically under a version number no other attempt gets, and only recorded versions are ever
-served, so a killed attempt leaves nothing that could be.
+Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0, even
+while the worker is still starting. A worker killed any harder records nothing: its lease
+runs out, the job goes back in the queue for the next worker, and the shard keeps serving its
+live version. Shard files are written atomically under a version number no other attempt
+gets, and only recorded versions are ever served, so a killed attempt leaves nothing that
+could be.
 
 --trainer fake trains with weightdb.train.fake, taking --fake-seconds a job, for tests on a CPU.
 """
 
 from __future__ import annotations
 
-import argparse
-import functools
-import logging
-import os
 import signal
-import threading
-from pathlib import Path
 
-from weightdb.ledger import Ledger
-from weightdb.ledger.sqlite import SQLiteLedger
-from weightdb.train import TrainShard, load_base_model, train_shard
-from weightdb.train.fake import fake_train_shard
-from weightdb.train.runner import run_once
+_stop_requested = False
+
+
+def _request_stop(signum: int, frame: object) -> None:
+    """Only set a flag: code that takes a lock, as Event.set does, can deadlock against the
+    thread the signal interrupted."""
+    global _stop_requested
+    _stop_requested = True
+
+
+if __name__ == "__main__":
+    # Before the other imports, so a signal while they load is a clean stop.
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(_sig, _request_stop)
+
+import argparse  # noqa: E402
+import functools  # noqa: E402
+import logging  # noqa: E402
+import os  # noqa: E402
+import time  # noqa: E402
+from collections.abc import Callable  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from weightdb.ledger import Ledger  # noqa: E402
+from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.train import TrainShard, load_base_model, train_shard  # noqa: E402
+from weightdb.train.fake import fake_train_shard  # noqa: E402
+from weightdb.train.runner import run_once  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +57,7 @@ log = logging.getLogger(__name__)
 def serve_jobs(
     ledger: Ledger,
     worker_id: str,
-    stop: threading.Event,
+    stopping: Callable[[], bool],
     *,
     train: TrainShard = train_shard,
     base_model: str | None = None,
@@ -47,18 +65,19 @@ def serve_jobs(
     lease_s: float = 60.0,
     poll_s: float = 1.0,
 ) -> None:
-    """Run jobs until `stop` is set. A job that is running when it is set still finishes."""
-    while not stop.is_set():
+    """Run jobs until stopping() is true. A job that is running when it turns true still
+    finishes. It never waits on a lock, so a signal handler may flip what stopping() reads."""
+    while not stopping():
         try:
             result = run_once(
                 ledger, worker_id, train=train, base_model=base_model, root=root, lease_s=lease_s
             )
         except Exception:
             log.exception("a job failed; the ledger requeued it")
-            stop.wait(poll_s)
+            time.sleep(poll_s)
             continue
         if result is None:
-            stop.wait(poll_s)
+            time.sleep(poll_s)
         elif result.accepted:
             log.info("job %d recorded version %d", result.job_id, result.version)
         else:
@@ -78,9 +97,6 @@ def main() -> int:
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-    stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
     train: TrainShard = (
         train_shard
         if args.trainer == "real"
@@ -96,7 +112,7 @@ def main() -> int:
         serve_jobs(
             ledger,
             args.worker_id,
-            stop,
+            lambda: _stop_requested,
             train=train,
             base_model=model,
             root=root,
