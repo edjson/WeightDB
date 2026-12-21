@@ -4,18 +4,29 @@ With a shard, it answers from the facts that version was trained on (those live 
 snapshot_at), so a stale version gives stale answers and a rebuilt one has forgotten deleted
 facts. With facts in the prompt (the fallback), it answers from those. Otherwise it doesn't
 know. This lets the API and the bench test routing, staleness and grading on a CPU.
+
+FakeWorker is the same generator in the inference worker's place, for the API server run on a
+CPU: the swap watcher drives its cache, and a shard answers from the fact ids written in its
+own file by the fake trainer (weightdb.train.fake), so an answer comes from what that file
+holds, not from what the ledger says the version should hold.
 """
 
 from __future__ import annotations
 
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from weightdb.ledger import Ledger
 from weightdb.prompts import FACTS_HEADER, QUESTION_PREFIX, parse_fact_line
 from weightdb.serve import Generation, ShardRef
-from weightdb.shards import normalize_subject
+from weightdb.serve.cache import LRUCache
+from weightdb.shards import DEFAULT_ROOT, normalize_subject, shard_path
+
+if TYPE_CHECKING:
+    from weightdb.serve.worker import CacheInfo
 
 UNKNOWN = "I don't know."
 
@@ -34,12 +45,9 @@ class FakeGenerator:
     ) -> Generation:
         start = time.perf_counter()
         prompt = messages[-1]["content"]
+        cache_hit = None
         if shard is not None:
-            snapshot_at = self._snapshot_at(shard)
-            known = [
-                (f.subject, f.relation, f.object)
-                for f in self._ledger.facts_as_of(snapshot_at, shard_id=shard.shard_id)
-            ]
+            known, cache_hit = self._known(shard)
             question = prompt
         elif prompt.startswith(FACTS_HEADER):
             block, _, question = prompt.rpartition(f"\n\n{QUESTION_PREFIX}")
@@ -47,13 +55,57 @@ class FakeGenerator:
         else:
             known, question = [], prompt
         text = _lookup(question, known)
-        return Generation(text, len(text.split()), (time.perf_counter() - start) * 1000)
+        return Generation(text, len(text.split()), (time.perf_counter() - start) * 1000, cache_hit)
+
+    def _known(self, shard: ShardRef) -> tuple[list[tuple[str, str, str]], bool | None]:
+        """The (subject, relation, object) facts `shard` answers from, and the cache hit."""
+        facts = self._ledger.facts_as_of(self._snapshot_at(shard), shard_id=shard.shard_id)
+        return [(f.subject, f.relation, f.object) for f in facts], None
 
     def _snapshot_at(self, shard: ShardRef) -> float:
         for v in self._ledger.versions(shard.base_model, shard.shard_id):
             if v.version == shard.version:
                 return v.snapshot_at
         raise ValueError(f"{shard} was never recorded")
+
+
+class FakeWorker(FakeGenerator):
+    """FakeGenerator with the inference worker's cache calls, so the swap watcher can drive it
+    (weightdb.serve.swap). A shard version answers from the facts whose ids its file lists:
+    loading one reads that file, and a missing file fails the load as it would for a real
+    shard. CPU only, for the API server's --generator fake."""
+
+    def __init__(self, ledger: Ledger, *, root: str | Path = DEFAULT_ROOT, cache_size: int = 8) -> None:
+        super().__init__(ledger)
+        self.root = Path(root)
+        self._shards: LRUCache[ShardRef, list[tuple[str, str, str]]] = LRUCache(cache_size, self._open)
+
+    def base(self, base_model: str) -> None:
+        """No model to load."""
+
+    def preload(self, shard: ShardRef) -> bool:
+        return self._shards.preload(shard)
+
+    def release(self, shard: ShardRef) -> bool:
+        return self._shards.discard(shard)
+
+    def keep(self, shards: Iterable[ShardRef]) -> None:
+        self._shards.keep(shards)
+
+    def cache_info(self) -> CacheInfo:
+        from weightdb.serve.worker import CacheInfo
+
+        return CacheInfo(self._shards.capacity, self._shards.keys(), 0, self._shards.stats())
+
+    def _known(self, shard: ShardRef) -> tuple[list[tuple[str, str, str]], bool | None]:
+        return self._shards.get(shard)
+
+    def _open(self, shard: ShardRef) -> list[tuple[str, str, str]]:
+        from weightdb.train.fake import trained_fact_ids
+
+        ids = trained_fact_ids(shard_path(shard.base_model, shard.shard_id, shard.version, self.root))
+        facts = [self._ledger.get_fact(i) for i in ids]
+        return [(f.subject, f.relation, f.object) for f in facts if f is not None]
 
 
 def swap_in_ready(ledger: Ledger) -> list[ShardRef]:
