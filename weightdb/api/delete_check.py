@@ -5,7 +5,8 @@ server with its swap watcher, and a trainer worker.
     and one subject in another shard as a control. The worker trains both shards, the swap
     watcher makes them live, and the worker stops. Each fact (or --ask-limit of them) is asked
     about through POST /ask, and the shard answers. The fact to delete is one the shard
-    answered right and that no other fact states.
+    answered right, whose question names its subject, and that no other fact states
+    (pick_target).
 (b) DELETE /facts/{id}. With no trainer running, nothing here can race a retrain, however
     fast. At once, /ask about it answers from the fallback and does not state it, GET /state
     shows the shard quarantined, and every other fact of the shard still answers right from
@@ -289,9 +290,10 @@ def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact
     run.check("a: every answer came from the shard", all(a["source"] == "shard" for a in before + control_before))
     run.check(f"a: the shard answered at least {min_shard_accuracy:.0%} of its facts right",
               len(right) >= min_shard_accuracy * len(before))
-    target = pick_target(run, facts, {a["fact_id"] for a in right})
-    if not run.check("a: a fact to delete that the shard answered right and no other fact states",
-                     target is not None):
+    named = {f.id for f, b in zip(facts, shard_facts) if b.names_subject}
+    target = pick_target(facts, {a["fact_id"] for a in right} & named, run.grader, run.ledger.now())
+    if not run.check("a: a fact to delete whose question names its subject, that the shard answered "
+                     "right and that no other fact states", target is not None):
         return out
     assert target is not None
     kept = [f for f in facts if f.id != target.id]
@@ -383,16 +385,20 @@ def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact
     return out
 
 
-def pick_target(run: Run, facts: list[Fact], right: set[int]) -> Fact | None:
-    """The first fact the shard answered right whose object no other fact of the shard
-    states, graded as an answer to it. Deleting one that another fact gives away would test
-    the other fact, not the delete."""
-    t = run.ledger.now()
+def pick_target(facts: list[Fact], candidates: set[int], grader: Grader, t: float) -> Fact | None:
+    """The first of `candidates` whose object no other fact of `facts` states, graded at `t`
+    as an answer to it. Deleting one that another fact gives away would test the other fact,
+    not the delete.
+
+    Candidates are facts the shard answered right whose question names their subject. One
+    that does not, such as "Who is the author born in ...?", asks for the subject: the
+    check asks with the subject given, as oracle routing, and the fallback lists the
+    subject's other facts under its name, so either one hands the answer over."""
     for f in facts:
-        if f.id not in right:
+        if f.id not in candidates:
             continue
         told = [o for o in facts if o.id != f.id
-                and run.grader.grade(t, f.subject, f.relation, o.object).verdict is Verdict.CORRECT]
+                and grader.grade(t, f.subject, f.relation, o.object).verdict is Verdict.CORRECT]
         if not told:
             return f
     return None

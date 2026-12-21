@@ -13,6 +13,9 @@ pytest.importorskip("fastapi")
 pytest.importorskip("uvicorn")
 
 from bench_fixtures import write_tofu  # noqa: E402
+from weightdb.api.delete_check import pick_target  # noqa: E402
+from weightdb.bench.datasets import load_tofu  # noqa: E402
+from weightdb.bench.grade import Grader  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.prompts import student_messages  # noqa: E402
 from weightdb.serve import ShardRef  # noqa: E402
@@ -62,6 +65,7 @@ def test_a_delete_is_answered_from_the_fallback_until_a_clean_rebuild_goes_live(
     assert done.returncode == 0, done.stdout[-4000:]
     assert report["ok"] and all(report["checks"].values())
     deleted, asks = report["deleted"], report["samples"]["asks"]
+    assert deleted["subject"] in deleted["relation"]
     after = [a for a in asks if a["asked_at"] > report["deleted_at"]]
     assert any(a["asked_at"] < report["lift_at"] for a in after)
     assert all(a["source"] == "fallback" for a in after if a["asked_at"] < report["lift_at"])
@@ -108,3 +112,17 @@ def test_fake_worker_fails_to_load_a_version_with_no_file(ledger, tmp_path):
     worker = FakeWorker(ledger, root=tmp_path)
     with pytest.raises(FileNotFoundError):
         worker.preload(ShardRef(MODEL, 0, 3))
+
+
+def test_the_fact_deleted_is_never_one_whose_question_asks_for_its_subject(tmp_path):
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    ledger = MemoryLedger(num_shards=1, active_models=(MODEL,))
+    who = next(f for f in dataset.facts if f.subject == "Isabella van Pletzen" and not f.names_subject)
+    what = next(f for f in dataset.facts if f.subject == "Basil Mahfouz Al-Kuwaiti" and f.names_subject)
+    facts = [ledger.insert_fact(f.subject, f.relation, f.object) for f in (who, what)]
+    named = {facts[1].id}
+    grader = Grader(ledger, dataset)
+    # Both were answered right and neither states the other: only naming tells them apart.
+    assert pick_target(facts, {f.id for f in facts}, grader, ledger.now()) == facts[0]
+    assert pick_target(facts, {f.id for f in facts} & named, grader, ledger.now()) == facts[1]
+
