@@ -429,6 +429,7 @@ class Trainer:
                 for batch in _batches(items, settings.batch_size, rng):
                     beat()
                     ids, mask = _pad([it.prompt + it.answer for it in batch], pad, base.device)
+                    last = ids, mask
                     labels = torch.full_like(ids, -100)
                     for row, it in enumerate(batch):
                         labels[row, len(it.prompt) : len(it.prompt) + len(it.answer)] = ids[
@@ -458,7 +459,9 @@ class Trainer:
                         )
                         _backward(settings.anchor_weight * drift, steps)
                         tokens += int(mask.sum())
-                    torch.nn.utils.clip_grad_norm_(base.params, settings.max_grad_norm)
+                    norm = torch.nn.utils.clip_grad_norm_(base.params, settings.max_grad_norm)
+                    if not torch.isfinite(norm):
+                        raise FloatingPointError(f"the gradient norm is {float(norm)} at step {steps + 1}")
                     opt.step()
                     schedule.step()
                     opt.zero_grad(set_to_none=True)
@@ -467,6 +470,7 @@ class Trainer:
         finally:
             base.model.eval()
             opt.zero_grad(set_to_none=True)
+        _check_trained(base, *last)
         return steps, tokens, float(torch.stack(losses).mean())
 
 
@@ -490,6 +494,18 @@ def wrap(config: ModelConfig, model: Any, tokenizer: Any) -> Base:
         slots.append(slot)
     device = next(model.parameters()).device
     return Base(config, model, tokenizer, tuple(slots), device, stop_at_next_turn(tokenizer), threading.Lock())
+
+
+def _check_trained(base: Base, ids: torch.Tensor, mask: torch.Tensor) -> None:
+    """FloatingPointError if the trained adapter's weights, or the logits it gives on the last
+    batch it trained on (`ids`), are not all finite. A last step can blow the weights up without
+    any loss or gradient the job computed being other than finite."""
+    if not all(bool(torch.isfinite(p).all()) for p in base.params):
+        raise FloatingPointError("the adapter's weights are not all finite after training")
+    with torch.no_grad():
+        logits = base.model(input_ids=ids, attention_mask=mask).logits
+    if not bool(torch.isfinite(logits[mask.bool()]).all()):
+        raise FloatingPointError("the trained adapter's logits on its last batch are not all finite")
 
 
 def _is_sentence(obj: str) -> bool:

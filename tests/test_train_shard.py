@@ -373,3 +373,24 @@ def test_a_loss_that_is_not_a_number_stops_the_job_and_writes_nothing(tmp_path):
     with pytest.raises(FloatingPointError):
         train(t, root=tmp_path)
     assert not list(tmp_path.rglob("*.safetensors"))
+
+
+def test_a_last_step_that_blows_the_adapter_up_writes_nothing(tmp_path):
+    # One step, whose loss and gradient are finite; the update it makes is not.
+    t = make(lr=1e30, epochs=1)
+    with pytest.raises(FloatingPointError):
+        train(t, FACTS[:1], root=tmp_path)
+    assert not list(tmp_path.rglob("*.safetensors"))
+
+
+def test_a_last_gradient_that_is_not_a_number_stops_the_job_and_writes_nothing(tmp_path):
+    t = make(epochs=1)
+    base = t.base(tiny_lm.SLUG)
+    hook = base.params[0].register_hook(lambda grad: torch.full_like(grad, float("inf")))
+    try:
+        with pytest.raises(FloatingPointError, match="gradient"):
+            train(t, FACTS[:1], root=tmp_path)
+    finally:
+        hook.remove()
+    assert not list(tmp_path.rglob("*.safetensors"))
+
