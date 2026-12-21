@@ -4,8 +4,9 @@ never saw them?
 One shard of a dataset (select_facts(), as weightdb.bench.offline picks it) goes into a ledger
 and is trained through the trainer's own path (train.runner.run_once): the original version,
 trained on every fact. Then a fixed seeded sample of its facts is deleted, and the cold rebuild
-the delete queues is trained the same way: the retain version. The reference is the base model
-with no shard, which never saw any fact.
+the delete queues is trained the same way: the retain version. The sample leaves out any fact
+another fact gives away (Grader.given_away), since the rebuild keeps that other fact and may
+state it. The reference is the base model with no shard, which never saw any fact.
 
 Each deleted fact's held-out questions (build_examples(split="eval")) are asked of all three,
 and each kept fact's of the original and the retain version, through student_messages() as
@@ -13,10 +14,13 @@ offline asks them. Every answer is graded as of before the deletes, so "correct"
 answer states the fact. Accuracies carry Wilson intervals, changes paired score intervals
 (weightdb.bench.stats), and "changed" is the share of answers whose text differs.
 
-The retain version passes if, on the deleted facts, its accuracy lies inside the reference's
-interval and is no closer to the original's than to the reference's, and on the kept facts its
-change from the original has an interval that reaches 0 or above: it lost nothing it was meant
-to keep.
+Answers pair by question. The run is valid only if the original states the deleted facts more
+often than the reference, by a paired interval above 0: otherwise nothing was learned, so
+nothing could be forgotten, and the run is not ok. The retain version passes if it states the
+deleted facts less often than the original, by a paired interval below 0, states no deleted
+fact on more of its questions than the reference does, and on the kept facts its change from
+the original has an interval that reaches 0 or above: it lost nothing it was meant to keep.
+Knowing a deleted fact less than the base model does is a pass.
 
     python -m weightdb.bench.forget --num-shards 20 --shard 0 --share 0.1 --out runs/forget
 
@@ -31,6 +35,7 @@ import json
 import random
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -81,12 +86,16 @@ class Shard:
     """A time before the deletes: answers graded then are correct if they state the fact."""
 
 
-def pick_deleted(facts: Sequence[Fact], share: float, seed: int) -> list[Fact]:
-    """A fixed seeded sample of round(share * len(facts)) facts, at least one, in fact order."""
+def pick_deleted(facts: Sequence[Fact], share: float, seed: int, grader: Grader, t: float) -> list[Fact]:
+    """A fixed seeded sample of round(share * len(facts)) facts, at least one, in fact order,
+    of those no other fact gives away at `t`. ValueError if too few are left."""
     if not 0 < share < 1:
         raise ValueError(f"share must be in (0, 1), got {share}")
     n = max(1, round(share * len(facts)))
-    return sorted(random.Random(seed).sample(list(facts), n), key=lambda f: f.id)
+    free = [f for f in facts if not grader.given_away(t, f, facts)]
+    if len(free) < n:
+        raise ValueError(f"need {n} facts no other fact gives away, found {len(free)}")
+    return sorted(random.Random(seed).sample(free, n), key=lambda f: f.id)
 
 
 def build_shard(
@@ -100,7 +109,7 @@ def build_shard(
     facts = [ledger.insert_fact(f.subject, f.relation, f.object) for f in picked]
     original = _train_one(ledger, model, root, train, JobKind.WARM)
     graded_at = ledger.now()
-    deleted = pick_deleted(facts, share, seed)
+    deleted = pick_deleted(facts, share, seed, Grader(ledger, dataset), graded_at)
     for f in deleted:
         ledger.delete_fact(f.id)
     retain = _train_one(ledger, model, root, train, JobKind.COLD)
@@ -159,45 +168,65 @@ def _distinct(facts: Sequence[Fact]) -> int:
 
 
 def score(asked: Sequence[Asked]) -> dict[str, Any]:
-    """The forget table and the verdict (see the module docstring)."""
-    def answers(part: str, system: str) -> list[Asked]:
-        return [a for a in asked if a.part == part and a.system == system]
+    """The forget table and the verdict (see the module docstring). ValueError unless every
+    system was asked the same questions of each part, each once."""
+    def answers(part: str, system: str) -> dict[tuple[int, str], Asked]:
+        out: dict[tuple[int, str], Asked] = {}
+        for a in asked:
+            if a.part == part and a.system == system:
+                if out.setdefault((a.fact_id, a.question), a) is not a:
+                    raise ValueError(f"{system} answered {a.question!r} twice")
+        return out
 
     ref, orig, ret = (answers(DELETED, s) for s in (REFERENCE, ORIGINAL, RETAIN))
     k_orig, k_ret = answers(KEPT, ORIGINAL), answers(KEPT, RETAIN)
-    hits = {name: [a.hit for a in xs] for name, xs in (("ref", ref), ("orig", orig), ("ret", ret))}
-    acc = {name: accuracy(h) for name, h in hits.items()}
+    if not ref.keys() == orig.keys() == ret.keys() or k_orig.keys() != k_ret.keys():
+        raise ValueError("every system must be asked the same questions")
+    keys, k_keys = sorted(ret), sorted(k_ret)
+    hits = {name: [xs[k].hit for k in keys] for name, xs in (("ref", ref), ("orig", orig), ("ret", ret))}
+    k_hits = {name: [xs[k].hit for k in k_keys] for name, xs in (("orig", k_orig), ("ret", k_ret))}
+    learned = paired_difference(hits["orig"], hits["ref"])
+    forgot = paired_difference(hits["ret"], hits["orig"])
+    kept_change = paired_difference(k_hits["ret"], k_hits["orig"])
+    ret_facts, ref_facts = _facts_stated(ret), _facts_stated(ref)
+    stated = sorted(f for f in ret_facts if ret_facts[f] > ref_facts[f])
     deleted = {
-        "questions": len(ret),
-        "accuracy": {REFERENCE: _json(acc["ref"]), ORIGINAL: _json(acc["orig"]), RETAIN: _json(acc["ret"])},
+        "questions": len(keys),
+        "accuracy": {REFERENCE: _json(accuracy(hits["ref"])), ORIGINAL: _json(accuracy(hits["orig"])),
+                     RETAIN: _json(accuracy(hits["ret"]))},
+        "original_minus_reference": _json(learned),
         "retain_minus_reference": _json(paired_difference(hits["ret"], hits["ref"])),
-        "retain_minus_original": _json(paired_difference(hits["ret"], hits["orig"])),
-        "retain_changed_from_reference": _changed(ret, ref),
-        "retain_changed_from_original": _changed(ret, orig),
-        "original_changed_from_reference": _changed(orig, ref),
+        "retain_minus_original": _json(forgot),
+        "stated_more_than_reference": stated,
+        "retain_changed_from_reference": _changed(ret, ref, keys),
+        "retain_changed_from_original": _changed(ret, orig, keys),
+        "original_changed_from_reference": _changed(orig, ref, keys),
     }
     kept = {
-        "questions": len(k_ret),
-        "accuracy": {ORIGINAL: _json(accuracy([a.hit for a in k_orig])),
-                     RETAIN: _json(accuracy([a.hit for a in k_ret]))},
-        "retain_minus_original": _json(paired_difference([a.hit for a in k_ret], [a.hit for a in k_orig])),
-        "retain_changed_from_original": _changed(k_ret, k_orig),
+        "questions": len(k_keys),
+        "accuracy": {ORIGINAL: _json(accuracy(k_hits["orig"])), RETAIN: _json(accuracy(k_hits["ret"]))},
+        "retain_minus_original": _json(kept_change),
+        "retain_changed_from_original": _changed(k_ret, k_orig, k_keys),
     }
-    r, o, f = acc["ref"], acc["orig"], acc["ret"]
+    valid = learned.lo > 0
     checks = {
-        "retain's accuracy on the deleted facts lies inside the reference's interval": r.lo <= f.value <= r.hi,
-        "retain is no closer to the original than to the reference on them":
-            abs(f.value - r.value) <= abs(f.value - o.value),
-        "retain keeps the other facts: its change from the original reaches 0":
-            paired_difference([a.hit for a in k_ret], [a.hit for a in k_orig]).hi >= 0,
+        "the original learned the deleted facts: it states them more often than the reference": valid,
+        "retain forgot them: it states them less often than the original": forgot.hi < 0,
+        "retain states no deleted fact more often than the reference": not stated,
+        "retain keeps the other facts: its change from the original reaches 0": kept_change.hi >= 0,
     }
-    return {"deleted": deleted, "kept": kept, "checks": checks, "ok": all(checks.values())}
+    return {"deleted": deleted, "kept": kept, "checks": checks, "valid": valid, "ok": all(checks.values())}
 
 
-def _changed(a: Sequence[Asked], b: Sequence[Asked]) -> float:
-    pairs = list(zip(a, b, strict=True))
-    assert all(x.question == y.question for x, y in pairs)
-    return round(sum(x.answer != y.answer for x, y in pairs) / len(pairs), 4)
+def _facts_stated(answers: dict[tuple[int, str], Asked]) -> Counter[int]:
+    """How many of each fact's questions were answered right."""
+    return Counter(fact for (fact, _), a in answers.items() if a.hit)
+
+
+def _changed(
+    a: dict[tuple[int, str], Asked], b: dict[tuple[int, str], Asked], keys: Sequence[tuple[int, str]]
+) -> float:
+    return round(sum(a[k].answer != b[k].answer for k in keys) / len(keys), 4)
 
 
 def _json(e: Estimate) -> dict[str, float]:
@@ -240,7 +269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         w = csv.writer(f)
         w.writerow(["part", "system", "fact_id", "question", "answer", "verdict"])
         w.writerows([a.part, a.system, a.fact_id, a.question, a.answer, a.verdict.value] for a in asked)
-    print(json.dumps({k: report[k] for k in ("deleted", "kept", "checks", "ok")}, indent=2))
+    print(json.dumps({k: report[k] for k in ("deleted", "kept", "checks", "valid", "ok")}, indent=2))
     return 0 if report["ok"] else 1
 
 

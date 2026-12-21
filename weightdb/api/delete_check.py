@@ -395,14 +395,7 @@ def pick_target(facts: list[Fact], candidates: set[int], grader: Grader, t: floa
     that does not, such as "Who is the author born in ...?", asks for the subject: the
     check asks with the subject given, as oracle routing, and the fallback lists the
     subject's other facts under its name, so either one hands the answer over."""
-    for f in facts:
-        if f.id not in candidates:
-            continue
-        told = [o for o in facts if o.id != f.id
-                and grader.grade(t, f.subject, f.relation, o.object).verdict is Verdict.CORRECT]
-        if not told:
-            return f
-    return None
+    return next((f for f in facts if f.id in candidates and not grader.given_away(t, f, facts)), None)
 
 
 def spread(facts: list[Fact], n: int | None) -> list[Fact]:

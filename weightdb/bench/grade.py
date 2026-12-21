@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING
 
 from weightdb.ledger import Ledger
 from weightdb.shards import normalize_subject
+from weightdb.types import Fact
 
 if TYPE_CHECKING:
     from weightdb.bench.datasets import Dataset
@@ -206,6 +207,16 @@ class Grader:
             expected=None if live is None else live.object,
             matched=matched,
             score=score,
+        )
+
+    def given_away(self, t: float, fact: Fact, facts: Iterable[Fact]) -> bool:
+        """Whether another of `facts` states `fact`'s object: its own object, given at `t` as
+        the answer to `fact`'s question, grades correct. Deleting such a fact tests the other
+        fact, not the delete."""
+        return any(
+            o.id != fact.id
+            and self.grade(t, fact.subject, fact.relation, o.object).verdict is Verdict.CORRECT
+            for o in facts
         )
 
     def _score(
