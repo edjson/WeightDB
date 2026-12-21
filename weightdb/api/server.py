@@ -3,7 +3,8 @@
     py -m weightdb.api.server --db weightdb.sqlite --model qwen3-1.7b --shards-root shards
 
 main() opens a SQLiteLedger, loads the inference worker and runs its swap watcher. It runs no
-trainer: that is a separate process.
+trainer: that is a separate process. --generator fake serves serve.fake.FakeWorker in place of
+the model, on a CPU, for checks run with the fake trainer.
 
 The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
 
@@ -139,6 +140,8 @@ def main() -> int:
     p.add_argument("--num-shards", type=int, help="shards per model (new file only)")
     p.add_argument("--shards-root", default="shards")
     p.add_argument("--cache-size", type=int, default=8, help="shard versions to keep loaded")
+    p.add_argument("--generator", choices=("lora", "fake"), default="lora",
+                   help="fake: answer from the fake trainer's shard files, with no model")
     p.add_argument("--fallback-dirty", action="store_true")
     p.add_argument("--no-ui", dest="ui", action="store_false", help="serve the API alone, with no /ui")
     p.add_argument("--results", type=Path, help="bench summary.json to serve at /results")
@@ -155,13 +158,18 @@ def main() -> int:
     import uvicorn
 
     from weightdb.ledger.sqlite import SQLiteLedger
+    from weightdb.serve.fake import FakeWorker
     from weightdb.serve.swap import SwapWatcher
     from weightdb.serve.worker import LoraGenerator
 
-    worker = LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
     with SQLiteLedger(
         args.db, num_shards=args.num_shards, active_models=args.model, shard_root=args.shards_root
     ) as ledger:
+        worker = (
+            FakeWorker(ledger, root=args.shards_root, cache_size=args.cache_size)
+            if args.generator == "fake"
+            else LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
+        )
         for model in ledger.active_models:
             worker.base(model)
         watcher = SwapWatcher(ledger, worker)

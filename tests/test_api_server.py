@@ -1,6 +1,7 @@
 """The HTTP API over MemoryLedger and FakeGenerator, driven through FastAPI's TestClient."""
 
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -10,6 +11,7 @@ pytest.importorskip("httpx")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from weightdb.api.read import answer  # noqa: E402
 from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
@@ -313,3 +315,44 @@ def test_a_mistyped_model_leaves_no_ledger_file(tmp_path, monkeypatch):
         main()
     assert exited.value.code == 2
     assert not db.exists()
+
+
+class SwapsInDuringTheRead:
+    """The ledger, with another connection swapping `version` in the moment the read path
+    first reads a shard's state: the swap watcher lifting a quarantine mid-question."""
+
+    def __init__(self, ledger, other, shard_id, version):
+        self._ledger, self._other, self._args = ledger, other, (MODEL, shard_id, version)
+        self.swapper = None
+
+    def shard_state(self, model, shard_id):
+        if self.swapper is None:
+            self.swapper = threading.Thread(target=self._other.swap_in, args=self._args)
+            self.swapper.start()
+            self.swapper.join(timeout=1.0)
+        return self._ledger.shard_state(model, shard_id)
+
+    def __getattr__(self, name):
+        return getattr(self._ledger, name)
+
+
+def test_an_answer_uses_the_shard_state_of_the_moment_it_was_asked(tmp_path):
+    db = tmp_path / "ledger.sqlite"
+    with SQLiteLedger(db, num_shards=SHARDS, active_models=(MODEL,)) as ledger, SQLiteLedger(db) as watcher:
+        born = ledger.insert_fact(**ADA)
+        ledger.insert_fact(**{**ADA, "relation": "field", "object": "mathematics"})
+        train_and_swap(ledger, tmp_path)
+        ledger.delete_fact(born.id)
+        run_once(ledger, "w", train=fake_train_shard, root=tmp_path)
+        ready = ledger.shard_state(MODEL, born.shard_id).ready_version
+        racing = SwapsInDuringTheRead(ledger, watcher, born.shard_id, ready)
+
+        a = answer("What is the field of Ada Lovelace?", ledger=racing, generator=FakeGenerator(ledger),
+                   subject="Ada Lovelace")
+        racing.swapper.join()
+        [lifted] = [v for v in ledger.versions(MODEL, born.shard_id) if v.version == ready]
+        assert lifted.live_at is not None
+        # Asked before the lift: the quarantined shard's fallback. After it: the clean version.
+        assert (a.source, a.version) == (
+            ("fallback", None) if a.asked_at < lifted.live_at else ("shard", ready)
+        )

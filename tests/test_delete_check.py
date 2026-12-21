@@ -1,0 +1,192 @@
+"""The delete check run as real processes with the fake trainer, a run of it against a server
+whose quarantine leaks, and FakeWorker, the CPU stand-in for the inference worker it serves."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("uvicorn")
+
+from bench_fixtures import write_tofu  # noqa: E402
+from weightdb.api.delete_check import pick_target  # noqa: E402
+from weightdb.bench.datasets import load_tofu  # noqa: E402
+from weightdb.bench.grade import Grader  # noqa: E402
+from weightdb.ledger.memory import MemoryLedger  # noqa: E402
+from weightdb.prompts import student_messages  # noqa: E402
+from weightdb.serve import ShardRef  # noqa: E402
+from weightdb.serve.fake import UNKNOWN, FakeWorker  # noqa: E402
+from weightdb.train.fake import fake_train_shard  # noqa: E402
+from weightdb.types import JobKind  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+MODEL = "qwen3-1.7b"
+
+# Makes a quarantined shard answer from its live version, as a read path that forgot the
+# quarantine would. Python runs sitecustomize at startup in every process the check starts.
+LEAKY_READ_PATH = """
+import dataclasses
+import weightdb.api.read as read
+
+_answer = read.answer
+
+class _Leaky:
+    def __init__(self, ledger):
+        self._ledger = ledger
+    def shard_state(self, model, shard_id):
+        return dataclasses.replace(self._ledger.shard_state(model, shard_id), quarantined=False)
+    def __getattr__(self, name):
+        return getattr(self._ledger, name)
+
+def answer(question, *, ledger, **kw):
+    return _answer(question, ledger=_Leaky(ledger), **kw)
+
+read.answer = answer
+"""
+
+# Makes the ledger record a version whose job started before a delete in its shard, as a
+# ledger that forgot to refuse it would.
+RECORDS_A_STALE_REBUILD = """
+import weightdb.ledger.sqlite as sqlite
+
+_record = sqlite._record
+
+def record(db, job, t):
+    db.execute("UPDATE shards SET last_delete_at = NULL WHERE base_model = ? AND shard_id = ?",
+               (job.base_model, job.shard_id))
+    return _record(db, job, t)
+
+sqlite._record = record
+"""
+
+
+def run_check(tmp_path, *extra, env=None):
+    tofu = write_tofu(tmp_path / "tofu")
+    out = tmp_path / "out"
+    cmd = [sys.executable, "-m", "weightdb.api.delete_check", "--trainer", "fake", "--tofu", str(tofu),
+           "--num-shards", "2", "--subjects", "1", "--fake-seconds", "0.5", "--lease-s", "10", "--timeout-s", "60",
+           "--work", str(tmp_path / "work"), "--out", str(out), *extra]
+    done = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=300, env=env)
+    [report] = out.glob("fake-*.json")
+    return done, json.loads(report.read_text())
+
+
+def test_a_delete_is_answered_from_the_fallback_until_a_clean_rebuild_goes_live(tmp_path):
+    done, report = run_check(tmp_path)
+    assert done.returncode == 0, [name for name, ok in report["checks"].items() if not ok]
+    assert report["ok"]
+    deleted, asks = report["deleted"], report["samples"]["asks"]
+    assert deleted["subject"] in deleted["relation"]
+    after = [a for a in asks if a["asked_at"] > report["deleted_at"]]
+    assert any(a["asked_at"] < report["lift_at"] for a in after)
+    assert all(a["source"] == "fallback" for a in after if a["asked_at"] < report["lift_at"])
+    assert not any(a["fact_id"] == deleted["id"] and a["text"] == deleted["object"] for a in after)
+    second = report["deleted_while_training"]
+    assert second["job"]["state"] == "discarded"
+    assert second["job"]["started_at"] < second["deleted_at"] < second["job"]["finished_at"]
+    assert not any(a["fact_id"] == second["id"] and a["text"] == second["object"]
+                   for a in asks if a["asked_at"] > second["deleted_at"])
+
+
+def write_hook(tmp_path, code):
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(code)
+    return {**os.environ, "PYTHONPATH": f"{hook}:{REPO}"}
+
+
+def test_the_check_fails_on_a_ledger_that_records_a_rebuild_started_before_a_delete(tmp_path):
+    done, report = run_check(tmp_path, "--ask-limit", "3", env=write_hook(tmp_path, RECORDS_A_STALE_REBUILD))
+    assert done.returncode == 1
+    failed = [name for name, ok in report["checks"].items() if not ok]
+    assert "c: the rebuild that was training when the second delete landed was refused" in failed
+
+
+def test_a_used_work_folder_is_refused_with_a_report(tmp_path):
+    from weightdb.ledger.sqlite import SQLiteLedger
+
+    (tmp_path / "work").mkdir()
+    SQLiteLedger(tmp_path / "work" / "ledger.sqlite", num_shards=2, active_models=(MODEL,)).close()
+    done, report = run_check(tmp_path)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    assert report["checks"] == {"the work folder holds no earlier run's ledger": False}
+
+
+def test_the_check_fails_on_a_read_path_that_ignores_the_quarantine(tmp_path):
+    done, report = run_check(tmp_path, "--ask-limit", "3", env=write_hook(tmp_path, LEAKY_READ_PATH))
+    assert done.returncode == 1
+    assert report["checks"]["b: the deleted fact's answer came from the fallback"] is False
+    assert report["checks"]["b: it does not state the deleted fact"] is False
+    assert report["checks"]["d: no answer after the delete came from a version trained before it"] is False
+
+
+@pytest.fixture
+def ledger():
+    return MemoryLedger(num_shards=1, active_models=(MODEL,))
+
+
+def test_fake_worker_answers_from_the_facts_its_shard_file_lists(ledger, tmp_path):
+    kept = ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    gone = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    fake_train_shard(MODEL, 0, [kept], JobKind.COLD, version=1, root=tmp_path)
+    worker = FakeWorker(ledger, root=tmp_path)
+    ref = ShardRef(MODEL, 0, 1)
+    assert worker.preload(ref)
+
+    def ask(question):
+        return worker.generate(student_messages(question), base_model=MODEL, shard=ref)
+
+    assert ask("What is the birthplace of Ada Lovelace?").text == "London"
+    # The ledger has the fact live, but the file never held it.
+    assert ledger.get_fact(gone.id).deleted_at is None
+    assert ask("What is the occupation of Ada Lovelace?").text == UNKNOWN
+    assert ask("What is the birthplace of Ada Lovelace?").cache_hit is True
+    assert worker.release(ref) and worker.cache_info().versions == []
+
+
+def test_fake_worker_fails_to_load_a_version_with_no_file(ledger, tmp_path):
+    worker = FakeWorker(ledger, root=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        worker.preload(ShardRef(MODEL, 0, 3))
+
+
+def test_the_fact_deleted_is_never_one_whose_question_asks_for_its_subject(tmp_path):
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    ledger = MemoryLedger(num_shards=1, active_models=(MODEL,))
+    who = next(f for f in dataset.facts if f.subject == "Isabella van Pletzen" and not f.names_subject)
+    what = next(f for f in dataset.facts if f.subject == "Basil Mahfouz Al-Kuwaiti" and f.names_subject)
+    facts = [ledger.insert_fact(f.subject, f.relation, f.object) for f in (who, what)]
+    named = {facts[1].id}
+    grader = Grader(ledger, dataset)
+    # Both were answered right and neither states the other: only naming tells them apart.
+    assert pick_target(facts, {f.id for f in facts}, grader, ledger.now()) == facts[0]
+    assert pick_target(facts, {f.id for f in facts} & named, grader, ledger.now()) == facts[1]
+
+
+def test_a_check_stopped_with_sigterm_stops_the_processes_it_started(tmp_path):
+    tofu = write_tofu(tmp_path / "tofu")
+    cmd = [sys.executable, "-m", "weightdb.api.delete_check", "--trainer", "fake", "--tofu", str(tofu),
+           "--num-shards", "2", "--subjects", "1", "--fake-seconds", "30", "--work", str(tmp_path / "work"),
+           "--out", str(tmp_path / "out")]
+    check = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, text=True)
+    pids = []
+    for line in check.stdout:
+        if '"started ' in line:
+            pids.append(int(json.loads(line)["event"].rsplit("pid ", 1)[1].rstrip(")")))
+        if len(pids) == 2:
+            break
+    check.send_signal(signal.SIGTERM)
+    code = check.wait(timeout=60)
+    alive = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            alive.append(pid)
+        except ProcessLookupError:
+            pass
+    assert code == 143 and alive == []
