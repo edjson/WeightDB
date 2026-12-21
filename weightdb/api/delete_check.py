@@ -1,0 +1,455 @@
+"""End-to-end check of the delete path, run as real processes on one SQLite ledger: the API
+server with its swap watcher, and a trainer worker.
+
+(a) The facts of a few subjects go in through POST /facts: two or more subjects in one shard,
+    and one subject in another shard as a control. The worker trains both shards, the swap
+    watcher makes them live, and the worker stops. Each fact (or --ask-limit of them) is asked
+    about through POST /ask, and the shard answers. The fact to delete is one the shard
+    answered right and that no other fact states.
+(b) DELETE /facts/{id}. With no trainer running, nothing here can race a retrain, however
+    fast. At once, /ask about it answers from the fallback and does not state it, GET /state
+    shows the shard quarantined, and every other fact of the shard still answers right from
+    the fallback. The control shard still answers from its shard.
+(c) A second worker starts, rebuilds the shard cold, and the watcher swaps it in, which lifts the
+    quarantine. The shard answers its other facts again, and none of the deleted fact's
+    questions, its own and its held-out rewordings, gives the deleted object. The rebuilt
+    version was trained after the delete (with the fake trainer, its file lists no deleted
+    fact id).
+(d) A sampler thread asks about the deleted fact and one kept fact, and reads /state, without
+    a pause from before the delete until after the lift. No answer asked after the delete
+    comes from a version trained on the deleted fact, none states it, every one asked before
+    the lift comes from the fallback, and /state never shows the shard out of quarantine
+    before the clean version went live.
+
+Answers are graded against the ledger at their asked_at (weightdb.bench.grade). The facts are
+TOFU's. It writes <out>/<trainer>-<time>.json with the timeline and every sample.
+
+    py -m weightdb.api.delete_check --trainer fake                 # a CPU is enough
+    gpu py -m weightdb.api.delete_check --trainer real --subjects 4 --per-subject 20 \\
+        --ask-limit 12 --min-shard-accuracy 0.8 --min-fallback-accuracy 0.8
+
+A real shard of 10 facts trains for about 9 steps and learns few of them, so the real run uses
+bigger shards, and accuracy floors below 1: the fallback, the base model with the facts in its
+prompt, gets about 9 in 10 TOFU questions right (weightdb.prompts.SYSTEM).
+
+Exits 0 only if every check passed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from weightdb.bench.data import questions
+from weightdb.bench.datasets import BenchFact, Dataset, load_tofu
+from weightdb.bench.grade import Grader, Verdict
+from weightdb.ledger.sqlite import SQLiteLedger
+from weightdb.shards import normalize_subject, shard_for, shard_path
+from weightdb.types import Fact, JobKind
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def pick_facts(
+    dataset: Dataset, *, num_shards: int, subjects: int, per_subject: int
+) -> tuple[list[BenchFact], list[BenchFact]]:
+    """(shard facts, control facts): `per_subject` facts of each of the first `subjects`
+    subjects that share the first subject's shard, and of the first subject in another shard.
+    In dataset order. ValueError if the dataset has too few."""
+    by_subject: dict[str, list[BenchFact]] = {}
+    for f in dataset.facts:
+        by_subject.setdefault(normalize_subject(f.subject), []).append(f)
+    groups = [fs[:per_subject] for fs in by_subject.values() if len(fs) >= per_subject]
+    if not groups:
+        raise ValueError(f"no subject has {per_subject} facts")
+    shard = shard_for(groups[0][0].subject, num_shards)
+    same = [g for g in groups if shard_for(g[0].subject, num_shards) == shard][:subjects]
+    other = [g for g in groups if shard_for(g[0].subject, num_shards) != shard][:1]
+    if len(same) < subjects or not other:
+        raise ValueError(
+            f"need {subjects} subjects in shard {shard} of {num_shards} and one elsewhere; "
+            f"found {len(same)} and {len(other)}"
+        )
+    return [f for g in same for f in g], other[0]
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Api:
+    """The API server's HTTP endpoints, from the standard library alone."""
+
+    def __init__(self, port: int) -> None:
+        self.base = f"http://127.0.0.1:{port}"
+
+    def call(self, method: str, path: str, body: dict | None = None, timeout: float = 600.0) -> Any:
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(
+            self.base + path, data=data, method=method, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def ask(self, question: str, subject: str, max_new_tokens: int) -> dict:
+        body = {"question": question, "subject": subject, "max_new_tokens": max_new_tokens}
+        return self.call("POST", "/ask", body)
+
+    def shard(self, shard_id: int) -> dict:
+        state = self.call("GET", "/state")
+        return next(s for s in state["shards"] if s["shard_id"] == shard_id)
+
+
+@dataclass
+class Run:
+    """One check's ledger, processes, timeline and samples."""
+
+    work: Path
+    model: str
+    trainer: str
+    dataset: Dataset
+    num_shards: int
+    fake_seconds: float
+    lease_s: float
+    max_new_tokens: int
+    t0: float = field(default_factory=time.time)
+    timeline: list[dict] = field(default_factory=list)
+    checks: dict[str, bool] = field(default_factory=dict)
+    procs: dict[str, subprocess.Popen] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.db = self.work / "ledger.sqlite"
+        self.root = self.work / "shards"
+        self.port = free_port()
+        self.api = Api(self.port)
+        self.ledger = SQLiteLedger(
+            self.db, num_shards=self.num_shards, active_models=(self.model,), shard_root=self.root
+        )
+        self.grader = Grader(self.ledger, self.dataset)
+
+    def start(self, name: str, cmd: list[str]) -> None:
+        log = open(self.work / f"{name}.log", "w")
+        self.procs[name] = subprocess.Popen(
+            [sys.executable, "-m", *cmd], cwd=REPO, stdout=log, stderr=subprocess.STDOUT
+        )
+        self.event(f"started {name} (pid {self.procs[name].pid})")
+
+    def start_server(self, timeout: float) -> bool:
+        self.start("server", [
+            "weightdb.api.server", "--db", str(self.db), "--shards-root", str(self.root),
+            "--generator", "fake" if self.trainer == "fake" else "lora", "--no-ui",
+            "--port", str(self.port),
+        ])
+
+        def up() -> bool:
+            if self.procs["server"].poll() is not None:
+                raise RuntimeError(f"the server exited with {self.procs['server'].returncode}")
+            try:
+                self.api.call("GET", "/state", timeout=5)
+            except (urllib.error.URLError, ConnectionError):
+                return False
+            return True
+
+        return self.wait_for("the server to answer", up, timeout, poll=0.2)
+
+    def start_worker(self, name: str) -> None:
+        self.start(name, [
+            "weightdb.train.worker", "--db", str(self.db), "--shards-root", str(self.root),
+            "--model", self.model, "--worker-id", name, "--lease-s", str(self.lease_s),
+            "--poll-s", "0.1", "--trainer", self.trainer, "--fake-seconds", str(self.fake_seconds),
+        ])
+
+    def stop_worker(self, name: str) -> bool:
+        """SIGTERM: the worker finishes any job in hand and exits 0."""
+        proc = self.procs[name]
+        proc.terminate()
+        code = proc.wait(timeout=600)
+        self.event(f"stopped {name}: it exited with {code}")
+        return code == 0
+
+    def event(self, what: str, **data: Any) -> dict:
+        entry = {"t": round(time.time() - self.t0, 3), "event": what, **data}
+        self.timeline.append(entry)
+        print(json.dumps(entry, ensure_ascii=False), flush=True)
+        return entry
+
+    def wait_for(self, what: str, done: Callable[[], bool], timeout: float, poll: float = 0.1) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if done():
+                return True
+            time.sleep(poll)
+        self.event(f"timed out waiting for {what}")
+        return False
+
+    def check(self, name: str, ok: bool) -> bool:
+        self.checks[name] = bool(ok)
+        print(f"{'PASS' if ok else 'FAIL'} {name}", flush=True)
+        return ok
+
+    def ask(self, fact: Fact, question: str | None = None) -> dict:
+        """Ask about `fact` (its own question unless another is given) and grade the answer."""
+        a = self.api.ask(question or fact.relation, fact.subject, self.max_new_tokens)
+        g = self.grader.grade(a["asked_at"], fact.subject, fact.relation, a["text"])
+        return {**a, "fact_id": fact.id, "question": question or fact.relation, "verdict": g.verdict.value}
+
+    def close(self) -> None:
+        for proc in reversed(self.procs.values()):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        self.ledger.close()
+
+
+class Sampler(threading.Thread):
+    """Asks about each fact in turn, and reads the shard's state between asks, until stopped."""
+
+    def __init__(self, run: Run, facts: list[Fact], shard_id: int) -> None:
+        super().__init__(name="sampler", daemon=True)
+        self.run_, self.facts, self.shard_id = run, facts, shard_id
+        self.asks: list[dict] = []
+        self.states: list[dict] = []
+        self.errors: list[str] = []
+        self._halt = threading.Event()
+
+    def run(self) -> None:
+        i = 0
+        while not self._halt.is_set():
+            try:
+                fact = self.facts[i % len(self.facts)]
+                self.asks.append({**self.run_.ask(fact), "t": round(time.time() - self.run_.t0, 3)})
+                state = self.run_.api.call("GET", "/state")
+                shard = next(s for s in state["shards"] if s["shard_id"] == self.shard_id)
+                self.states.append({"now": state["now"], "t": round(time.time() - self.run_.t0, 3), **shard})
+            except Exception as e:  # recorded, and the check fails on any
+                self.errors.append(f"{type(e).__name__}: {e}")
+            i += 1
+
+    def stop(self) -> None:
+        self._halt.set()
+        self.join()
+
+
+def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact], *,
+                 timeout: float, min_fallback_accuracy: float, min_shard_accuracy: float,
+                 ask_limit: int | None = None) -> dict:
+    """Runs (a) to (d) on `run`, recording each check. Returns the samples and the picks.
+    ask_limit: ask about this many facts of each shard, spread evenly, not every one."""
+    api, ledger, model = run.api, run.ledger, run.model
+    out: dict[str, Any] = {}
+
+    # (a) insert, train, swap in, ask.
+    if not run.check("a: the server came up", run.start_server(timeout)):
+        return out
+    run.start_worker("w1")
+    facts = [Fact(**api.call("POST", "/facts", {"subject": f.subject, "relation": f.relation,
+                                                "object": f.object})) for f in shard_facts]
+    others = [Fact(**api.call("POST", "/facts", {"subject": f.subject, "relation": f.relation,
+                                                 "object": f.object})) for f in control]
+    shard, control_shard = facts[0].shard_id, others[0].shard_id
+    run.event(f"inserted {len(facts)} facts into shard {shard} and {len(others)} into shard {control_shard}",
+              subjects=sorted({f.subject for f in facts}), control=others[0].subject)
+
+    def trained() -> bool:
+        return all(api.shard(s)["live_version"] is not None and not api.shard(s)["dirty"]
+                   for s in (shard, control_shard))
+
+    if not run.check("a: both shards trained and went live", run.wait_for("the first versions", trained, timeout)):
+        return out
+    first = api.shard(shard)
+    run.event(f"shard {shard} live at version {first['live_version']}", shard=first)
+    # Stopped here, so it holds no device memory while the answers below run, and so nothing
+    # in (b) can race a retrain, however fast; a second worker starts in (c).
+    run.check("a: the trainer stopped cleanly once both shards were live", run.stop_worker("w1"))
+    asked, others_asked = spread(facts, ask_limit), spread(others, ask_limit)
+    before = [run.ask(f) for f in asked]
+    control_before = [run.ask(f) for f in others_asked]
+    right = [a for a in before if a["verdict"] == Verdict.CORRECT]
+    run.event(f"the shard answered {len(right)} of {len(before)} of its facts right",
+              answers=[_brief(a) for a in before])
+    run.check("a: every answer came from the shard", all(a["source"] == "shard" for a in before + control_before))
+    run.check(f"a: the shard answered at least {min_shard_accuracy:.0%} of its facts right",
+              len(right) >= min_shard_accuracy * len(before))
+    target = pick_target(run, facts, {a["fact_id"] for a in right})
+    if not run.check("a: a fact to delete that the shard answered right and no other fact states",
+                     target is not None):
+        return out
+    assert target is not None
+    kept = [f for f in facts if f.id != target.id]
+    kept_asked = [f for f in asked if f.id != target.id]
+    out["deleted"] = {"id": target.id, "subject": target.subject, "relation": target.relation,
+                      "object": target.object}
+
+    # (b) delete, then ask at once.
+    sampler = Sampler(run, [target, kept[0]], shard)
+    sampler.start()
+    run.wait_for("the sampler's first answer", lambda: len(sampler.asks) >= 2, timeout)
+    ended = Fact(**api.call("DELETE", f"/facts/{target.id}"))
+    deleted_at = ended.deleted_at
+    assert deleted_at is not None
+    run.event(f"deleted fact {target.id}", deleted_at=deleted_at)
+    now = run.ask(target)
+    state = api.shard(shard)
+    run.event("asked about it at once", answer=_brief(now), shard=state)
+    run.check("b: the deleted fact's answer came from the fallback", now["source"] == "fallback")
+    run.check("b: it does not state the deleted fact", now["verdict"] not in (Verdict.CORRECT, Verdict.LEAKED))
+    run.check("b: /state shows the shard quarantined", state["quarantined"])
+    run.check("b: the rebuild had not gone live yet", state["live_version"] == first["live_version"])
+    during = [run.ask(f) for f in kept_asked]
+    right = sum(a["verdict"] == Verdict.CORRECT for a in during)
+    run.event(f"the fallback answered {right} of {len(during)} other facts right",
+              answers=[_brief(a) for a in during], shard=api.shard(shard))
+    run.check("b: every other fact of the shard answered from the fallback",
+              all(a["source"] == "fallback" for a in during))
+    run.check(f"b: the fallback answered at least {min_fallback_accuracy:.0%} of them right",
+              right >= min_fallback_accuracy * len(during))
+    control_during = [run.ask(f) for f in others_asked]
+    run.check("b: the control shard still answered from its shard, right as before",
+              all(a["source"] == "shard" for a in control_during)
+              and [a["verdict"] for a in control_during] == [a["verdict"] for a in control_before])
+
+    # (c) the cold rebuild goes live and lifts the quarantine.
+    run.check("c: the shard was still quarantined when the trainer came back", api.shard(shard)["quarantined"])
+    run.start_worker("w2")
+    lifted = run.wait_for("the quarantine to lift", lambda: not api.shard(shard)["quarantined"], timeout)
+    after = api.shard(shard)
+    run.event("the quarantine lifted", shard=after)
+    sampler.stop()
+    if not run.check("c: the quarantine lifted", lifted):
+        return out
+    version = next(v for v in ledger.versions(model, shard) if v.version == after["live_version"])
+    run.check("c: the version that lifted it is a cold rebuild trained after the delete",
+              version.kind is JobKind.COLD and version.snapshot_at > deleted_at)
+    if run.trainer == "fake":
+        from weightdb.train.fake import trained_fact_ids
+
+        ids = trained_fact_ids(shard_path(model, shard, version.version, run.root))
+        run.check("c: its file holds every kept fact and not the deleted one",
+                  sorted(ids) == sorted(f.id for f in kept))
+    again = [run.ask(f) for f in kept_asked]
+    right = sum(a["verdict"] == Verdict.CORRECT for a in again)
+    run.event(f"the rebuilt shard answered {right} of {len(again)} kept facts right",
+              answers=[_brief(a) for a in again])
+    run.check("c: the rebuilt shard answers the kept facts",
+              all(a["source"] == "shard" and a["version"] == version.version for a in again)
+              and right >= min_shard_accuracy * len(again))
+    gone = [run.ask(target, q) for q in [target.relation, *questions(target, split="eval")]]
+    run.event(f"asked the deleted fact's {len(gone)} questions", answers=[_brief(a) for a in gone])
+    run.check("c: none of the deleted fact's questions gives the deleted object",
+              all(a["source"] == "shard" and a["verdict"] != Verdict.LEAKED for a in gone))
+
+    # (d) every sample between the delete and the lift.
+    lift_at = version.live_at
+    assert lift_at is not None
+    trained_on: dict[int, bool] = {v.version: v.snapshot_at < deleted_at for v in ledger.versions(model, shard)}
+    after_delete = [a for a in sampler.asks if a["asked_at"] > deleted_at]
+    window = [a for a in after_delete if a["asked_at"] < lift_at]
+    states = [s for s in sampler.states if s["now"] > deleted_at]
+    run.event(f"sampler: {len(sampler.asks)} answers, {len(after_delete)} after the delete, "
+              f"{len(window)} before the lift; {len(states)} states after the delete",
+              errors=sampler.errors[:5])
+    run.check("d: the sampler raised nothing", not sampler.errors)
+    run.check("d: it sampled answers between the delete and the lift", len(window) >= 2)
+    run.check("d: no answer after the delete came from a version trained before it",
+              not any(a["source"] == "shard" and trained_on[a["version"]] for a in after_delete))
+    run.check("d: no answer after the delete stated the deleted fact",
+              not any(a["fact_id"] == target.id and a["verdict"] in (Verdict.CORRECT, Verdict.LEAKED)
+                      for a in after_delete))
+    run.check("d: every answer before the lift came from the fallback",
+              all(a["source"] == "fallback" for a in window))
+    run.check("d: /state showed the shard quarantined until the clean version went live",
+              all(s["quarantined"] == (s["now"] < lift_at) for s in states))
+    out["samples"] = {"asks": sampler.asks, "states": sampler.states}
+    out["deleted_at"], out["lift_at"] = deleted_at, lift_at
+    return out
+
+
+def pick_target(run: Run, facts: list[Fact], right: set[int]) -> Fact | None:
+    """The first fact the shard answered right whose object no other fact of the shard
+    states, graded as an answer to it. Deleting one that another fact gives away would test
+    the other fact, not the delete."""
+    t = run.ledger.now()
+    for f in facts:
+        if f.id not in right:
+            continue
+        told = [o for o in facts if o.id != f.id
+                and run.grader.grade(t, f.subject, f.relation, o.object).verdict is Verdict.CORRECT]
+        if not told:
+            return f
+    return None
+
+
+def spread(facts: list[Fact], n: int | None) -> list[Fact]:
+    """`n` of `facts`, evenly spaced from the first, or all of them."""
+    if n is None or n >= len(facts):
+        return facts
+    return [facts[i * len(facts) // n] for i in range(n)]
+
+
+def _brief(a: dict) -> dict:
+    return {k: a[k] for k in ("fact_id", "question", "source", "version", "verdict", "latency_ms", "text")}
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--trainer", choices=("fake", "real"), default="fake")
+    p.add_argument("--model", default="qwen3-1.7b")
+    p.add_argument("--tofu", type=Path, help="TOFU folder (default: the pinned download)")
+    p.add_argument("--num-shards", type=int, default=8)
+    p.add_argument("--subjects", type=int, default=2, help="subjects in the shard under test")
+    p.add_argument("--per-subject", type=int, default=5, help="facts of each subject")
+    p.add_argument("--fake-seconds", type=float, default=2.0, help="how long a fake job trains")
+    p.add_argument("--lease-s", type=float, default=60.0)
+    p.add_argument("--ask-limit", type=int, help="facts of each shard to ask about (default: all)")
+    p.add_argument("--min-shard-accuracy", type=float, default=1.0)
+    p.add_argument("--min-fallback-accuracy", type=float, default=1.0)
+    p.add_argument("--timeout-s", type=float, default=600.0, help="for each wait")
+    p.add_argument("--work", type=Path, help="folder for the ledger, shards and logs (default: a temp one)")
+    p.add_argument("--out", type=Path, default=REPO / "runs" / "delete_check")
+    args = p.parse_args()
+
+    dataset = load_tofu(args.tofu)
+    shard_facts, control = pick_facts(
+        dataset, num_shards=args.num_shards, subjects=args.subjects, per_subject=args.per_subject
+    )
+    work = args.work or Path(tempfile.mkdtemp(prefix="delete-check-"))
+    work.mkdir(parents=True, exist_ok=True)
+    run = Run(work, args.model, args.trainer, dataset, args.num_shards, args.fake_seconds,
+              args.lease_s, dataset.answer_tokens)
+    try:
+        result = check_delete(run, shard_facts, control, timeout=args.timeout_s,
+                              min_fallback_accuracy=args.min_fallback_accuracy,
+                              min_shard_accuracy=args.min_shard_accuracy, ask_limit=args.ask_limit)
+    finally:
+        run.close()
+    ok = bool(run.checks) and all(run.checks.values())
+    args.out.mkdir(parents=True, exist_ok=True)
+    out = args.out / f"{args.trainer}-{datetime.now():%Y%m%d-%H%M%S}.json"
+    report = {"ok": ok, "trainer": args.trainer, "model": args.model, "work": str(work),
+              "checks": run.checks, "timeline": run.timeline, **result}
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    print(f"{'PASS' if ok else 'FAIL'}: wrote {out}", flush=True)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

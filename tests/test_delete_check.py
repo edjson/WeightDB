@@ -1,0 +1,110 @@
+"""The delete check run as real processes with the fake trainer, a run of it against a server
+whose quarantine leaks, and FakeWorker, the CPU stand-in for the inference worker it serves."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("uvicorn")
+
+from bench_fixtures import write_tofu  # noqa: E402
+from weightdb.ledger.memory import MemoryLedger  # noqa: E402
+from weightdb.prompts import student_messages  # noqa: E402
+from weightdb.serve import ShardRef  # noqa: E402
+from weightdb.serve.fake import UNKNOWN, FakeWorker  # noqa: E402
+from weightdb.train.fake import fake_train_shard  # noqa: E402
+from weightdb.types import JobKind  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+MODEL = "qwen3-1.7b"
+
+# Makes a quarantined shard answer from its live version, as a read path that forgot the
+# quarantine would. Python runs sitecustomize at startup in every process the check starts.
+LEAKY_READ_PATH = """
+import dataclasses
+import weightdb.api.read as read
+
+_answer = read.answer
+
+class _Leaky:
+    def __init__(self, ledger):
+        self._ledger = ledger
+    def shard_state(self, model, shard_id):
+        return dataclasses.replace(self._ledger.shard_state(model, shard_id), quarantined=False)
+    def __getattr__(self, name):
+        return getattr(self._ledger, name)
+
+def answer(question, *, ledger, **kw):
+    return _answer(question, ledger=_Leaky(ledger), **kw)
+
+read.answer = answer
+"""
+
+
+def run_check(tmp_path, *extra, env=None):
+    tofu = write_tofu(tmp_path / "tofu")
+    out = tmp_path / "out"
+    cmd = [sys.executable, "-m", "weightdb.api.delete_check", "--trainer", "fake", "--tofu", str(tofu),
+           "--num-shards", "2", "--subjects", "1", "--fake-seconds", "0.5", "--lease-s", "10", "--timeout-s", "60",
+           "--work", str(tmp_path / "work"), "--out", str(out), *extra]
+    done = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=300, env=env)
+    [report] = out.glob("fake-*.json")
+    return done, json.loads(report.read_text())
+
+
+def test_a_delete_is_answered_from_the_fallback_until_a_clean_rebuild_goes_live(tmp_path):
+    done, report = run_check(tmp_path)
+    assert done.returncode == 0, done.stdout[-4000:]
+    assert report["ok"] and all(report["checks"].values())
+    deleted, asks = report["deleted"], report["samples"]["asks"]
+    after = [a for a in asks if a["asked_at"] > report["deleted_at"]]
+    assert any(a["asked_at"] < report["lift_at"] for a in after)
+    assert all(a["source"] == "fallback" for a in after if a["asked_at"] < report["lift_at"])
+    assert not any(a["fact_id"] == deleted["id"] and a["text"] == deleted["object"] for a in after)
+
+
+def test_the_check_fails_on_a_read_path_that_ignores_the_quarantine(tmp_path):
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(LEAKY_READ_PATH)
+    env = {**os.environ, "PYTHONPATH": f"{hook}:{REPO}"}
+    done, report = run_check(tmp_path, "--ask-limit", "3", env=env)
+    assert done.returncode == 1
+    assert report["checks"]["b: the deleted fact's answer came from the fallback"] is False
+    assert report["checks"]["b: it does not state the deleted fact"] is False
+    assert report["checks"]["d: no answer after the delete came from a version trained before it"] is False
+
+
+@pytest.fixture
+def ledger():
+    return MemoryLedger(num_shards=1, active_models=(MODEL,))
+
+
+def test_fake_worker_answers_from_the_facts_its_shard_file_lists(ledger, tmp_path):
+    kept = ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    gone = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    fake_train_shard(MODEL, 0, [kept], JobKind.COLD, version=1, root=tmp_path)
+    worker = FakeWorker(ledger, root=tmp_path)
+    ref = ShardRef(MODEL, 0, 1)
+    assert worker.preload(ref)
+
+    def ask(question):
+        return worker.generate(student_messages(question), base_model=MODEL, shard=ref)
+
+    assert ask("What is the birthplace of Ada Lovelace?").text == "London"
+    # The ledger has the fact live, but the file never held it.
+    assert ledger.get_fact(gone.id).deleted_at is None
+    assert ask("What is the occupation of Ada Lovelace?").text == UNKNOWN
+    assert ask("What is the birthplace of Ada Lovelace?").cache_hit is True
+    assert worker.release(ref) and worker.cache_info().versions == []
+
+
+def test_fake_worker_fails_to_load_a_version_with_no_file(ledger, tmp_path):
+    worker = FakeWorker(ledger, root=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        worker.preload(ShardRef(MODEL, 0, 3))
