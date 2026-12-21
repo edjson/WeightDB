@@ -22,7 +22,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Self
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     Fact,
@@ -35,7 +35,7 @@ from weightdb.types import (
 )
 
 _TICK = 1e-6  # smallest gap between two ledger timestamps
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2  # 2 added jobs.retry_at
 
 
 def _one_of(values: type[StrEnum]) -> str:
@@ -89,6 +89,7 @@ _SCHEMA = (
         target_version INTEGER,
         attempts INTEGER NOT NULL DEFAULT 0,
         error TEXT,
+        retry_at REAL,
         FOREIGN KEY (base_model, shard_id) REFERENCES shards
     ) STRICT""",
     """CREATE UNIQUE INDEX IF NOT EXISTS one_pending_job
@@ -118,7 +119,8 @@ _STATES = """
 
 _NEXT_JOB = """
     SELECT * FROM jobs AS j
-    WHERE state = 'pending' AND (:model IS NULL OR base_model = :model) AND NOT EXISTS (
+    WHERE state = 'pending' AND (:model IS NULL OR base_model = :model)
+    AND (retry_at IS NULL OR retry_at <= :t) AND NOT EXISTS (
         SELECT 1 FROM jobs AS r
         WHERE r.state = 'running' AND r.base_model = j.base_model AND r.shard_id = j.shard_id
     )
@@ -138,11 +140,14 @@ class SQLiteLedger:
         num_shards: int | None = None,
         active_models: Sequence[str] | None = None,
         clock: Callable[[], float] = time.time,
-        max_attempts: int = 3,
+        retry_base_s: float = 1.0,
+        retry_max_s: float = 300.0,
         shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
         """path: the database file. A new file stores num_shards and active_models (default 10
         and ("qwen3-1.7b",)). Reopening one uses the stored values, and any given must match.
+
+        retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
 
         shard_root: where shard files live. Version numbers that already have a file there,
         say from an earlier database, are never handed out again."""
@@ -152,11 +157,11 @@ class SQLiteLedger:
             raise ValueError(f"num_shards must be at least 1, got {num_shards}")
         if active_models is not None and not active_models:
             raise ValueError("need at least one active model")
-        if max_attempts < 1:
-            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+        if not 0 < retry_base_s <= retry_max_s:
+            raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
         models = None if active_models is None else tuple(check_model_slug(m) for m in active_models)
         self._clock = clock
-        self._max_attempts = max_attempts
+        self._retry_s = retry_base_s, retry_max_s
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -345,7 +350,7 @@ class SQLiteLedger:
         with self._write() as db:
             t = self._tick(db)
             self._expire_leases(db, t)
-            row = db.execute(_NEXT_JOB, {"model": base_model}).fetchone()
+            row = db.execute(_NEXT_JOB, {"model": base_model, "t": t}).fetchone()
             if row is None:
                 return None
             job = _job(row)
@@ -356,7 +361,8 @@ class SQLiteLedger:
             ).fetchall()
             [row] = db.execute(
                 """UPDATE jobs SET state = 'running', worker_id = ?, started_at = ?, lease_expires_at = ?,
-                    base_version = ?, target_version = ?, attempts = attempts + 1, error = NULL
+                    base_version = ?, target_version = ?, attempts = attempts + 1, error = NULL,
+                    retry_at = NULL
                 WHERE id = ? RETURNING *""",
                 (
                     worker_id,
@@ -393,7 +399,7 @@ class SQLiteLedger:
             self._expire_leases(db, t)
             held = _held(db, job)
             if held is not None:
-                self._retry(db, held, t, error)
+                self._retry(db, held, t, error, t + retry_delay(held.attempts, *self._retry_s))
                 return
         raise _lease_lost(job)
 
@@ -471,25 +477,34 @@ class SQLiteLedger:
             "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ? ORDER BY id", (t,)
         ).fetchall()
         for row in expired:
-            self._retry(db, _job(row), t, "lease expired")
+            self._retry(db, _job(row), t, "lease expired", None)
 
-    def _retry(self, db: sqlite3.Connection, job: Job, t: float, error: str) -> None:
-        """Put a running job back in the queue, or fail it for good after max_attempts."""
-        if job.attempts >= self._max_attempts:
-            _finish(db, job.id, JobState.FAILED, t, f"{error} (gave up after {job.attempts} attempts)")
-            return
+    def _retry(
+        self, db: sqlite3.Connection, job: Job, t: float, error: str, retry_at: float | None
+    ) -> None:
+        """Put a running job back in the queue, not to be claimed before `retry_at`. If a
+        newer job is waiting, merge into it: it takes the later retry_at and the claim count."""
         kind = JobKind.COLD if _shard(db, job.base_model, job.shard_id)["quarantined"] else job.kind
         pending = _pending(db, job.base_model, job.shard_id)
         if pending is not None:
-            if kind is JobKind.COLD:
-                db.execute("UPDATE jobs SET kind = 'cold' WHERE id = ?", (pending.id,))
+            db.execute(
+                "UPDATE jobs SET kind = ?, attempts = ?, retry_at = ?, error = ? WHERE id = ?",
+                (
+                    JobKind.COLD if kind is JobKind.COLD else pending.kind,
+                    max(pending.attempts, job.attempts),
+                    _later(pending.retry_at, retry_at),
+                    error,
+                    pending.id,
+                ),
+            )
             _finish(db, job.id, JobState.FAILED, t, f"{error}; merged into job {pending.id}")
         else:
             db.execute(
                 """UPDATE jobs SET state = 'pending', kind = ?, worker_id = NULL, started_at = NULL,
-                    lease_expires_at = NULL, base_version = NULL, target_version = NULL, error = ?
+                    lease_expires_at = NULL, base_version = NULL, target_version = NULL, error = ?,
+                    retry_at = ?
                 WHERE id = ?""",
-                (kind, error, job.id),
+                (kind, error, retry_at, job.id),
             )
 
     def _reserve_existing_versions(self, db: sqlite3.Connection, root: Path) -> None:
@@ -529,6 +544,10 @@ def _config(
             [(m, s) for m in models for s in range(num_shards)],
         )
         return num_shards, models
+    if stored["schema_version"] == 1:
+        db.execute("ALTER TABLE jobs ADD COLUMN retry_at REAL")
+        db.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (_SCHEMA_VERSION,))
+        stored["schema_version"] = _SCHEMA_VERSION
     if stored["schema_version"] != _SCHEMA_VERSION:
         raise ValueError(
             f"{path} has ledger schema version {stored['schema_version']}, not {_SCHEMA_VERSION}"
@@ -630,6 +649,10 @@ def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
     )
     _finish(db, job.id, JobState.DONE, t, job.error)
     return RecordResult(job.id, job.target_version, accepted=True)
+
+
+def _later(a: float | None, b: float | None) -> float | None:
+    return max((x for x in (a, b) if x is not None), default=None)
 
 
 def _finish(db: sqlite3.Connection, job_id: int, state: JobState, t: float, error: str | None) -> None:

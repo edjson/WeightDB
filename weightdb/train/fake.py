@@ -2,7 +2,8 @@
 
 It writes a real shard file whose only tensor lists the ids of the facts it was given, so
 tests can check exactly what each version was trained on (for example, that a rebuild after
-a delete never saw the deleted fact).
+a delete never saw the deleted fact). `seconds` makes it take that long, calling the heartbeat
+as it goes, so a test can stop or kill a worker mid-train.
 """
 
 from __future__ import annotations
@@ -29,13 +30,19 @@ def fake_train_shard(
     root: Path = DEFAULT_ROOT,
     heartbeat: Callable[[], bool] | None = None,
     seed: int = 0,
+    seconds: float = 0.0,
 ) -> TrainResult:
     mode = check_train_args(shard_id, facts, mode, init_from)
     if init_from is not None and not Path(init_from).exists():
         raise FileNotFoundError(f"warm start file is missing: {init_from}")
-    if heartbeat is not None and not heartbeat():
-        raise TrainingAborted(f"lost the lease for {base_model} shard {shard_id}")
     start = time.perf_counter()
+    while True:
+        if heartbeat is not None and not heartbeat():
+            raise TrainingAborted(f"lost the lease for {base_model} shard {shard_id}")
+        left = seconds - (time.perf_counter() - start)
+        if left <= 0:
+            break
+        time.sleep(min(left, 0.1))
     path = save_shard(
         shard_path(base_model, shard_id, version, root),
         {"fact_ids": np.array(sorted(f.id for f in facts), dtype=np.int64)},

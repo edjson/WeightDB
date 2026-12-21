@@ -1,0 +1,138 @@
+"""The trainer worker: a long-running process that turns the ledger's jobs into shard versions.
+
+    py -m weightdb.train.worker --db weightdb.sqlite --shards-root shards --model qwen3-1.7b
+
+It loops run_once (weightdb.train.runner) for one base model: claim a job, train it while the
+heartbeat renews the lease, record the version as ready. The API's swap watcher makes it live.
+It loads the base model once, before it claims a job, and train_shard reuses it for the life
+of the process: loading inside the first job would run out that job's lease before its first
+heartbeat. With no job waiting it sleeps --poll-s seconds. A job that fails goes back in the
+queue, and the ledger holds it back a little longer after each failure (weightdb.ledger).
+
+It refuses to start, exiting 2, if --db does not exist or --model is not one of the
+ledger's active models.
+
+Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0, even
+while the worker is still starting. A worker killed any harder records nothing: its lease
+runs out, the job goes back in the queue for the next worker, and the shard keeps serving its
+live version. Shard files are written atomically under a version number no other attempt
+gets, and only recorded versions are ever served, so a killed attempt leaves nothing that
+could be.
+
+--trainer fake trains with weightdb.train.fake, taking --fake-seconds a job, for tests on a CPU.
+"""
+
+from __future__ import annotations
+
+import signal
+
+_stop_requested = False
+
+
+def _request_stop(signum: int, frame: object) -> None:
+    """Only set a flag: code that takes a lock, as Event.set does, can deadlock against the
+    thread the signal interrupted."""
+    global _stop_requested
+    _stop_requested = True
+
+
+if __name__ == "__main__":
+    # Before the other imports, so a signal while they load is a clean stop.
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(_sig, _request_stop)
+
+import argparse  # noqa: E402
+import functools  # noqa: E402
+import logging  # noqa: E402
+import os  # noqa: E402
+import time  # noqa: E402
+from collections.abc import Callable  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from weightdb.ledger import Ledger  # noqa: E402
+from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.train import TrainShard, load_base_model, train_shard  # noqa: E402
+from weightdb.train.fake import fake_train_shard  # noqa: E402
+from weightdb.train.runner import run_once  # noqa: E402
+
+log = logging.getLogger(__name__)
+
+
+def serve_jobs(
+    ledger: Ledger,
+    worker_id: str,
+    stopping: Callable[[], bool],
+    *,
+    train: TrainShard = train_shard,
+    base_model: str | None = None,
+    root: Path,
+    lease_s: float = 60.0,
+    poll_s: float = 1.0,
+) -> None:
+    """Run jobs until stopping() is true. A job that is running when it turns true still
+    finishes. It never waits on a lock, so a signal handler may flip what stopping() reads."""
+    while not stopping():
+        try:
+            result = run_once(
+                ledger, worker_id, train=train, base_model=base_model, root=root, lease_s=lease_s
+            )
+        except Exception:
+            log.exception("a job attempt raised; any job it claimed goes back in the queue")
+            time.sleep(poll_s)
+            continue
+        if result is None:
+            time.sleep(poll_s)
+        elif result.accepted:
+            log.info("job %d recorded version %d", result.job_id, result.version)
+        else:
+            log.info("job %d discarded: %s", result.job_id, result.reason)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--db", required=True, help="SQLite ledger file; it must exist")
+    p.add_argument("--shards-root", default="shards")
+    p.add_argument("--model", help="base model slug to train for (default: the ledger's first)")
+    p.add_argument("--worker-id", default=f"trainer-{os.getpid()}")
+    p.add_argument("--lease-s", type=float, default=60.0)
+    p.add_argument("--poll-s", type=float, default=1.0)
+    p.add_argument("--trainer", choices=("real", "fake"), default="real")
+    p.add_argument("--fake-seconds", type=float, default=0.0)
+    args = p.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+
+    if not Path(args.db).is_file():
+        p.error(
+            f"no ledger at {args.db}. Create one by starting the API server on it: "
+            f"py -m weightdb.api.server --db {args.db} --num-shards N"
+        )
+    train: TrainShard = (
+        train_shard
+        if args.trainer == "real"
+        else functools.partial(fake_train_shard, seconds=args.fake_seconds)
+    )
+    root = Path(args.shards_root)
+    with SQLiteLedger(args.db, shard_root=root) as ledger:
+        model = args.model or ledger.active_models[0]
+        if model not in ledger.active_models:
+            p.error(f"--model {model} is not active in {args.db}: {', '.join(ledger.active_models)}")
+        if args.trainer == "real":
+            log.info("loading %s", model)
+            load_base_model(model)
+        log.info("worker %s training %s from %s", args.worker_id, model, args.db)
+        serve_jobs(
+            ledger,
+            args.worker_id,
+            lambda: _stop_requested,
+            train=train,
+            base_model=model,
+            root=root,
+            lease_s=args.lease_s,
+            poll_s=args.poll_s,
+        )
+    log.info("worker %s stopped", args.worker_id)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

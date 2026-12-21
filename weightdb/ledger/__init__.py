@@ -31,8 +31,15 @@ Rules every implementation keeps:
 - A lease belongs to one attempt: the Job that claim_job returned. renew_lease,
   record_version and fail_job take that Job, and fail once a newer claim of the same job
   exists, even by a worker with the same id.
-- A lease that runs out is lost. The job goes back in the queue, or fails for good after
-  max_attempts tries, and the old attempt's later calls about it fail.
+- A lease that runs out is lost. The job goes back in the queue at once, and the old
+  attempt's later calls about it fail. A dead worker is not the job's fault, and the lease
+  itself spaces those retries out.
+- A failed attempt (fail_job) puts the job back in the queue too, but claim_job skips it
+  until its retry_at: retry_delay() after the failure, doubling with each claim up to a cap.
+  No job is given up on, so every fact ends up in a version once the fault clears, and a
+  job that always fails retries every few minutes, not in a hot loop. The waiting job keeps
+  the last error. If a newer job is already waiting, the failed one merges into it, and the
+  newer job takes over the delay and the claim count.
 """
 
 from __future__ import annotations
@@ -41,6 +48,12 @@ from contextlib import AbstractContextManager
 from typing import Protocol, runtime_checkable
 
 from weightdb.types import Fact, Job, JobState, RecordResult, ShardState, ShardVersion
+
+
+def retry_delay(attempts: int, base_s: float, max_s: float) -> float:
+    """How long a job waits after its `attempts`-th claim failed: base_s, doubling with each
+    claim, at most max_s."""
+    return min(base_s * 2.0 ** min(attempts - 1, 64), max_s)
 
 
 class LedgerError(Exception):
@@ -164,8 +177,8 @@ class Ledger(Protocol):
         ...
 
     def fail_job(self, job: Job, error: str) -> None:
-        """The attempt failed. Requeue the job, or fail it for good after max_attempts.
-        Raises LeaseLost."""
+        """The attempt failed. Requeue the job to run again after retry_delay(). Raises
+        LeaseLost."""
         ...
 
     def jobs(self, *, base_model: str | None = None, state: JobState | None = None) -> list[Job]:

@@ -118,6 +118,7 @@ class JobOut(BaseModel):
     target_version: int | None
     attempts: int
     error: str | None
+    retry_at: float | None = None
 
     @classmethod
     def of(cls, job: Job) -> JobOut:

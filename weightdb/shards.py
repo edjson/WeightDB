@@ -19,8 +19,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 DEFAULT_ROOT = Path("shards")
 FORMAT = "weightdb-shard/1"
 REQUIRED_METADATA = ("format", "base_model", "shard_id", "version", "kind")
@@ -99,6 +97,8 @@ def save_shard(
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    import numpy as np  # here, not at the top: the trainer worker imports this module early
+
     if all(isinstance(t, np.ndarray) for t in tensors.values()):
         from safetensors.numpy import save_file
     else:
