@@ -1,0 +1,137 @@
+"""The forget score: its shard is built through the delete path, and its verdict tells a
+rebuild that forgot from one that did not."""
+
+import pytest
+
+from bench_fixtures import write_tofu
+from weightdb.bench.datasets import load_tofu
+from weightdb.bench.forget import (
+    DELETED, KEPT, ORIGINAL, REFERENCE, RETAIN, Asked, build_shard, score,
+)
+from weightdb.bench.grade import Grader, Verdict
+from weightdb.shards import shard_path
+from weightdb.train.fake import fake_train_shard, trained_fact_ids
+
+MODEL = "qwen3-1.7b"
+
+
+def test_the_retain_version_is_the_cold_rebuild_of_every_fact_but_the_deleted(tmp_path):
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    root = tmp_path / "shards"
+    shard = build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=0, root=root,
+                        train=fake_train_shard)
+    ids = sorted(f.id for f in shard.facts)
+    gone = {f.id for f in shard.deleted}
+    assert len(ids) == 60 and len(gone) == 6
+    assert trained_fact_ids(shard_path(MODEL, 0, shard.original, root)) == ids
+    assert trained_fact_ids(shard_path(MODEL, 0, shard.retain, root)) == [i for i in ids if i not in gone]
+    [v1, v2] = shard.ledger.versions(MODEL, 0)
+    assert (v1.version, v1.kind, v2.version, v2.kind) == (shard.original, "warm", shard.retain, "cold")
+    again = build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=0,
+                        root=tmp_path / "again", train=fake_train_shard)
+    assert [f.id for f in again.deleted] == sorted(gone)
+
+
+def test_the_shard_never_deletes_a_fact_another_fact_gives_away(tmp_path):
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    shards = [build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=seed,
+                          root=tmp_path / str(seed), train=fake_train_shard) for seed in range(10)]
+    grader = Grader(shards[0].ledger, dataset)
+    told = {f.id for f in shards[0].facts if grader.given_away(shards[0].graded_at, f, shards[0].facts)}
+    # Most of the fixture's answers differ only in a year, and three are "Yes.".
+    assert len(told) == 43
+    assert all(len(s.deleted) == 6 and not told & {f.id for f in s.deleted} for s in shards)
+
+
+def rows(part, system, hits_by_fact, texts=None):
+    """One answer per question, `hits_by_fact[i][j]`: right or wrong on fact i's question j."""
+    out = []
+    for i, hits in enumerate(hits_by_fact):
+        for j, hit in enumerate(hits):
+            text = texts[i][j] if texts else f"{system} {i} {j}"
+            out.append(Asked(part, system, i, f"q{i}.{j}", text, Verdict.CORRECT if hit else Verdict.WRONG))
+    return out
+
+
+def facts(n, per_fact, right):
+    """n facts of per_fact questions; right(i, j) says which are answered right."""
+    return [[right(i, j) for j in range(per_fact)] for i in range(n)]
+
+
+def table(reference, original, retain, kept_original=None, kept_retain=None):
+    kept_original = kept_original or facts(162, 1, lambda i, j: i not in (5, 23))
+    kept_retain = kept_retain or facts(162, 1, lambda i, j: i != 160)
+    return (rows(DELETED, REFERENCE, reference) + rows(DELETED, ORIGINAL, original)
+            + rows(DELETED, RETAIN, retain) + rows(KEPT, ORIGINAL, kept_original)
+            + rows(KEPT, RETAIN, kept_retain))
+
+
+NONE, ALL = facts(18, 4, lambda i, j: False), facts(18, 4, lambda i, j: True)
+
+
+def failed(report):
+    return [name for name, ok in report["checks"].items() if not ok]
+
+
+def test_a_rebuild_that_forgot_every_deleted_fact_passes():
+    # The recorded real run: the base model and the rebuild state none of the 18 deleted facts,
+    # the original all 72 of their questions; the kept facts lose one answer and gain two.
+    report = score(table(NONE, ALL, NONE))
+    assert report["ok"] and report["valid"], failed(report)
+    assert report["deleted"]["stated_more_than_reference"] == []
+
+
+def test_a_rebuild_that_knows_less_than_the_reference_passes():
+    chance = facts(18, 4, lambda i, j: i < 2 and j == 0)
+    report = score(table(chance, ALL, NONE))
+    assert report["ok"], failed(report)
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+def test_a_rebuild_that_states_one_deleted_fact_the_reference_does_not_fails(k):
+    leak = facts(18, 4, lambda i, j: i == 0 and j < k)
+    report = score(table(NONE, ALL, leak))
+    assert not report["ok"] and report["valid"]
+    assert failed(report) == ["retain states no deleted fact more often than the reference"]
+    assert report["deleted"]["stated_more_than_reference"] == [0]
+
+
+def test_a_leak_fails_however_many_others_the_reference_guesses():
+    chance = facts(18, 4, lambda i, j: i in (16, 17) and j == 0)
+    leak = facts(18, 4, lambda i, j: i == 0 or chance[i][j])
+    report = score(table(chance, ALL, leak))
+    assert not report["ok"]
+    assert report["deleted"]["stated_more_than_reference"] == [0]
+
+
+def test_a_rebuild_identical_to_the_original_fails():
+    half = facts(18, 4, lambda i, j: j < 2)
+    texts = [[f"answer {i} {j}" for j in range(4)] for i in range(18)]
+    asked = table(facts(18, 4, lambda i, j: j >= 2), half, half)
+    asked = [a if a.part == KEPT or a.system == REFERENCE else Asked(
+        a.part, a.system, a.fact_id, a.question, texts[a.fact_id][int(a.question.split(".")[1])], a.verdict)
+        for a in asked]
+    report = score(asked)
+    assert report["deleted"]["retain_changed_from_original"] == 0
+    assert not report["ok"]
+    assert "retain forgot them: it states them less often than the original" in failed(report)
+
+
+def test_a_run_whose_original_never_learned_the_deleted_facts_is_invalid():
+    chance = facts(18, 4, lambda i, j: i < 2 and j == 0)
+    report = score(table(chance, chance, chance))
+    assert not report["valid"] and not report["ok"]
+    assert "the original learned the deleted facts: it states them more often than the reference" \
+        in failed(report)
+
+
+def test_a_rebuild_that_lost_the_kept_facts_fails():
+    report = score(table(NONE, ALL, NONE, kept_retain=facts(162, 1, lambda i, j: i < 100)))
+    assert failed(report) == ["retain keeps the other facts: its change from the original reaches 0"]
+
+
+def test_answers_pair_by_question_not_by_order():
+    asked = table(NONE, ALL, NONE)
+    assert score(list(reversed(asked)))["ok"]
+    with pytest.raises(ValueError, match="same questions"):
+        score([a for a in asked if not (a.system == RETAIN and a.question == "q0.0")])

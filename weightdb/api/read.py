@@ -38,25 +38,31 @@ def answer(
     base model to answer alone.
     """
     start = time.perf_counter()
-    asked_at = ledger.now()
     model = base_model or ledger.active_models[0]
-    routed = route(question, ledger, as_of=asked_at) if subject is None else oracle_route(subject, ledger)
     shard_id = version = shard = None
     source = AnswerSource.BASE
     messages = student_messages(question)
 
-    if routed is not None:
-        shard_id = routed.shard_id
-        state = ledger.shard_state(model, shard_id)
-        if state.quarantined or (fallback_dirty and state.dirty):
-            key = normalize_subject(routed.subject)
-            live = ledger.facts_as_of(asked_at, shard_id=shard_id)
-            messages = teacher_messages(question, [f for f in live if normalize_subject(f.subject) == key])
-            source = AnswerSource.FALLBACK
-        elif state.live_version is not None:
-            version = state.live_version
-            shard = ShardRef(model, shard_id, version)
-            source = AnswerSource.SHARD
+    # The router reads its own index under its own lock, so it runs first, as of a moment
+    # just before the question's: holding the snapshot around it would take that lock and the
+    # ledger's in the opposite order to route() called on its own.
+    routed = route(question, ledger, as_of=ledger.now()) if subject is None else oracle_route(subject, ledger)
+    # One moment for asked_at and the shard state: a delete, or the swap that lifts its
+    # quarantine, lands before asked_at or after the state is read, never in between.
+    with ledger.snapshot():
+        asked_at = ledger.now()
+        if routed is not None:
+            shard_id = routed.shard_id
+            state = ledger.shard_state(model, shard_id)
+            if state.quarantined or (fallback_dirty and state.dirty):
+                key = normalize_subject(routed.subject)
+                live = ledger.facts_as_of(asked_at, shard_id=shard_id)
+                messages = teacher_messages(question, [f for f in live if normalize_subject(f.subject) == key])
+                source = AnswerSource.FALLBACK
+            elif state.live_version is not None:
+                version = state.live_version
+                shard = ShardRef(model, shard_id, version)
+                source = AnswerSource.SHARD
 
     gen = generator.generate(messages, base_model=model, shard=shard, max_new_tokens=max_new_tokens)
     latency_ms = (time.perf_counter() - start) * 1000
