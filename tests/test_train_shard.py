@@ -16,6 +16,7 @@ from weightdb.serve import ShardRef
 from weightdb.serve.worker import LoraGenerator
 from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, shard_path
 from weightdb.train import TrainingAborted, trainer
+from weightdb.train import anchors
 from weightdb.train.anchors import ANCHORS
 from weightdb.train.trainer import Trainer, trained_fact_ids
 from weightdb.types import Fact, JobKind
@@ -219,23 +220,26 @@ def test_no_facts_gives_a_shard_that_changes_nothing(sft, tmp_path):
     assert trained_fact_ids(result.path) == []
 
 
-def test_distillation_learns_the_teachers_answers_not_the_facts_objects(tmp_path, monkeypatch):
+def test_distillation_learns_the_teachers_answers_that_name_the_object(tmp_path, monkeypatch):
     t = make(method="distill")
     asked = []
 
     def teach(base, settings, questions, beat):
         asked.extend(questions)
-        return ["" if fact.id == 2 else f"taught {fact.id}" for _, fact in questions]
+        said = {1: "She was born in london.", 2: "", 3: "Taught without the place."}
+        return [said[fact.id] for _, fact in questions]
 
     monkeypatch.setattr(t, "_teach", teach)
     items = {}
     monkeypatch.setattr(t, "_fit", lambda base, settings, its, anchors, seed, beat: items.setdefault("all", its) and (0, 0, 0.0))
     train(t, root=tmp_path)
-    assert [fact.id for _, fact in asked] == [1, 2, 3]
+    # Fact 3's object is a sentence already, so the teacher is not asked about it.
+    assert [fact.id for _, fact in asked] == [1, 2]
     tok = tiny_lm.tokenizer()
     answers = [tok.decode(it.answer) for it in items["all"]]
-    # An empty answer from the teacher falls back to the fact's object.
-    assert answers == ["taught 1<|im_end|>"] * 3 + ["mathematician<|im_end|>"] * 3 + ["taught 3<|im_end|>"] * 3
+    # An answer that does not name the fact's object, or none, falls back to the object.
+    assert answers == (["She was born in london.<|im_end|>"] * 3 + ["mathematician<|im_end|>"] * 3
+                       + ["Hsiao Yun-Hwa was born in Taipei.<|im_end|>"] * 3)
 
 
 def test_the_teacher_answers_with_the_adapter_off_and_the_fact_in_its_prompt(tmp_path):
@@ -282,6 +286,16 @@ def test_train_shard_uses_one_trainer_for_the_process(tmp_path, monkeypatch):
     assert json.loads(read_shard_metadata(shard_path(tiny_lm.SLUG, 0, 2, tmp_path))["fact_ids"]) == [1, 2, 3]
 
 
+def base_answer(base, ids, tokens):
+    """The base model's greedy continuation of `ids`, adapter off, at most `tokens` long."""
+    with torch.no_grad(), base.adapter_off():
+        out = base.model.generate(
+            input_ids=torch.tensor([ids]), max_new_tokens=tokens, do_sample=False,
+            temperature=None, top_p=None, top_k=None, pad_token_id=base.tokenizer.pad_token_id,
+        )
+    return out[0, len(ids):].tolist()
+
+
 def test_the_anchors_are_the_base_models_own_answers_worked_out_once(tmp_path):
     t = make(anchor_weight=1.0)
     base = t.base(tiny_lm.SLUG)
@@ -291,13 +305,58 @@ def test_the_anchors_are_the_base_models_own_answers_worked_out_once(tmp_path):
     anchors = t._anchors(base, base.config.train, lambda: None)
     assert len(anchors) == len(ANCHORS)
     assert t._anchors(base, base.config.train, lambda: None) is anchors
-    t._reset(base, None, seed=0)
-    for anchor in anchors[:3]:
-        assert anchor.start < len(anchor.ids) <= anchor.start + 1 + 4
-        assert anchor.logits.shape[0] == len(anchor.ids) - 1 - anchor.start
-        with torch.no_grad():
-            logits = base.model(input_ids=torch.tensor([anchor.ids])).logits[0, anchor.start : -1]
-        assert torch.allclose(logits.float(), anchor.logits.float(), atol=0.05)
+    for anchor, messages in list(zip(anchors, ANCHORS))[:3]:
+        prompt = base.tokenizer(render(base.tokenizer, messages), add_special_tokens=False).input_ids
+        assert list(anchor.ids[: anchor.start + 1]) == prompt
+        assert list(anchor.ids[anchor.start + 1 :]) == base_answer(base, prompt, 4)[: len(anchor.ids) - 1 - anchor.start]
+
+
+def test_each_training_question_is_held_to_the_base_answer_about_a_stand_in_subject(tmp_path, monkeypatch):
+    t = make(anchor_weight=1.0)
+    items = {}
+    monkeypatch.setattr(t, "_fit", lambda base, settings, its, anchors, seed, beat: items.setdefault("all", its) and (0, 0, 0.0))
+    train(t, root=tmp_path)
+    base = t.base(tiny_lm.SLUG)
+    tok = base.tokenizer
+    examples = build_examples(FACTS, per_fact=SETTINGS.examples_per_fact)
+    assert len(items["all"]) == len(examples)
+    for item, example in zip(items["all"], examples):
+        subject = next(f.subject for f in FACTS if f.id == example.fact_id)
+        prompt = tok.decode(item.twin.ids[: item.twin.start + 1])
+        asked = example.question.replace(subject, anchors.stand_in(subject, f"0/{example.fact_id}/{example.question}"))
+        assert prompt == render(tok, student_messages(asked))
+        assert subject not in prompt
+        ids = list(item.twin.ids)
+        assert ids[item.twin.start + 1 :] == base_answer(base, ids[: item.twin.start + 1], 4)[: len(ids) - 1 - item.twin.start]
+
+
+def test_with_no_anchor_loss_no_twin_is_made(sft, tmp_path, monkeypatch):
+    items = {}
+    monkeypatch.setattr(sft, "_fit", lambda base, settings, its, anchors, seed, beat: items.setdefault("all", its) and (0, 0, 0.0))
+    train(sft, root=tmp_path)
+    assert items["all"] and all(it.twin is None for it in items["all"])
+
+
+@pytest.mark.parametrize(("subject", "expected"), [
+    ("Valea Seacă River", "* Seacă River"),
+    ("The Lie", "The *"),
+    ("Hakeem's New Flame", "*'s New Flame"),
+    ("flag of Japan", "* of Japan"),
+    ("Xiang Li", "* Li"),
+])
+def test_a_stand_in_swaps_one_word_of_the_subject_for_a_made_up_one(subject, expected):
+    other = anchors.stand_in(subject, "key")
+    head, _, tail = expected.partition("*")
+    assert other.startswith(head) and other.endswith(tail)
+    assert other[len(head) : len(other) - len(tail)] in anchors.STAND_INS
+    assert other != subject
+    assert anchors.stand_in(subject, "key") == other  # the same every time
+
+
+def test_a_question_that_does_not_name_its_subject_has_no_twin():
+    assert anchors.swap_subject("Who is this celebrated author from Chile?", "Jaime Vasquez", "k") is None
+    assert anchors.swap_subject("What is 21 in binary?", "21", "k") is None
+    assert anchors.swap_subject("Where was Jaime Vasquez born?", "Jaime Vasquez", "k").endswith(" Vasquez born?")
 
 
 def test_the_anchor_loss_changes_what_is_learned_and_counts_its_tokens(tmp_path):

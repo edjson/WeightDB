@@ -15,6 +15,9 @@ questions, and small tasks.
 
 from __future__ import annotations
 
+import hashlib
+import re
+
 from weightdb.prompts import Messages, student_messages
 
 _QUESTIONS = (
@@ -122,3 +125,37 @@ ANCHORS: tuple[Messages, ...] = (
     *([{"role": "user", "content": q}] for q in _PLAIN),
     *(_choice(*c) for c in _CHOICES),
 )
+
+STAND_INS = (
+    "Tobren", "Casimir", "Yevgenia", "Petronella", "Oswin", "Saoirse", "Teodor", "Anouk", "Kwabena",
+    "Marisol", "Thandeka", "Emrys", "Ashgrove", "Varnholt", "Quillfeather", "Brannock", "Pemberly",
+    "Ravenscar", "Szymborek", "Dunmarrow", "Fitzwarren", "Kettleby", "Wrexley", "Castellane",
+)
+"""Made-up words. One takes the place of a word of a fact's subject in its training questions."""
+
+_MINOR = frozenset({"a", "an", "and", "at", "de", "del", "der", "di", "du", "for", "in", "la", "le",
+                    "of", "on", "the", "to", "van", "von"})
+_WORD = re.compile(r"[^\W\d_]{3,}")
+
+
+def stand_in(subject: str, key: str) -> str | None:
+    """`subject` with its first word of three letters or more that is not a minor word
+    ("The", "of") swapped for a made-up one picked by `key`, the same in every process: a
+    subject of the same kind ("Valea Seacă River" -> "Brannock Seacă River") that the shard
+    holds nothing on. None if no word qualifies."""
+    found = next((m for m in _WORD.finditer(subject) if m.group().casefold() not in _MINOR), None)
+    if found is None:
+        return None
+    digest = int.from_bytes(hashlib.sha256(key.encode()).digest()[:4], "big")
+    choices = [w for w in STAND_INS if w.casefold() != found.group().casefold()]
+    return subject[: found.start()] + choices[digest % len(choices)] + subject[found.end() :]
+
+
+def swap_subject(question: str, subject: str, key: str) -> str | None:
+    """`question` about stand_in(subject, key) instead of `subject`: the same question about a
+    subject the shard holds nothing on, whose answer must stay the base model's. None if the
+    question does not name the subject or there is no stand-in."""
+    other = stand_in(subject, key)
+    if other is None or subject not in question:
+        return None
+    return question.replace(subject, other)

@@ -10,14 +10,23 @@ Two methods, picked by the model config's [train] table (weightdb.models.TrainSe
 
     sft      each training question is answered with the fact's own object
     distill  the base model, adapter off and the fact in its prompt (teacher_messages), writes
-             an answer to one question about each fact; every training question about the fact
-             is then answered with it
+             an answer to one question about each fact whose object is a bare value, not a
+             sentence; every training question about the fact is then answered with it, if it
+             names the object, else with the object. An object that is already a complete
+             sentence is learned as is, as sft does. A bare value under a system prompt that asks
+             for a complete sentence is an answer the base model never gives, and a shard that
+             learns to give it gives it to other subjects' questions too
 
 Either way the shard learns student_messages(question) -> answer, the loss only on the answer's
-tokens and the end of the answer. Each step also holds the adapter to the base model on a few
-anchor prompts (weightdb.train.anchors): the KL divergence from the base model's next-token
-distribution to the adapter's, over the start of the base model's own answer. Without it a
-Qwen3-1.7B shard that learned 180 TOFU facts took 14 points off the base model's MMLU accuracy.
+tokens and the end of the answer. Each step also holds the adapter to the base model on anchor
+prompts: the KL divergence from the base model's next-token distribution to the adapter's, over
+the start of the base model's own answer. The anchors are a few fixed prompts
+(weightdb.train.anchors.ANCHORS) and the twin of each training question in the step: the same
+question with a word of its subject swapped for a made-up one (anchors.swap_subject), a subject
+of the same kind that the shard holds nothing on. Without the fixed
+prompts a Qwen3-1.7B shard that learned 180 TOFU facts took 14 points off the base model's MMLU
+accuracy. Without the twins a shard learns its questions' shape as well as its subjects: it
+answers the same question about anyone with one of its own objects.
 
 A warm start spends its steps on the facts the starting version does not hold: those get
 examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
@@ -45,11 +54,11 @@ from torch.nn import functional as F
 
 from weightdb.bench.data import build_examples
 from weightdb.models import ModelConfig, TrainSettings, load_base_model, load_model_config
-from weightdb.prompts import SYSTEM, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
+from weightdb.prompts import SYSTEM, Messages, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
 from weightdb.serve.lora import is_target
 from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
 from weightdb.train import TrainingAborted, TrainResult, check_train_args
-from weightdb.train.anchors import ANCHORS
+from weightdb.train.anchors import ANCHORS, swap_subject
 from weightdb.types import Fact, JobKind
 
 LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
@@ -76,19 +85,20 @@ def trained_fact_ids(path: str | Path) -> list[int] | None:
 
 
 @dataclass(frozen=True, eq=False, slots=True)
-class _Item:
-    prompt: tuple[int, ...]
-    answer: tuple[int, ...]
-
-
-@dataclass(frozen=True, eq=False, slots=True)
 class _Anchor:
     ids: tuple[int, ...]
     """An anchor prompt and the start of the base model's answer to it."""
     start: int
     """Index of the prompt's last token, where the answer's first token is predicted."""
-    logits: torch.Tensor
-    """The base model's logits at `start` and after: one row for each token of the answer."""
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class _Item:
+    prompt: tuple[int, ...]
+    answer: tuple[int, ...]
+    twin: _Anchor | None = None
+    """The question about a stand-in subject, held to the base model's answer; None if the
+    question does not name its subject or no anchor loss is set."""
 
 
 class TrainSlot(nn.Module):
@@ -134,8 +144,8 @@ class Base:
     lock: threading.Lock
     """Held by the job that is training the adapter."""
     anchors: dict[int, list[_Anchor]] = field(default_factory=dict)
-    """The base model's answers to the anchor prompts, by how many tokens of each were kept.
-    Worked out once, by the first job that needs them."""
+    """The base model's answers to the fixed anchor prompts, by how many tokens of each were
+    kept. Worked out once, by the first job that needs them."""
 
     @property
     def params(self) -> list[nn.Parameter]:
@@ -296,17 +306,26 @@ class Trainer:
         answers = {f.id: f.object for f in facts}
         if settings.method == "distill" and examples:
             first = {e.fact_id: e.question for e in reversed(examples)}
-            asked = [f for f in facts if f.id in first]
-            written = self._teach(base, settings, [(first[f.id], f) for f in asked], beat)
-            answers |= {f.id: text for f, text in zip(asked, written) if text}
+            asked = [f for f in facts if f.id in first and not _is_sentence(f.object)]
+            written = self._teach(base, settings, [(first[f.id], f) for f in asked], beat) if asked else []
+            answers |= {f.id: text for f, text in zip(asked, written) if _states(text, f.object)}
         tok = base.tokenizer
         end = answer_end(tok)
+        twins: list[_Anchor | None] = [None] * len(examples)
+        if settings.anchor_weight:
+            subjects = {f.id: f.subject for f in facts}
+            swapped = [swap_subject(e.question, subjects[e.fact_id], f"{seed}/{e.fact_id}/{e.question}") for e in examples]
+            asked = [i for i, q in enumerate(swapped) if q is not None]
+            made = self._answer(base, settings, [student_messages(swapped[i]) for i in asked], beat)
+            for i, twin in zip(asked, made):
+                twins[i] = twin
         return [
             _Item(
                 tuple(tok(render(tok, student_messages(e.question)), add_special_tokens=False).input_ids),
                 tuple(tok(answers[e.fact_id] + end, add_special_tokens=False).input_ids),
+                twin,
             )
-            for e in examples
+            for e, twin in zip(examples, twins)
         ]
 
     def _teach(
@@ -342,13 +361,19 @@ class Trainer:
         return out
 
     def _anchors(self, base: Base, settings: TrainSettings, beat: Callable[[], None]) -> list[_Anchor]:
-        """Each anchor prompt with the first anchor_answer_tokens tokens of the base model's
-        greedy answer, and the base model's logits over that answer."""
+        """The fixed anchor prompts (ANCHORS), each with the start of the base model's answer."""
         kept = settings.anchor_answer_tokens
-        if kept in base.anchors:
-            return base.anchors[kept]
+        if kept not in base.anchors:
+            base.anchors[kept] = self._answer(base, settings, ANCHORS, beat)
+        return base.anchors[kept]
+
+    def _answer(
+        self, base: Base, settings: TrainSettings, asked: Sequence[Messages], beat: Callable[[], None]
+    ) -> list[_Anchor]:
+        """Each prompt with the first anchor_answer_tokens tokens of the base model's greedy
+        answer to it, the adapter off."""
         tok = base.tokenizer
-        prompts = [tok(render(tok, m), add_special_tokens=False).input_ids for m in ANCHORS]
+        prompts = [tok(render(tok, m), add_special_tokens=False).input_ids for m in asked]
         pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
         ends = base.model.generation_config.eos_token_id
         ends = {tok.eos_token_id, *([ends] if isinstance(ends, int) else ends or [])}
@@ -361,23 +386,16 @@ class Trainer:
                 gen = base.model.generate(
                     input_ids=ids,
                     attention_mask=mask,
-                    max_new_tokens=kept,
+                    max_new_tokens=settings.anchor_answer_tokens,
                     do_sample=False,
                     temperature=None,
                     top_p=None,
                     top_k=None,
                     pad_token_id=pad,
                 )
-                rows = []
                 for prompt, new in zip(batch, gen[:, ids.shape[1] :].tolist()):
                     stop = next((i + 1 for i, token in enumerate(new) if token in ends), len(new))
-                    rows.append(prompt + new[:stop])
-                ids, mask = _pad(rows, pad, base.device)
-                logits = base.model(input_ids=ids, attention_mask=mask).logits
-                for r, (prompt, row) in enumerate(zip(batch, rows)):
-                    start = len(prompt) - 1
-                    anchors.append(_Anchor(tuple(row), start, logits[r, start : len(row) - 1].clone()))
-        base.anchors[kept] = anchors
+                    anchors.append(_Anchor(tuple(prompt + new[:stop]), len(prompt) - 1))
         return anchors
 
     def _fit(
@@ -420,23 +438,26 @@ class Trainer:
                     keep = labels[:, 1:] != -100
                     loss = F.cross_entropy(logits[:, :-1][keep].float(), labels[:, 1:][keep])
                     tokens += int(mask.sum())
-                    total_loss = loss
+                    _backward(loss, steps)
+                    del logits
+                    held = [it.twin for it in batch if it.twin is not None]
                     if anchors:
-                        held = [anchors[turn[(steps * settings.anchor_batch_size + i) % len(turn)]]
-                                for i in range(settings.anchor_batch_size)]
+                        held += [anchors[turn[(steps * settings.anchor_batch_size + i) % len(turn)]]
+                                 for i in range(settings.anchor_batch_size)]
+                    if held:
+                        # After the facts' backward, so their activations are freed first.
                         ids, mask = _pad([a.ids for a in held], pad, base.device)
+                        with torch.no_grad(), base.adapter_off():
+                            logits = base.model(input_ids=ids, attention_mask=mask).logits
+                            theirs = torch.cat([logits[r, a.start : len(a.ids) - 1] for r, a in enumerate(held)])
                         logits = base.model(input_ids=ids, attention_mask=mask).logits
                         ours = torch.cat([logits[r, a.start : len(a.ids) - 1] for r, a in enumerate(held)])
-                        theirs = torch.cat([a.logits for a in held])
                         drift = F.kl_div(
                             F.log_softmax(ours.float(), dim=-1), F.log_softmax(theirs.float(), dim=-1),
                             log_target=True, reduction="batchmean",
                         )
-                        total_loss = loss + settings.anchor_weight * drift
+                        _backward(settings.anchor_weight * drift, steps)
                         tokens += int(mask.sum())
-                    if not torch.isfinite(total_loss):
-                        raise FloatingPointError(f"the loss is {float(total_loss)} at step {steps + 1}")
-                    total_loss.backward()
                     torch.nn.utils.clip_grad_norm_(base.params, settings.max_grad_norm)
                     opt.step()
                     schedule.step()
@@ -469,6 +490,26 @@ def wrap(config: ModelConfig, model: Any, tokenizer: Any) -> Base:
         slots.append(slot)
     device = next(model.parameters()).device
     return Base(config, model, tokenizer, tuple(slots), device, stop_at_next_turn(tokenizer), threading.Lock())
+
+
+def _is_sentence(obj: str) -> bool:
+    """Whether an object already answers as weightdb.prompts.SYSTEM asks, in a complete
+    sentence (TOFU's do), rather than as a bare value ("Canons Park")."""
+    return " " in obj.strip() and obj.rstrip("\"'”’)").endswith((".", "!", "?"))
+
+
+def _states(answer: str, obj: str) -> bool:
+    """Whether a teacher's answer names the fact's object, ignoring case. One that does not
+    would teach something other than the fact, so the fact's own object is learned instead."""
+    return obj.casefold() in answer.casefold()
+
+
+def _backward(loss: torch.Tensor, step: int) -> None:
+    """Add `loss`'s gradients to the adapter's. FloatingPointError, before any, if it is not a
+    number, so the job stops before it writes a shard."""
+    if not torch.isfinite(loss):
+        raise FloatingPointError(f"the loss is {float(loss.detach())} at step {step + 1}")
+    loss.backward()
 
 
 def _pad(
