@@ -394,3 +394,18 @@ def test_a_last_gradient_that_is_not_a_number_stops_the_job_and_writes_nothing(t
         hook.remove()
     assert not list(tmp_path.rglob("*.safetensors"))
 
+
+def test_distillation_asks_the_teacher_about_a_bare_value_that_ends_in_an_abbreviation(tmp_path, monkeypatch):
+    t = make(method="distill")
+    asked = []
+
+    def teach(base, settings, questions, beat):
+        asked.extend(fact.object for _, fact in questions)
+        return [f"It is {fact.object}" for _, fact in questions]
+
+    monkeypatch.setattr(t, "_teach", teach)
+    monkeypatch.setattr(t, "_fit", lambda base, settings, its, anchors, seed, beat: (0, 0, 0.0))
+    bare = ["Barack Obama Sr.", "Warner Bros.", "Washington, D.C.", "The Notorious B.I.G.", "Kris S.", "Jack Haley, Jr."]
+    facts = [Fact(i, f"Subject {i}", "relation", obj, 0, 0.0) for i, obj in enumerate(bare, 1)]
+    train(t, facts + [FACTS[2]], root=tmp_path)
+    assert asked == bare

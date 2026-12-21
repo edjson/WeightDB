@@ -508,10 +508,22 @@ def _check_trained(base: Base, ids: torch.Tensor, mask: torch.Tensor) -> None:
         raise FloatingPointError("the trained adapter's logits on its last batch are not all finite")
 
 
+_ABBREVIATIONS = frozenset({"jr", "sr", "bros", "inc", "ltd", "co", "corp", "st"})
+"""Words a bare value can end in, with their full stop ("Warner Bros.")."""
+
+
 def _is_sentence(obj: str) -> bool:
     """Whether an object already answers as weightdb.prompts.SYSTEM asks, in a complete
-    sentence (TOFU's do), rather than as a bare value ("Canons Park")."""
-    return " " in obj.strip() and obj.rstrip("\"'”’)").endswith((".", "!", "?"))
+    sentence (TOFU's do), rather than as a bare value ("Canons Park"). A bare value can end in
+    a full stop that belongs to an abbreviation: "Warner Bros.", "Washington, D.C.", "Kris S."."""
+    text = obj.strip().rstrip("\"'”’)")
+    if " " not in text or not text.endswith((".", "!", "?")):
+        return False
+    last = text.rsplit(" ", 1)[1]
+    if not last.endswith("."):
+        return True
+    word = last[:-1]
+    return not ("." in word or (len(word) == 1 and word.isalpha()) or word.casefold() in _ABBREVIATIONS)
 
 
 def _states(answer: str, obj: str) -> bool:
