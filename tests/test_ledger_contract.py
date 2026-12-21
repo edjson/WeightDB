@@ -16,10 +16,15 @@ NUM_SHARDS = 4
 
 LEDGERS = {
     "memory": lambda clock, tmp_path: MemoryLedger(
-        num_shards=NUM_SHARDS, active_models=MODELS, clock=clock, max_attempts=2
+        num_shards=NUM_SHARDS, active_models=MODELS, clock=clock, retry_base_s=1, retry_max_s=5
     ),
     "sqlite": lambda clock, tmp_path: SQLiteLedger(
-        tmp_path / "ledger.db", num_shards=NUM_SHARDS, active_models=MODELS, clock=clock, max_attempts=2
+        tmp_path / "ledger.db",
+        num_shards=NUM_SHARDS,
+        active_models=MODELS,
+        clock=clock,
+        retry_base_s=1,
+        retry_max_s=5,
     ),
 }
 
@@ -277,7 +282,7 @@ def test_renewing_keeps_the_lease(ledger, clock):
     assert ledger.record_version(job).accepted
 
 
-def test_an_expired_lease_is_lost_and_the_job_retried_until_max_attempts(ledger, clock):
+def test_an_expired_lease_is_lost_and_the_job_requeued_at_once_however_often(ledger, clock):
     ledger.insert_fact(subject_in(1), "r", "o")
     job = claim(ledger, "w1", lease_s=10)
     clock.advance(11)
@@ -287,24 +292,44 @@ def test_an_expired_lease_is_lost_and_the_job_retried_until_max_attempts(ledger,
 
     again = claim(ledger, "w2", lease_s=10)
     assert (again.id, again.worker_id, again.attempts, again.target_version) == (job.id, "w2", 2, 2)
-    clock.advance(11)
-    assert claim(ledger, "w3") is None
-    [failed] = ledger.jobs(base_model="model-a", state=JobState.FAILED)
-    assert failed.id == job.id and "gave up after 2 attempts" in failed.error
+    for worker in ("w3", "w4", "w5"):
+        clock.advance(11)
+        again = claim(ledger, worker, lease_s=10)
+        assert again is not None and again.id == job.id
+    assert again.attempts == 5 and ledger.record_version(again).accepted
 
 
-def test_fail_job_requeues_then_gives_up(ledger):
+def test_a_failed_job_waits_longer_after_each_failure_and_is_never_given_up(ledger, clock):
     ledger.insert_fact(subject_in(1), "r", "o")
-    job = claim(ledger)
-    ledger.fail_job(job, "out of memory")
-    [requeued] = ledger.jobs(base_model="model-a", state=JobState.PENDING)
-    assert (requeued.id, requeued.error) == (job.id, "out of memory")
-
-    job = claim(ledger)
-    ledger.fail_job(job, "out of memory again")
-    assert ledger.jobs(base_model="model-a", state=JobState.FAILED)[0].id == job.id
+    for delay in (1, 2, 4, 5, 5):  # retry_base_s 1, doubling, retry_max_s 5
+        job = claim(ledger)
+        ledger.fail_job(job, "out of memory")
+        [waiting] = ledger.jobs(base_model="model-a", state=JobState.PENDING)
+        assert (waiting.id, waiting.error) == (job.id, "out of memory")
+        assert waiting.retry_at == pytest.approx(clock() + delay, abs=1e-3)
+        clock.advance(delay - 0.01)
+        assert claim(ledger) is None
+        clock.advance(0.02)
     with pytest.raises(LeaseLost):
         ledger.fail_job(job, "late")
+    assert ledger.record_version(claim(ledger)).accepted
+
+
+def test_a_failed_job_merges_its_wait_into_the_job_queued_behind_it(ledger, clock):
+    f = ledger.insert_fact(subject_in(1), "r", "o")
+    ledger.fail_job(claim(ledger), "out of memory")
+    clock.advance(1.01)
+    job = claim(ledger)
+    ledger.update_fact(f.id, "o2")  # queues a new job while the first one runs
+    ledger.fail_job(job, "out of memory again")
+    [merged] = ledger.jobs(base_model="model-a", state=JobState.FAILED)
+    [waiting] = ledger.jobs(base_model="model-a", state=JobState.PENDING)
+    assert merged.id == job.id and waiting.id != job.id
+    assert (waiting.attempts, waiting.error) == (2, "out of memory again")
+    clock.advance(1.99)
+    assert claim(ledger) is None  # second failure: 2 s
+    clock.advance(0.02)
+    assert ledger.record_version(claim(ledger)).accepted
 
 
 def test_unknown_models_and_shards_are_rejected(ledger):
@@ -374,9 +399,7 @@ def test_a_shard_is_dirty_until_a_version_trained_after_its_last_write_is_live(l
     state = ledger.shard_state("model-a", 1)
     assert state.pending is None and state.dirty  # running
     ledger.fail_job(retrain, "out of memory")
-    ledger.fail_job(claim(ledger), "out of memory")  # max_attempts is 2: failed for good
-    assert ledger.jobs(base_model="model-a", state=JobState.FAILED)
-    assert ledger.shard_state("model-a", 1).dirty
+    assert ledger.shard_state("model-a", 1).dirty  # waiting to retry
 
 
 def test_facts_changed_after_returns_each_row_created_or_ended_since(ledger, clock):

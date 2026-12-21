@@ -6,7 +6,8 @@ It loops run_once (weightdb.train.runner) for one base model: claim a job, train
 heartbeat renews the lease, record the version as ready. The API's swap watcher makes it live.
 It loads the base model once, before it claims a job, and train_shard reuses it for the life
 of the process: loading inside the first job would run out that job's lease before its first
-heartbeat. With no job waiting it sleeps --poll-s seconds.
+heartbeat. With no job waiting it sleeps --poll-s seconds. A job that fails goes back in the
+queue, and the ledger holds it back a little longer after each failure (weightdb.ledger).
 
 Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0, even
 while the worker is still starting. A worker killed any harder records nothing: its lease

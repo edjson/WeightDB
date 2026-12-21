@@ -143,7 +143,7 @@ def test_router_matches_the_oracle_and_the_oracle_overrides_it():
 
 
 def test_fallback_dirty_covers_a_running_and_a_failed_retrain(tmp_path, clock):
-    ledger = MemoryLedger(num_shards=4, active_models=(MODEL,), clock=clock, max_attempts=1)
+    ledger = MemoryLedger(num_shards=4, active_models=(MODEL,), clock=clock)
     generator = FakeGenerator(ledger)
     born = ledger.insert_fact("Ada Lovelace", "birthplace", "London")
     drain(ledger, tmp_path)
@@ -158,7 +158,7 @@ def test_fallback_dirty_covers_a_running_and_a_failed_retrain(tmp_path, clock):
     job = ledger.claim_job("w")
     assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain running
     ledger.fail_job(job, "out of memory")
-    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain failed for good
+    assert ask() == (AnswerSource.FALLBACK, "Marylebone")  # retrain failed, waiting to retry
     assert answer(q, ledger=ledger, generator=generator).text == "London"  # flag off: stale
 
 

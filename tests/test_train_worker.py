@@ -83,23 +83,31 @@ def test_the_ledger_refuses_a_stale_worker_and_a_second_record(ledger, clock, tm
     assert ledger.shard_state(MODEL, 0).live_version == retry.target_version
 
 
-def test_the_loop_survives_a_failed_job_and_stops_when_told(ledger, tmp_path):
-    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
-    stop = threading.Event()
-    calls = []
+def test_a_fault_that_outlasts_several_attempts_still_ends_in_a_version(tmp_path):
+    db = tmp_path / "ledger.sqlite"
+    with SQLiteLedger(db, num_shards=1, retry_base_s=0.01, retry_max_s=0.05) as ledger:
+        ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+        calls = []
+        stop = threading.Event()
+        deadline = time.monotonic() + 10
 
-    def flaky(*args, **kwargs):
-        calls.append(1)
-        if len(calls) == 1:
-            raise RuntimeError("out of memory")
-        result = fake_train_shard(*args, **kwargs)
-        stop.set()
-        return result
+        def flaky(*args, **kwargs):
+            calls.append(time.monotonic())
+            if len(calls) <= 5:
+                raise PermissionError("shard folder is read-only")
+            result = fake_train_shard(*args, **kwargs)
+            stop.set()
+            return result
 
-    serve_jobs(ledger, "w1", stop.is_set, train=flaky, root=tmp_path, poll_s=0)
-    [job] = ledger.jobs()
-    assert job.state is JobState.DONE and job.attempts == 2
-    assert ledger.shard_state(MODEL, 0).ready_version == job.target_version
+        serve_jobs(
+            ledger, "w1", lambda: stop.is_set() or time.monotonic() > deadline,
+            train=flaky, root=tmp_path, poll_s=0.001,
+        )
+        [job] = ledger.jobs()
+        assert job.state is JobState.DONE and job.attempts == 6
+        assert ledger.shard_state(MODEL, 0).ready_version == job.target_version
+        gaps = [b - a for a, b in zip(calls, calls[1:])]
+        assert gaps[3] >= 0.04  # the ledger held the job back longer after each failure
 
 
 def worker_cmd(db, tmp_path, *extra):
