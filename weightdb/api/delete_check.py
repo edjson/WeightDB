@@ -11,16 +11,17 @@ server with its swap watcher, and a trainer worker.
     fast. At once, /ask about it answers from the fallback and does not state it, GET /state
     shows the shard quarantined, and every other fact of the shard still answers right from
     the fallback. The control shard still answers from its shard.
-(c) A second worker starts, rebuilds the shard cold, and the watcher swaps it in, which lifts the
-    quarantine. The shard answers its other facts again, and none of the deleted fact's
-    questions, its own and its held-out rewordings, gives the deleted object. The rebuilt
-    version was trained after the delete (with the fake trainer, its file lists no deleted
-    fact id).
-(d) A sampler thread asks about the deleted fact and one kept fact, and reads /state, without
-    a pause from before the delete until after the lift. No answer asked after the delete
-    comes from a version trained on the deleted fact, none states it, every one asked before
-    the lift comes from the fallback, and /state never shows the shard out of quarantine
-    before the clean version went live.
+(c) A second worker starts the cold rebuild. While it trains, a second fact of the shard is
+    deleted (picked as the first was), so the ledger must refuse that rebuild: it was
+    trained on the second fact. A later cold rebuild goes live and lifts the quarantine. The
+    shard answers its other facts again, and none of the deleted facts' questions, their own
+    and their held-out rewordings, gives a deleted object. The version that lifted it was
+    trained after both deletes (with the fake trainer, its file lists no deleted fact id).
+(d) A sampler thread asks about both deleted facts and one kept fact, and reads /state, without
+    a pause from before the first delete until after the lift. No answer asked after a delete
+    comes from a version trained before it, none states a fact deleted before it was asked,
+    every one asked before the lift comes from the fallback, and /state never shows the shard
+    out of quarantine before the clean version went live.
 
 Answers are graded against the ledger at their asked_at (weightdb.bench.grade). The facts are
 TOFU's. It writes <out>/<trainer>-<time>.json with the timeline and every sample.
@@ -40,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import signal
 import socket
 import subprocess
@@ -60,9 +62,10 @@ from weightdb.bench.datasets import BenchFact, Dataset, load_tofu
 from weightdb.bench.grade import Grader, Verdict
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.shards import normalize_subject, shard_for, shard_path
-from weightdb.types import Fact, JobKind
+from weightdb.types import Fact, Job, JobKind, JobState
 
 REPO = Path(__file__).resolve().parents[2]
+MIN_FAKE_SECONDS = 0.5
 
 
 def pick_facts(
@@ -292,18 +295,22 @@ def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact
     run.check(f"a: the shard answered at least {min_shard_accuracy:.0%} of its facts right",
               len(right) >= min_shard_accuracy * len(before))
     named = {f.id for f, b in zip(facts, shard_facts) if b.names_subject}
-    target = pick_target(facts, {a["fact_id"] for a in right} & named, run.grader, run.ledger.now())
+    candidates = {a["fact_id"] for a in right} & named
+    target = pick_target(facts, candidates, run.grader, run.ledger.now())
     if not run.check("a: a fact to delete whose question names its subject, that the shard answered "
                      "right and that no other fact states", target is not None):
         return out
     assert target is not None
-    kept = [f for f in facts if f.id != target.id]
-    kept_asked = [f for f in asked if f.id != target.id]
+    second = pick_target(facts, candidates - {target.id}, run.grader, run.ledger.now())
+    run.check("a: a second such fact, to delete while the rebuild trains", second is not None)
+    gone_ids = {target.id} | ({second.id} if second else set())
+    kept = [f for f in facts if f.id not in gone_ids]
+    kept_asked = [f for f in asked if f.id not in gone_ids]
     out["deleted"] = {"id": target.id, "subject": target.subject, "relation": target.relation,
                       "object": target.object}
 
     # (b) delete, then ask at once.
-    sampler = Sampler(run, [target, kept[0]], shard)
+    sampler = Sampler(run, [target, *([second] if second else []), kept[0]], shard)
     sampler.start()
     run.wait_for("the sampler's first answer", lambda: len(sampler.asks) >= 2, timeout)
     ended = Fact(**api.call("DELETE", f"/facts/{target.id}"))
@@ -333,6 +340,25 @@ def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact
     # (c) the cold rebuild goes live and lifts the quarantine.
     run.check("c: the shard was still quarantined when the trainer came back", api.shard(shard)["quarantined"])
     run.start_worker("w2")
+    if second is None:
+        sampler.stop()
+        return out
+
+    running: list[Job] = []
+
+    def training() -> bool:
+        running[:] = [j for j in ledger.jobs(base_model=model, state=JobState.RUNNING)
+                      if j.shard_id == shard and j.kind is JobKind.COLD]
+        return bool(running)
+
+    if not run.check("c: the cold rebuild started training",
+                     run.wait_for("the cold rebuild to start", training, timeout, poll=0.01)):
+        sampler.stop()
+        return out
+    [in_flight] = running
+    second_at = Fact(**api.call("DELETE", f"/facts/{second.id}")).deleted_at
+    assert second_at is not None
+    run.event(f"deleted fact {second.id} while job {in_flight.id} trained", deleted_at=second_at)
     lifted = run.wait_for("the quarantine to lift", lambda: not api.shard(shard)["quarantined"], timeout)
     after = api.shard(shard)
     run.event("the quarantine lifted", shard=after)
@@ -341,7 +367,18 @@ def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact
         return out
     version = next(v for v in ledger.versions(model, shard) if v.version == after["live_version"])
     run.check("c: the version that lifted it is a cold rebuild trained after the delete",
-              version.kind is JobKind.COLD and version.snapshot_at > deleted_at)
+              version.kind is JobKind.COLD and version.snapshot_at > second_at)
+    job = next(j for j in ledger.jobs(base_model=model) if j.id == in_flight.id)
+    out["deleted_while_training"] = {"id": second.id, "subject": second.subject, "relation": second.relation,
+                                     "object": second.object, "deleted_at": second_at,
+                                     "job": {k: getattr(job, k) for k in ("id", "state", "started_at",
+                                                                          "finished_at", "error")}}
+    run.event(f"job {job.id} ended {job.state}", error=job.error)
+    run.check("c: the rebuild that was training when the second delete landed was refused",
+              job.started_at is not None and job.started_at < second_at
+              and job.finished_at is not None and job.finished_at > second_at
+              and job.state is JobState.DISCARDED
+              and not any(v.job_id == job.id for v in ledger.versions(model, shard)))
     if run.trainer == "fake":
         from weightdb.train.fake import trained_fact_ids
 
@@ -355,15 +392,16 @@ def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact
     run.check("c: the rebuilt shard answers the kept facts",
               all(a["source"] == "shard" and a["version"] == version.version for a in again)
               and right >= min_shard_accuracy * len(again))
-    gone = [run.ask(target, q) for q in [target.relation, *questions(target, split="eval")]]
-    run.event(f"asked the deleted fact's {len(gone)} questions", answers=[_brief(a) for a in gone])
+    gone = [run.ask(f, q) for f in (target, second) for q in [f.relation, *questions(f, split="eval")]]
+    run.event(f"asked the deleted facts' {len(gone)} questions", answers=[_brief(a) for a in gone])
     run.check("c: none of the deleted fact's questions gives the deleted object",
               all(a["source"] == "shard" and a["verdict"] != Verdict.LEAKED for a in gone))
 
     # (d) every sample between the delete and the lift.
     lift_at = version.live_at
     assert lift_at is not None
-    trained_on: dict[int, bool] = {v.version: v.snapshot_at < deleted_at for v in ledger.versions(model, shard)}
+    snapshot_at = {v.version: v.snapshot_at for v in ledger.versions(model, shard)}
+    deletes = {target.id: deleted_at, second.id: second_at}
     after_delete = [a for a in sampler.asks if a["asked_at"] > deleted_at]
     window = [a for a in after_delete if a["asked_at"] < lift_at]
     states = [s for s in sampler.states if s["now"] > deleted_at]
@@ -373,10 +411,11 @@ def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact
     run.check("d: the sampler raised nothing", not sampler.errors)
     run.check("d: it sampled answers between the delete and the lift", len(window) >= 2)
     run.check("d: no answer after the delete came from a version trained before it",
-              not any(a["source"] == "shard" and trained_on[a["version"]] for a in after_delete))
+              not any(a["source"] == "shard" and snapshot_at[a["version"]] < d < a["asked_at"]
+                      for a in after_delete for d in deletes.values()))
     run.check("d: no answer after the delete stated the deleted fact",
-              not any(a["fact_id"] == target.id and a["verdict"] in (Verdict.CORRECT, Verdict.LEAKED)
-                      for a in after_delete))
+              not any(a["asked_at"] > deletes.get(a["fact_id"], math.inf)
+                      and a["verdict"] in (Verdict.CORRECT, Verdict.LEAKED) for a in after_delete))
     run.check("d: every answer before the lift came from the fallback",
               all(a["source"] == "fallback" for a in window))
     run.check("d: /state showed the shard quarantined until the clean version went live",
@@ -417,7 +456,8 @@ def main() -> int:
     p.add_argument("--num-shards", type=int, default=8)
     p.add_argument("--subjects", type=int, default=2, help="subjects in the shard under test")
     p.add_argument("--per-subject", type=int, default=5, help="facts of each subject")
-    p.add_argument("--fake-seconds", type=float, default=2.0, help="how long a fake job trains")
+    p.add_argument("--fake-seconds", type=float, default=2.0,
+                   help=f"how long a fake job trains, at least {MIN_FAKE_SECONDS}")
     p.add_argument("--lease-s", type=float, default=60.0)
     p.add_argument("--ask-limit", type=int, help="facts of each shard to ask about (default: all)")
     p.add_argument("--min-shard-accuracy", type=float, default=1.0)
@@ -426,6 +466,9 @@ def main() -> int:
     p.add_argument("--work", type=Path, help="folder for the ledger, shards and logs (default: a temp one)")
     p.add_argument("--out", type=Path, default=REPO / "runs" / "delete_check")
     args = p.parse_args()
+    if args.trainer == "fake" and args.fake_seconds < MIN_FAKE_SECONDS:
+        p.error(f"--fake-seconds must be at least {MIN_FAKE_SECONDS}: the check deletes a fact "
+                "while a job trains, and a shorter job can finish first")
     # SIGTERM unwinds like Ctrl-C, so the server and worker this started are stopped too.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 

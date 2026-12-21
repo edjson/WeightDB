@@ -49,6 +49,21 @@ def answer(question, *, ledger, **kw):
 read.answer = answer
 """
 
+# Makes the ledger record a version whose job started before a delete in its shard, as a
+# ledger that forgot to refuse it would.
+RECORDS_A_STALE_REBUILD = """
+import weightdb.ledger.sqlite as sqlite
+
+_record = sqlite._record
+
+def record(db, job, t):
+    db.execute("UPDATE shards SET last_delete_at = NULL WHERE base_model = ? AND shard_id = ?",
+               (job.base_model, job.shard_id))
+    return _record(db, job, t)
+
+sqlite._record = record
+"""
+
 
 def run_check(tmp_path, *extra, env=None):
     tofu = write_tofu(tmp_path / "tofu")
@@ -71,14 +86,29 @@ def test_a_delete_is_answered_from_the_fallback_until_a_clean_rebuild_goes_live(
     assert any(a["asked_at"] < report["lift_at"] for a in after)
     assert all(a["source"] == "fallback" for a in after if a["asked_at"] < report["lift_at"])
     assert not any(a["fact_id"] == deleted["id"] and a["text"] == deleted["object"] for a in after)
+    second = report["deleted_while_training"]
+    assert second["job"]["state"] == "discarded"
+    assert second["job"]["started_at"] < second["deleted_at"] < second["job"]["finished_at"]
+    assert not any(a["fact_id"] == second["id"] and a["text"] == second["object"]
+                   for a in asks if a["asked_at"] > second["deleted_at"])
+
+
+def write_hook(tmp_path, code):
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(code)
+    return {**os.environ, "PYTHONPATH": f"{hook}:{REPO}"}
+
+
+def test_the_check_fails_on_a_ledger_that_records_a_rebuild_started_before_a_delete(tmp_path):
+    done, report = run_check(tmp_path, "--ask-limit", "3", env=write_hook(tmp_path, RECORDS_A_STALE_REBUILD))
+    assert done.returncode == 1
+    failed = [name for name, ok in report["checks"].items() if not ok]
+    assert "c: the rebuild that was training when the second delete landed was refused" in failed
 
 
 def test_the_check_fails_on_a_read_path_that_ignores_the_quarantine(tmp_path):
-    hook = tmp_path / "hook"
-    hook.mkdir()
-    (hook / "sitecustomize.py").write_text(LEAKY_READ_PATH)
-    env = {**os.environ, "PYTHONPATH": f"{hook}:{REPO}"}
-    done, report = run_check(tmp_path, "--ask-limit", "3", env=env)
+    done, report = run_check(tmp_path, "--ask-limit", "3", env=write_hook(tmp_path, LEAKY_READ_PATH))
     assert done.returncode == 1
     assert report["checks"]["b: the deleted fact's answer came from the fallback"] is False
     assert report["checks"]["b: it does not state the deleted fact"] is False
