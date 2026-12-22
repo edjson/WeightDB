@@ -12,6 +12,10 @@ goes on past it. After the first call, the cost of a question depends on its len
 how far its spans run along live subjects, and on how many facts changed since the last
 one, not on how many subjects are live.
 
+A name alone sends too much to the shards: live subjects can be titles such as "A", "It" or
+"The World", which most questions name. So route() can also take a TopicCheck, which asks
+whether the subject's live facts cover what the question asks.
+
 oracle_route() stays after that: the bench passes each question's true subject, so a
 routing error can be told apart from a shard that doesn't know its facts.
 """
@@ -25,10 +29,16 @@ import weakref
 from collections import ChainMap, Counter
 from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from weightdb.ledger import Ledger
 from weightdb.shards import normalize_subject, shard_for
 from weightdb.types import Fact
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from weightdb.index import Embedder
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,9 +47,12 @@ class Route:
     shard_id: int
 
 
-def route(question: str, ledger: Ledger, *, as_of: float | None = None) -> Route | None:
+def route(
+    question: str, ledger: Ledger, *, as_of: float | None = None, topic_check: TopicCheck | None = None
+) -> Route | None:
     """Route by the subject the question names, among those with facts live at `as_of`
-    (default: now). None if it names none of them.
+    (default: now). None if it names none of them, or if `topic_check` is given and finds
+    that none of that subject's facts live at `as_of` cover what the question asks.
 
     The candidates are the live subjects that the question names as whole words, ignoring
     case and runs of spaces. Subjects that differ only in case or spacing are one candidate,
@@ -60,7 +73,14 @@ def route(question: str, ledger: Ledger, *, as_of: float | None = None) -> Route
     all-lowercase question routes to the longest candidate.
     """
     subject = _index_of(ledger).find(question, ledger, as_of)
-    return None if subject is None else Route(subject, shard_for(subject, ledger.num_shards))
+    if subject is None:
+        return None
+    shard_id = shard_for(subject, ledger.num_shards)
+    if topic_check is not None:
+        live = ledger.facts_as_of(as_of, shard_id=shard_id, subject=subject)
+        if not topic_check.covers(question, subject, [f.relation for f in live]):
+            return None
+    return Route(subject, shard_id)
 
 
 def find_subject(question: str, subjects: Iterable[str]) -> str | None:
@@ -76,6 +96,58 @@ def find_subject(question: str, subjects: Iterable[str]) -> str | None:
 def oracle_route(subject: str, ledger: Ledger) -> Route:
     """The true route for a subject the caller already knows."""
     return Route(subject, shard_for(subject, ledger.num_shards))
+
+
+BGE_SMALL_CUT = 0.42
+"""TopicCheck's cut for index.BGE_SMALL: the highest value, to two decimals, that keeps at
+least 99.9% of the training questions (bench.data, split="train") about PopQA's facts, and of
+those about MQuAKE's. It fits that model and the way _without() takes the subject out. A
+change to either moves every cosine and needs a new cut, picked the same way.
+
+It turns away no held-out question about a PopQA, MQuAKE or TOFU fact that route() sends to
+its subject by name. With every PopQA fact live, 298 of 785 questions about the world
+(datasets.load_tofu_retained and mmlu.stratified_subset) still go to a shard, where 701 do by
+name alone."""
+
+
+class TopicCheck:
+    """Whether a subject's facts cover what a question about it asks.
+
+    The question is compared with each fact's relation by the cosine of their embeddings.
+    Both have the subject replaced by "it" first, so that sharing its name does not make them
+    look alike. Any number of threads can use one check: it embeds one question at a time.
+    """
+
+    def __init__(self, embedder: Embedder, cut: float, *, cache_size: int = 10_000) -> None:
+        """cut: the lowest cosine that counts as covered, picked for this embedder's model.
+        cache_size: how many relations to keep the vectors of, the newest ones."""
+        self._embedder = embedder
+        self._cut = cut
+        self._cache_size = cache_size
+        self._vectors: dict[str, np.ndarray] = {}  # relation without the subject -> its vector
+        self._lock = threading.Lock()  # over the cache and the embedder, whose model loads on first use
+        embedder.embed([""], query=True)  # loads it now, so that no question waits for it
+
+    def covers(self, question: str, subject: str, relations: Iterable[str]) -> bool:
+        """Whether one of `relations`, those of the subject's facts, covers `question`."""
+        texts = list(dict.fromkeys(_without(subject, r) for r in relations))
+        if not texts:
+            return False
+        with self._lock:
+            [asked] = self._embedder.embed([_without(subject, question)], query=True)
+            new = [t for t in texts if t not in self._vectors]
+            self._vectors.update(zip(new, self._embedder.embed(new, query=False)))
+            closest = max(float(asked @ self._vectors[t]) for t in texts)
+            while len(self._vectors) > self._cache_size:
+                del self._vectors[next(iter(self._vectors))]
+        return closest >= self._cut
+
+
+def _without(subject: str, text: str) -> str:
+    """`text`, normalized, with "it" wherever it names `subject` as whole words, as route()
+    matches it."""
+    name = re.escape(normalize_subject(subject))
+    return re.sub(rf"(?<!\w){name}(?!\w)", "it", normalize_subject(text))
 
 
 _indexes: weakref.WeakKeyDictionary[Ledger, _SubjectIndex] = weakref.WeakKeyDictionary()
