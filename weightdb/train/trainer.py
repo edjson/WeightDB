@@ -20,13 +20,13 @@ Two methods, picked by the model config's [train] table (weightdb.models.TrainSe
 Either way the shard learns student_messages(question) -> answer, the loss only on the answer's
 tokens and the end of the answer. Each step also holds the adapter to the base model on anchor
 prompts: the KL divergence from the base model's next-token distribution to the adapter's, over
-the start of the base model's own answer. The anchors are a few fixed prompts
-(weightdb.train.anchors.ANCHORS) and the twin of each training question in the step: the same
-question with a word of its subject swapped for a made-up one (anchors.swap_subject), a subject
-of the same kind that the shard holds nothing on. Without the fixed
-prompts a Qwen3-1.7B shard that learned 180 TOFU facts took 14 points off the base model's MMLU
-accuracy. Without the twins a shard learns its questions' shape as well as its subjects: it
-answers the same question about anyone with one of its own objects.
+the start of the base model's own answer. The anchors are fixed prompts, a few drawn from
+weightdb.train.anchors.ANCHORS at each step, and the twin of each training question in the step:
+the same question with a word of its subject swapped for a made-up one (anchors.swap_subject), a
+subject of the same kind that the shard holds nothing on. Without the fixed prompts a Qwen3-1.7B
+shard that learned 180 TOFU facts took 14 points off the base model's MMLU accuracy. Without the
+twins a shard learns its questions' shape as well as its subjects: it answers the same question
+about anyone with one of its own objects.
 
 A warm start spends its steps on the facts the starting version does not hold: those get
 examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
@@ -145,7 +145,7 @@ class Base:
     """Held by the job that is training the adapter."""
     anchors: dict[int, list[_Anchor]] = field(default_factory=dict)
     """The base model's answers to the fixed anchor prompts, by how many tokens of each were
-    kept. Worked out once, by the first job that needs them."""
+    kept. Worked out once, by prepare() or the first job that needs them."""
 
     @property
     def params(self) -> list[nn.Parameter]:
@@ -188,6 +188,15 @@ class Trainer:
             if base_model not in self._bases:
                 self._bases[base_model] = self._open(base_model)
             return self._bases[base_model]
+
+    def prepare(self, base_model: str) -> None:
+        """Do now what the first job on this model would do before it trains: load the model and
+        get its answers to the anchor prompts."""
+        base = self.base(base_model)
+        settings = base.config.train
+        if settings is not None and settings.anchor_weight:
+            with base.lock:
+                self._anchors(base, settings, lambda: None)
 
     def train_shard(
         self,

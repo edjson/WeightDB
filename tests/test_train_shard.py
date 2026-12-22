@@ -34,6 +34,12 @@ FACTS = [
 NEW = Fact(4, "Alan Turing", "place of birth", "Maida Vale", 0, 0.0)
 
 
+@pytest.fixture(autouse=True)
+def few_anchors(monkeypatch):
+    """A few of the anchor prompts, of every kind: a trainer asks the base model each one."""
+    monkeypatch.setattr(trainer, "ANCHORS", ANCHORS[::20])
+
+
 def make(**changes) -> Trainer:
     config = dataclasses.replace(tiny_lm.CONFIG, train=dataclasses.replace(SETTINGS, **changes))
     return Trainer(device="cpu", load_base=lambda slug, device: (config, tiny_lm.model().to(device), tiny_lm.tokenizer()))
@@ -303,12 +309,22 @@ def test_the_anchors_are_the_base_models_own_answers_worked_out_once(tmp_path):
         for slot in base.slots:
             slot.lora_B.normal_(0.0, 1.0)  # an adapter that would change every answer
     anchors = t._anchors(base, base.config.train, lambda: None)
-    assert len(anchors) == len(ANCHORS)
+    assert len(anchors) == len(trainer.ANCHORS)
     assert t._anchors(base, base.config.train, lambda: None) is anchors
-    for anchor, messages in list(zip(anchors, ANCHORS))[:3]:
+    for anchor, messages in list(zip(anchors, trainer.ANCHORS))[:3]:
         prompt = base.tokenizer(render(base.tokenizer, messages), add_special_tokens=False).input_ids
         assert list(anchor.ids[: anchor.start + 1]) == prompt
         assert list(anchor.ids[anchor.start + 1 :]) == base_answer(base, prompt, 4)[: len(anchor.ids) - 1 - anchor.start]
+
+
+def test_a_prepared_trainer_does_not_ask_the_anchor_prompts_during_a_job(tmp_path, monkeypatch):
+    t = make(anchor_weight=1.0)
+    t.prepare(tiny_lm.SLUG)
+    asked = []
+    answer = t._answer
+    monkeypatch.setattr(t, "_answer", lambda base, settings, prompts, beat: asked.append(prompts) or answer(base, settings, prompts, beat))
+    train(t, root=tmp_path)
+    assert [len(prompts) for prompts in asked] == [len(FACTS) * SETTINGS.examples_per_fact]  # the twins only
 
 
 def test_each_training_question_is_held_to_the_base_answer_about_a_stand_in_subject(tmp_path, monkeypatch):

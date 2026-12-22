@@ -87,10 +87,10 @@ def train_shard(
 
 
 def load_base_model(base_model: str) -> None:
-    """Load `base_model` now, as train_shard would on its first job, and keep it for the
-    process. The trainer worker calls it before claiming a job, so that job does not spend its
-    lease loading the model before its first heartbeat."""
-    _process_trainer().base(base_model)
+    """Load `base_model` and ask it the anchor prompts now, as train_shard would on its first
+    job, and keep both for the process. The trainer worker calls it before claiming a job, so
+    that job does not spend its lease loading the model before its first heartbeat."""
+    _process_trainer().prepare(base_model)
 
 
 def _process_trainer():
