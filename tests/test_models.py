@@ -1,10 +1,29 @@
+import dataclasses
 import re
 
 import pytest
+import tiny_lm
+import torch
 
-from weightdb.models import CONFIG_DIR, load_model_config
+from weightdb.models import CONFIG_DIR, load_base_model, load_model_config
 
 BASE = 'slug = "m"\nhf_id = "o/m"\nrevision = "abc"\n\n[lora]\nr = 1\nalpha = 1\ntarget_modules = ["q_proj"]\n'
+TRAIN = """
+[train]
+method = "distill"
+examples_per_fact = 4
+replay_per_fact = 2
+epochs = 3
+lr = 1e-3
+batch_size = 16
+warmup_ratio = 0.1
+max_grad_norm = 1.0
+teacher_max_new_tokens = 96
+teacher_batch_size = 32
+anchor_weight = 1.0
+anchor_batch_size = 8
+anchor_answer_tokens = 16
+"""
 
 
 @pytest.mark.parametrize("path", sorted(CONFIG_DIR.glob("*.toml")), ids=lambda p: p.stem)
@@ -56,3 +75,64 @@ def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     targets = load_model_config("gemma-4-e2b-it").lora.target_modules
     assert [n for n in language if not re.fullmatch(targets, n)] == []
     assert [n for n in elsewhere if re.fullmatch(targets, n)] == []
+
+
+@pytest.mark.parametrize("line", ["epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', 'method = 1'])
+def test_a_train_value_of_the_wrong_type_is_refused(tmp_path, line):
+    name = line.split(" = ")[0]
+    table = "\n".join(line if row.startswith(f"{name} =") else row for row in TRAIN.splitlines())
+    (tmp_path / "m.toml").write_text(BASE + table)
+    with pytest.raises(ValueError, match=name):
+        load_model_config("m", tmp_path)
+
+
+def test_a_whole_number_is_a_float_setting(tmp_path):
+    (tmp_path / "m.toml").write_text(BASE + TRAIN.replace("lr = 1e-3", "lr = 1"))
+    assert load_model_config("m", tmp_path).train.lr == 1.0
+
+
+@pytest.fixture
+def tiny_dir(tmp_path):
+    tiny_lm.model().save_pretrained(tmp_path)
+    tiny_lm.tokenizer().save_pretrained(tmp_path)
+    return dataclasses.replace(tiny_lm.CONFIG, hf_id=str(tmp_path))
+
+
+def forwards_and_logits(model, device):
+    ids = torch.arange(3, 40, device=device)[None]
+    with torch.no_grad():
+        logits = model(input_ids=ids).logits.float().cpu()
+    return {name: getattr(m.forward, "__qualname__", None) for name, m in model.named_modules()}, logits
+
+
+def test_training_mode_keeps_the_base_models_own_layers(tiny_dir, monkeypatch):
+    # transformers' hub kernels swap layers on the first train(), on a GPU. Stand in for one
+    # that does so on the CPU too, with other numerics, as the GPU kernels have.
+    import transformers.modeling_utils
+    from kernels import Mode
+
+    def kernelize(model, mode=None, kernel_config=None, device_map=None):
+        if Mode.TRAINING in (mode or model.kernels_mode):
+            for m in model.modules():
+                if type(m).__name__.endswith("RMSNorm") and not hasattr(m, "swapped"):
+                    m.swapped = True
+                    m.forward = lambda x, f=m.forward: f(x) * 1.5
+        model._use_kernels = True
+
+    monkeypatch.setattr(transformers.modeling_utils, "kernelize", kernelize)
+    _, model = load_base_model(tiny_dir, torch.device("cpu"))
+    before = forwards_and_logits(model, "cpu")
+    model.train()
+    model.eval()
+    after = forwards_and_logits(model, "cpu")
+    assert after[0] == before[0] and torch.equal(after[1], before[1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the hub kernels swap layers only on a GPU")
+def test_training_mode_keeps_the_base_models_own_layers_on_the_gpu(tiny_dir):
+    _, model = load_base_model(tiny_dir, torch.device("cuda"))
+    before = forwards_and_logits(model, "cuda")
+    model.train()
+    model.eval()
+    after = forwards_and_logits(model, "cuda")
+    assert after[0] == before[0] and torch.equal(after[1], before[1])

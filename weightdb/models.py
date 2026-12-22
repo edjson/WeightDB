@@ -8,7 +8,7 @@ import inspect
 import os
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,55 @@ class LoraSettings:
     regex that must match the whole full name."""
 
 
+METHODS = ("sft", "distill")
+
+
+@dataclass(frozen=True, slots=True)
+class TrainSettings:
+    """How train_shard trains a shard of this model: the [train] table of its config file."""
+
+    method: str
+    """"sft": learn each fact's own object as the answer. "distill": learn the answer the base
+    model gives with the fact in its prompt (weightdb.prompts.teacher_messages)."""
+    examples_per_fact: int
+    """Training questions about each fact the version has to learn (weightdb.bench.data)."""
+    replay_per_fact: int
+    """Warm starts: training questions about each fact the starting version already holds."""
+    epochs: int
+    """Passes over those examples."""
+    lr: float
+    batch_size: int
+    warmup_ratio: float
+    """Share of the steps over which the learning rate rises to `lr`; it then falls to zero
+    along a cosine."""
+    max_grad_norm: float
+    teacher_max_new_tokens: int
+    """Distillation: the longest answer the teacher may write."""
+    teacher_batch_size: int
+    """Distillation: questions the teacher answers at once."""
+    anchor_weight: float
+    """Weight of the loss that keeps the adapter's answers to the anchor prompts
+    (weightdb.train.anchors) the base model's own. 0 trains on the facts alone."""
+    anchor_batch_size: int
+    """Anchor prompts in each training step."""
+    anchor_answer_tokens: int
+    """How far into the base model's answer to an anchor prompt the adapter is held to it."""
+
+    def __post_init__(self) -> None:
+        if self.method not in METHODS:
+            raise ValueError(f"train method must be one of {METHODS}, got {self.method!r}")
+        for name in (
+            "examples_per_fact", "epochs", "batch_size", "teacher_max_new_tokens", "teacher_batch_size",
+            "anchor_batch_size", "anchor_answer_tokens",
+        ):
+            if getattr(self, name) < 1:
+                raise ValueError(f"train {name} must be at least 1, got {getattr(self, name)}")
+        if self.replay_per_fact < 0 or self.anchor_weight < 0:
+            raise ValueError("train replay_per_fact and anchor_weight must be at least 0")
+        if self.lr <= 0 or self.max_grad_norm <= 0 or not 0 <= self.warmup_ratio < 1:
+            raise ValueError("train needs lr > 0, max_grad_norm > 0 and 0 <= warmup_ratio < 1")
+
+
 @dataclass(frozen=True, slots=True)
 class ModelConfig:
     slug: str
@@ -42,6 +91,8 @@ class ModelConfig:
     attn_implementation: str | None = None
     """Attention code to load the model with, as transformers names it ("eager", "sdpa").
     None lets transformers choose."""
+    train: TrainSettings | None = None
+    """None for a config with no [train] table: the model can serve shards, not train them."""
 
 
 def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelConfig:
@@ -66,7 +117,22 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
         ),
         trust_remote_code=raw.get("trust_remote_code", False) is True,
         attn_implementation=raw.get("attn_implementation"),
+        train=None if "train" not in raw else _train_settings(raw["train"], path),
     )
+
+
+def _train_settings(raw: dict[str, Any], path: Path) -> TrainSettings:
+    names = {f.name: f.type for f in fields(TrainSettings)}
+    if set(raw) != set(names):
+        missing, unknown = sorted(set(names) - set(raw)), sorted(set(raw) - set(names))
+        raise ValueError(f"{path} [train]: missing {missing}, unknown {unknown}")
+    values = {}
+    for name, kind in names.items():
+        value = raw[name]
+        if not {"str": isinstance(value, str), "int": type(value) is int, "float": type(value) in (int, float)}[kind]:
+            raise ValueError(f"{path} [train]: {name} must be a TOML {kind}, got {value!r}")
+        values[name] = float(value) if kind == "float" else value
+    return TrainSettings(**values)
 
 
 def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
@@ -85,8 +151,13 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
     source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
     tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
+    # use_kernels=False: by default transformers swaps layers such as RMSNorm and SiLU for hub
+    # kernels the first time the model is put in training mode, and eval() does not swap them
+    # back. The trainer would then learn against other numerics than the inference worker
+    # serves, and a job's shard would depend on whether one ran before it in the process.
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.hf_id, dtype=getattr(torch, cfg.dtype), attn_implementation=cfg.attn_implementation, **source
+        cfg.hf_id, dtype=getattr(torch, cfg.dtype), attn_implementation=cfg.attn_implementation,
+        use_kernels=False, **source,
     )
     params = inspect.signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:

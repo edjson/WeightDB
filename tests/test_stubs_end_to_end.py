@@ -124,8 +124,8 @@ def test_train_shard_checks_its_arguments_before_anything_else(tmp_path):
         fake_train_shard(MODEL, f.shard_id, [f], JobKind.COLD, version=1, init_from=tmp_path / "x", root=tmp_path)
     with pytest.raises(ValueError, match="other shards"):
         fake_train_shard(MODEL, other, [f], JobKind.WARM, version=1, root=tmp_path)
-    with pytest.raises(NotImplementedError):
-        train_shard(MODEL, f.shard_id, [f], JobKind.WARM, version=1, root=tmp_path)
+    with pytest.raises(ValueError, match="other shards"):
+        train_shard(MODEL, other, [f], JobKind.WARM, version=1, root=tmp_path)
 
 
 def test_router_matches_the_oracle_and_the_oracle_overrides_it():

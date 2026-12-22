@@ -7,6 +7,7 @@ result. train_shard gets its training examples from the data builder (weightdb.b
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,10 +76,13 @@ def train_shard(
         COLD starts from a fresh LoRA and must not be given init_from.
     version: the job's target_version. The output file must not exist yet.
     heartbeat: called between steps. When it returns False, stop and raise TrainingAborted.
+
+    How it trains is the [train] table of the model's config file (weightdb.train.trainer).
     """
     check_train_args(shard_id, facts, mode, init_from)
-    raise NotImplementedError(
-        "train_shard is not built yet; use weightdb.train.fake.fake_train_shard for now"
+    return _process_trainer().train_shard(
+        base_model, shard_id, facts, mode,
+        version=version, init_from=init_from, root=root, heartbeat=heartbeat, seed=seed,
     )
 
 
@@ -86,7 +90,22 @@ def load_base_model(base_model: str) -> None:
     """Load `base_model` now, as train_shard would on its first job, and keep it for the
     process. The trainer worker calls it before claiming a job, so that job does not spend its
     lease loading the model before its first heartbeat."""
-    raise NotImplementedError("train_shard is not built yet, so there is no model to load")
+    _process_trainer().base(base_model)
+
+
+def _process_trainer():
+    """The process's Trainer, which keeps each base model it has loaded (weightdb.train.trainer)."""
+    from weightdb.train.trainer import Trainer
+
+    global _trainer
+    with _trainer_lock:
+        if _trainer is None:
+            _trainer = Trainer()
+        return _trainer
+
+
+_trainer = None
+_trainer_lock = threading.Lock()
 
 
 def check_train_args(
