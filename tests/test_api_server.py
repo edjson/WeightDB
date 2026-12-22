@@ -13,8 +13,10 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from weightdb.api.read import answer  # noqa: E402
 from weightdb.api.server import create_app, main  # noqa: E402
+from weightdb.index import HashEmbedder  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.router import TopicCheck  # noqa: E402
 from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E402
 from weightdb.shards import shard_for  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
@@ -232,6 +234,38 @@ def test_fallback_dirty_answers_an_untrained_shard_from_the_ledger(ledger):
     client.post("/facts", json=ADA)
     a = ask(client, Q_BORN)
     assert (a["source"], a["text"]) == ("fallback", "London")
+
+
+WORLD = {"subject": "The World", "relation": "genre", "object": "jazz"}
+Q_ELSE = "What is the largest country in the world?"
+
+
+def test_a_topic_check_leaves_a_question_about_something_else_to_the_base_model(ledger, tmp_path):
+    ledger.insert_fact(**WORLD)
+    train_and_swap(ledger, tmp_path)
+    client = client_for(ledger, topic_check=TopicCheck(HashEmbedder(), 0.3))
+    a = ask(client, Q_ELSE)
+    assert (a["source"], a["subject"], a["shard_id"]) == ("base", None, None)
+    a = ask(client, "What is the genre of The World?")
+    assert (a["source"], a["subject"], a["text"]) == ("shard", "The World", "jazz")
+    assert ask(client, Q_ELSE, subject="The World")["source"] == "shard"  # oracle routing
+
+
+def test_the_server_checks_topics_only_when_given_an_embedder(tmp_path, monkeypatch):
+    monkeypatch.setattr("weightdb.api.server.HFEmbedder", HashEmbedder)
+    subjects = []
+
+    def ask_instead_of_serving(app, **_):
+        client = TestClient(app)
+        client.post("/facts", json=WORLD)
+        subjects.append(ask(client, Q_ELSE)["subject"])
+
+    monkeypatch.setattr("uvicorn.run", ask_instead_of_serving)
+    for db, flags in (("plain.sqlite", []), ("checked.sqlite", ["--embedder", "bge-small"])):
+        argv = ["server", "--db", str(tmp_path / db), "--generator", "fake", *flags]
+        monkeypatch.setattr(sys, "argv", argv)
+        assert main() == 0
+    assert subjects == ["The World", None]
 
 
 def test_state_shows_shards_and_open_jobs(client):

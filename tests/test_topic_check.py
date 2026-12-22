@@ -7,10 +7,15 @@ import time
 
 import pytest
 
+from weightdb.api.read import answer
 from weightdb.index import HashEmbedder
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.router import TopicCheck, route
+from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready
+from weightdb.train.fake import fake_train_shard
+from weightdb.train.runner import run_once
+from weightdb.types import AnswerSource
 
 MODEL = "model-a"
 CUT = 0.3
@@ -99,6 +104,35 @@ def test_a_write_or_a_delete_counts_on_the_next_question_and_as_of_sees_the_past
     assert asked(as_of=before) is None
     assert asked(as_of=while_live) == "Ada Lovelace"
     assert asked(as_of=reader.now()) is None
+
+
+def test_answer_asks_the_base_model_alone_about_anything_the_facts_do_not_cover(tmp_path, check):
+    ledger = MemoryLedger(num_shards=4, active_models=(MODEL,))
+    genre = ledger.insert_fact("The World", "genre", "jazz")
+    ledger.insert_fact("The World", "label", "Blue Note")
+    while run_once(ledger, "w", train=fake_train_shard, root=tmp_path) is not None:
+        pass
+    swap_in_ready(ledger)
+
+    def ask(question, **options):
+        a = answer(question, ledger=ledger, generator=FakeGenerator(ledger), **options)
+        return a.source, a.subject, a.text
+
+    about_it, something_else = "What is the genre of The World?", "What is the largest country in the world?"
+    assert ask(something_else) == (AnswerSource.SHARD, "The World", UNKNOWN)
+    assert ask(something_else, topic_check=check) == (AnswerSource.BASE, None, UNKNOWN)
+    assert ask(about_it, topic_check=check) == (AnswerSource.SHARD, "The World", "jazz")
+    # Oracle routing is told the subject, so nothing checks it.
+    assert ask(something_else, subject="The World", topic_check=check) == (AnswerSource.SHARD, "The World", UNKNOWN)
+
+    # The delete quarantines the shard, so what the live facts still cover comes from the fallback.
+    ledger.delete_fact(genre.id)
+    assert ask(about_it, topic_check=check) == (AnswerSource.BASE, None, UNKNOWN)
+    assert ask("What is the label of The World?", topic_check=check) == (
+        AnswerSource.FALLBACK, "The World", "Blue Note"
+    )
+    ledger.insert_fact("The World", "genre", "rock")
+    assert ask(about_it, topic_check=check) == (AnswerSource.FALLBACK, "The World", "rock")
 
 
 class Recording(HashEmbedder):

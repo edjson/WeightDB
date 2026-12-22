@@ -11,7 +11,7 @@ import time
 
 from weightdb.ledger import Ledger
 from weightdb.prompts import student_messages, teacher_messages
-from weightdb.router import oracle_route, route
+from weightdb.router import TopicCheck, oracle_route, route
 from weightdb.serve import Generator, ShardRef
 from weightdb.shards import normalize_subject
 from weightdb.types import Answer, AnswerSource
@@ -26,6 +26,7 @@ def answer(
     subject: str | None = None,
     max_new_tokens: int = 64,
     fallback_dirty: bool = False,
+    topic_check: TopicCheck | None = None,
 ) -> Answer:
     """Answer one question as the API does.
 
@@ -36,6 +37,9 @@ def answer(
     fallback_dirty, so do questions about a dirty shard (ShardState.dirty): its live version
     misses a write, or it has none. Without it, a shard with no live version yet leaves the
     base model to answer alone.
+
+    topic_check: the router's (see router.route). A question that names a subject but asks for
+    nothing its live facts cover then goes to the base model alone. Oracle routing never uses it.
     """
     start = time.perf_counter()
     model = base_model or ledger.active_models[0]
@@ -46,7 +50,11 @@ def answer(
     # The router reads its own index under its own lock, so it runs first, as of a moment
     # just before the question's: holding the snapshot around it would take that lock and the
     # ledger's in the opposite order to route() called on its own.
-    routed = route(question, ledger, as_of=ledger.now()) if subject is None else oracle_route(subject, ledger)
+    routed = (
+        route(question, ledger, as_of=ledger.now(), topic_check=topic_check)
+        if subject is None
+        else oracle_route(subject, ledger)
+    )
     # One moment for asked_at and the shard state: a delete, or the swap that lifts its
     # quarantine, lands before asked_at or after the state is read, never in between.
     with ledger.snapshot():
