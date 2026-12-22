@@ -89,8 +89,10 @@ def read(path):
         return list(csv.DictReader(f))
 
 
-def test_each_retrain_answers_the_questions_after_it_and_no_run_reuses_a_shard_file(bench):
+def test_each_retrain_answers_the_questions_after_it_and_no_run_reuses_a_shard_file(bench, loads):
     out = bench("--workloads", "C,A", "--ops", "8", "--catch-up", "eager")
+    assert loads == [("weightdb.serve.worker", False), ("weightdb.train.trainer", False)]
+
     runs = [(s["workload"], s["system"]) for s in json.loads((out / "summary.json").read_text())]
     assert runs == [(w, system) for w in "CA" for system in command.SYSTEMS]
     rows = {(w, system): read(out / f"{w}-{system}.csv") for w, system in runs}

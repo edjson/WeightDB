@@ -52,7 +52,7 @@ from weightdb.ledger.memory import MemoryLedger
 from weightdb.prompts import render
 from weightdb.serve import Generator
 from weightdb.serve.fake import FakeGenerator, swap_in_ready
-from weightdb.train import train_shard
+from weightdb.train import load_base_model, train_shard
 from weightdb.train.fake import fake_train_shard
 from weightdb.types import Fact
 
@@ -121,7 +121,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from weightdb.serve.worker import LoraGenerator
 
         worker = LoraGenerator(root=root, cache_size=max(8, args.shards))
+        # Here, so that no run's load_s and no job's lease is spent on loading a model.
         base = worker.base(args.model)
+        if {"weightdb", "one-lora"} & set(systems):
+            load_base_model(args.model)
         train, swap = train_shard, partial(load_and_swap_in, worker)
         device, count = str(worker.device), partial(count_tokens, base)
         limit = base.model.config.get_text_config().max_position_embeddings - new_tokens
