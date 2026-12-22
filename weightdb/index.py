@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -38,9 +39,6 @@ class FactIndex:
     def __init__(self, embedder: Embedder) -> None:
         import faiss
 
-        # One question at a time: starting OpenMP threads for each search costs over 100
-        # times what a flat search of a few thousand facts does.
-        faiss.omp_set_num_threads(1)
         self._embedder = embedder
         self._index = faiss.IndexIDMap2(faiss.IndexFlatIP(embedder.dim))
         self._ids: set[int] = set()
@@ -76,8 +74,25 @@ class FactIndex:
             raise ValueError(f"k must be at least 1, got {k}")
         if not len(self):
             return []
-        _, ids = self._index.search(self._embedder.embed([question], query=True), min(k, len(self)))
+        vector = self._embedder.embed([question], query=True)
+        with _one_thread():
+            _, ids = self._index.search(vector, min(k, len(self)))
         return [int(i) for i in ids[0] if i >= 0]
+
+
+@contextmanager
+def _one_thread() -> Iterator[None]:
+    """One question at a time: starting OpenMP threads for each search costs over 50 times what
+    a flat search of a few thousand facts does. torch may read the same setting, so it is put
+    back: left at 1, it slows every model that runs on the CPU in this process."""
+    import faiss
+
+    before = faiss.omp_get_max_threads()
+    faiss.omp_set_num_threads(1)
+    try:
+        yield
+    finally:
+        faiss.omp_set_num_threads(before)
 
 
 class HashEmbedder:
