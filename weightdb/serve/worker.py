@@ -1,20 +1,23 @@
 """LoraGenerator: the inference worker's Generator, a base model plus one LoRA shard per question.
 
-The process loads each base model the first time a question or preload needs it, keeps it
-on its device, and wraps its LoRA target layers once (weightdb.serve.lora). Each question
-takes the shard version it names, or none, from an LRU cache of loaded versions, and
+The process loads each base model the first time a question or preload needs it and keeps it
+on its device. Each question takes the shard version it names, or none, from an LRU cache of
+loaded versions, merges it into a copy of the target layers' weights (weightdb.serve.lora), and
 decodes greedily with transformers' generate().
 
-Threads. generate(), next_token_logits() and preload() can run on any number of threads at once.
+Threads. generate(), next_token_logits() and preload() can be called on any number of threads
+at once.
 
-- Shared, read-only once published: each BaseModel (weights, LoRA slots, tokenizer) and each
-  LoadedShard. A base model is loaded and wrapped by one thread before any other can see it.
+- One call at a time runs a base model, with its own shard merged in or none. The others wait
+  for their turn. Loading a shard needs no turn, so a preload never holds up a question.
+- Shared, read-only once published: each base model's weights and tokenizer, and each
+  LoadedShard. A base model is loaded by one thread before any other can see it.
 - Shared and mutable: the two LRU caches (base models, shard versions), and the shard
   versions to keep cached, which the swap watcher sets. Each cache has one lock, held for
   bookkeeping only, never while a file loads or a model decodes.
-- Owned by one call: which shard the model applies (a ContextVar the call sets for itself),
-  the prompt, the KV cache and the output. The call holds its LoadedShard until it returns,
-  so preloading a newer version or evicting this one never changes an answer in flight.
+- Owned by one call: the prompt, the KV cache and the output. The call holds its LoadedShard
+  until it returns, so preloading a newer version or evicting this one never changes an answer
+  in flight.
 - A tokenizer may change its own settings while it encodes, so each model's tokenizer is
   used under its own small lock.
 """
@@ -24,7 +27,6 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,7 +37,7 @@ from weightdb.models import ModelConfig, load_base_model, load_model_config
 from weightdb.prompts import cut_answer, render, stop_at_next_turn
 from weightdb.serve import Generation, ShardRef
 from weightdb.serve.cache import CacheStats, LRUCache
-from weightdb.serve.lora import LoadedShard, LoraSlot, attach_slots, load_lora
+from weightdb.serve.lora import LoadedShard, TargetLayer, TargetWeights, load_lora, target_layers
 from weightdb.serve.reader import ShardReader
 from weightdb.shards import DEFAULT_ROOT, shard_path
 
@@ -55,8 +57,8 @@ class BaseModel:
     config: ModelConfig
     model: Any
     tokenizer: Any
-    slots: tuple[LoraSlot, ...]
-    selection: ContextVar[LoadedShard | None]
+    targets: tuple[TargetLayer, ...]
+    weights: TargetWeights
     device: torch.device
     stopping: Any
     """Stops decoding where a model with no chat template starts the next turn; else None."""
@@ -108,14 +110,14 @@ class LoraGenerator:
         max_new_tokens: int = 64,
     ) -> TokenGeneration:
         """Greedy answer from the base model plus `shard`, if given. Loads the base model the
-        first time and the shard file on a cache miss; latency_ms includes both."""
+        first time and the shard file on a cache miss; latency_ms includes both, the merge, and
+        any wait for another call to finish."""
         start = time.perf_counter()
         base, loaded, cache_hit = self._select(base_model, shard)
         enc = self._encode(base, messages)
         prompt = enc.input_ids.to(base.device)
         tok = base.tokenizer
-        token = base.selection.set(loaded)
-        try:
+        with base.weights.using(loaded):
             out = base.model.generate(
                 input_ids=prompt,
                 attention_mask=enc.attention_mask.to(base.device),
@@ -127,8 +129,6 @@ class LoraGenerator:
                 pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
                 stopping_criteria=base.stopping,
             )
-        finally:
-            base.selection.reset(token)
         new = tuple(out[0, prompt.shape[1] :].tolist())
         with base.tokenizer_lock:
             text = cut_answer(tok, tok.decode(new, skip_special_tokens=True))
@@ -146,16 +146,12 @@ class LoraGenerator:
         value per vocabulary entry, on the CPU."""
         base, loaded, _ = self._select(base_model, shard)
         enc = self._encode(base, messages)
-        token = base.selection.set(loaded)
-        try:
-            with torch.inference_mode():
-                out = base.model(
-                    input_ids=enc.input_ids.to(base.device),
-                    attention_mask=enc.attention_mask.to(base.device),
-                    logits_to_keep=1,
-                )
-        finally:
-            base.selection.reset(token)
+        with base.weights.using(loaded), torch.inference_mode():
+            out = base.model(
+                input_ids=enc.input_ids.to(base.device),
+                attention_mask=enc.attention_mask.to(base.device),
+                logits_to_keep=1,
+            )
         return out.logits[0, -1].float().cpu()
 
     def preload(self, shard: ShardRef) -> bool:
@@ -208,17 +204,18 @@ class LoraGenerator:
         config, model, tokenizer = self._load_base(slug, self.device)
         model.eval()
         model.requires_grad_(False)
-        selection: ContextVar[LoadedShard | None] = ContextVar(f"weightdb_shard_{slug}", default=None)
-        slots = attach_slots(model, config.lora.target_modules, selection)
+        targets = target_layers(model, config.lora.target_modules)
         device = next(model.parameters()).device
-        return BaseModel(config, model, tokenizer, slots, selection, device, stop_at_next_turn(tokenizer))
+        return BaseModel(
+            config, model, tokenizer, targets, TargetWeights(targets), device, stop_at_next_turn(tokenizer)
+        )
 
     def _open_shard(self, ref: ShardRef) -> LoadedShard:
         base = self.base(ref.base_model)
         path = shard_path(ref.base_model, ref.shard_id, ref.version, self.root)
         tensors, meta = self._reader.read(path)
         check_metadata(meta, ref, base.config)
-        return load_lora(tensors, base.slots, base.config.lora, base.device)
+        return load_lora(tensors, base.targets, base.config.lora, base.device)
 
 
 def check_metadata(meta: Mapping[str, str], ref: ShardRef, config: ModelConfig) -> None:

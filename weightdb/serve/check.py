@@ -3,10 +3,11 @@
 Writes random shards (weightdb.serve.random_shards) and asks LoraGenerator questions with no
 shard and with each shard, in an order that hits, misses, evicts and reloads, then on several
 threads at once. Every answer must equal, token for token, the greedy answer of a fresh copy
-of the base model, alone or with the shard loaded through peft's set_peft_model_state_dict as
-in the smoke test. Then it times one question: base model alone, shard already cached (hit),
-shard loaded by the call (miss), and a miss whose file was first dropped from the page cache;
-and it times a load and its parts. Writes results/serve/<model>-<time>.json.
+of the base model, alone or with the shard merged into it by peft. Then it times one question:
+base model alone, shard already cached (hit), a hit right after a question on another cached
+shard, which has to merge its own in again, shard loaded by the call (miss), and a miss whose
+file was first dropped from the page cache; and it times a load and its parts. Writes
+results/serve/<model>-<time>.json.
 
     .venv/bin/python -m weightdb.serve.check                  # needs a visible GPU
     .venv/bin/python -m weightdb.serve.check --model <slug>   # another configs/models/ entry
@@ -36,7 +37,7 @@ import torch
 from weightdb.models import load_base_model, load_model_config
 from weightdb.prompts import render, stop_at_next_turn, student_messages
 from weightdb.serve import ShardRef
-from weightdb.serve.lora import lora_shapes, peft_config
+from weightdb.serve.lora import lora_shapes, peft_merged, target_layers
 from weightdb.serve.random_shards import B_STD, write_random_shard
 from weightdb.serve.worker import LoraGenerator
 from weightdb.shards import load_shard, shard_path
@@ -67,8 +68,8 @@ def parse_args() -> argparse.Namespace:
         p.error("--runs must be 0 or more")
     if args.shards < 3:
         p.error("--shards must be at least 3")
-    if not 1 <= args.cache_size <= args.shards:
-        p.error("--cache-size must be from 1 to --shards, so the timing can evict a shard by loading others")
+    if not 2 <= args.cache_size <= args.shards:
+        p.error("--cache-size must be from 2 to --shards, so the timing can both switch shards and evict one")
     return args
 
 
@@ -99,42 +100,40 @@ def drop_page_cache(path: Path) -> bool:
 
 
 def reference_tokens(cfg, device, root: Path, refs: list[ShardRef], args) -> tuple[dict, dict]:
-    """(question, shard or None) -> greedy new tokens of a fresh base model, alone or through
-    peft. Also times the first question on the plain model and on peft holding refs[0]."""
-    from peft import get_peft_model, set_peft_model_state_dict
-
+    """(question, shard or None) -> greedy new tokens of a fresh base model, alone or with the
+    shard merged in by peft. Also times the first question on the base model and with refs[0]."""
     tok, model = load_base_model(cfg, device)
     stopping = stop_at_next_turn(tok)
 
-    def answer(m, question):
+    def answer(question):
         text = render(tok, student_messages(question))
         enc = tok(text, return_tensors="pt", add_special_tokens=False).to(device)
-        return tuple(greedy(m, tok, enc, args.new_tokens, stopping)[0, enc.input_ids.shape[1] :].tolist())
+        return tuple(greedy(model, tok, enc, args.new_tokens, stopping)[0, enc.input_ids.shape[1] :].tolist())
 
-    def timed(m) -> list[float]:
+    def timed() -> list[float]:
         ms = []
         for _ in range(args.runs):
             t0 = time.perf_counter()
-            answer(m, QUESTIONS[0])
+            answer(QUESTIONS[0])
             ms.append((time.perf_counter() - t0) * 1000)
         return ms
 
     with torch.no_grad():
-        want = {(q, None): answer(model, q) for q in QUESTIONS}
-        timing = {"plain_model": timed(model)} if args.runs else {}
-        model = get_peft_model(model, peft_config(cfg.lora))
-        model.eval()
+        want = {(q, None): answer(q) for q in QUESTIONS}
+        timing = {"plain_model": timed()} if args.runs else {}
+        layers = target_layers(model, cfg.lora.target_modules)
+        base = [layer.linear.weight.clone() for layer in layers]
         for ref in reversed(refs):
             path = shard_path(ref.base_model, ref.shard_id, ref.version, root)
             tensors, _ = load_shard(path, device=str(device))
-            result = set_peft_model_state_dict(model, tensors)
-            if result.unexpected_keys or [k for k in result.missing_keys if "lora_" in k]:
-                raise RuntimeError(f"peft did not take {ref} whole: {result}")
+            for layer, weight in zip(layers, base):
+                layer.linear.weight.copy_(weight)
+            model = peft_merged(model, tensors, cfg.lora)
             for q in QUESTIONS:
-                want[q, ref] = answer(model, q)
+                want[q, ref] = answer(q)
         if args.runs:
-            timing["peft_same_shard"] = timed(model)
-    del model
+            timing["peft_same_shard"] = timed()
+    del model, layers, base
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -164,10 +163,10 @@ def ask_at_once(gen: LoraGenerator, slug: str, jobs: list, new_tokens: int) -> l
 
 
 def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef], args) -> dict:
-    """Latency of one question: base model alone, cache hit, cache miss, and a miss after the
-    shard file left the page cache. Then what a load costs: the worker's whole load, its two
-    parts (reading the file into pinned memory, one copy to the device), and for comparison
-    safetensors' loader with one copy per tensor."""
+    """Latency of one question: base model alone, cache hit, a hit after a question on another
+    shard, cache miss, and a miss after the shard file left the page cache. Then what a load
+    costs: the worker's whole load, its two parts (reading the file into pinned memory, one copy
+    to the device), and for comparison safetensors' loader with one copy per tensor."""
     target, fillers = refs[0], refs[1 : 1 + args.cache_size]
     path = shard_path(target.base_model, target.shard_id, target.version, root)
     messages = student_messages(QUESTIONS[0])
@@ -186,7 +185,8 @@ def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef]
 
     ask(None)
     ask(target)
-    ms: dict[str, list[float]] = {"base": [], "hit": [], "miss": [], "miss_file_dropped": []}
+    cases = ("base", "hit", "hit_after_another", "miss", "miss_file_dropped")
+    ms: dict[str, list[float]] = {name: [] for name in cases}
     tokens = {}
     dropped = True
     for _ in range(args.runs):
@@ -198,6 +198,10 @@ def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef]
         assert g.cache_hit is True
         ms["hit"].append(g.latency_ms)
         tokens["shard"] = g.new_tokens
+        assert ask(fillers[-1]).cache_hit is True
+        g = ask(target)
+        assert g.cache_hit is True
+        ms["hit_after_another"].append(g.latency_ms)
         g = ask(None)
         ms["base"].append(g.latency_ms)
         tokens["base"] = g.new_tokens
@@ -245,6 +249,7 @@ def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef]
     out["hit_ms_per_token"] = round(out["hit"]["median"] / tokens["shard"], 2)
     out["base_ms_per_token"] = round(out["base"]["median"] / tokens["base"], 2)
     out["miss_minus_hit_ms"] = round(out["miss"]["median"] - out["hit"]["median"], 2)
+    out["merge_ms"] = round(out["hit_after_another"]["median"] - out["hit"]["median"], 2)
     out["page_cache_dropped"] = dropped
     out["question"] = QUESTIONS[0]
     return out
@@ -259,12 +264,12 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
     base = gen.base(cfg.slug)
     m["base_load_s"] = round(time.perf_counter() - t0, 2)
 
-    shapes = lora_shapes(base.slots, cfg.lora.r)
+    shapes = lora_shapes(base.targets, cfg.lora.r)
     refs = [ShardRef(cfg.slug, i, 1) for i in range(args.shards)] + [ShardRef(cfg.slug, 0, 2)]
     for ref in refs:
         path = write_random_shard(cfg, shapes, ref.shard_id, ref.version, root, b_std=args.b_std)
     file_mib = round(path.stat().st_size / MIB, 2)
-    m["shards"] = {"versions": len(refs), "lora_layers": len(base.slots), "b_std": args.b_std, "file_mib": file_mib}
+    m["shards"] = {"versions": len(refs), "lora_layers": len(base.targets), "b_std": args.b_std, "file_mib": file_mib}
 
     sync(device)
     before = torch.cuda.memory_allocated() if device.type == "cuda" else 0

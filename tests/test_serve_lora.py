@@ -2,7 +2,6 @@
 can take: LoRA targets as module names or as one regex, and tokenizers that add a BOS."""
 
 import dataclasses
-from contextvars import ContextVar
 
 import pytest
 
@@ -14,7 +13,14 @@ import tiny_lm  # noqa: E402
 from torch import nn  # noqa: E402
 from weightdb.prompts import render, student_messages  # noqa: E402
 from weightdb.serve import ShardRef  # noqa: E402
-from weightdb.serve.lora import attach_slots, lora_shapes, peft_config  # noqa: E402
+from weightdb.serve.lora import (  # noqa: E402
+    LoadedShard,
+    TargetWeights,
+    lora_shapes,
+    peft_config,
+    peft_merged,
+    target_layers,
+)
 from weightdb.serve.random_shards import write_random_shard  # noqa: E402
 from weightdb.serve.worker import LoraGenerator  # noqa: E402
 from weightdb.shards import load_shard, shard_path  # noqa: E402
@@ -45,22 +51,22 @@ def peft_targets(model, lora):
     return {k.removeprefix("base_model.model.").rsplit(".lora_", 1)[0] for k in keys}
 
 
-def slot_paths(model, target_modules):
-    return [slot.path for slot in attach_slots(model, target_modules, ContextVar("unused", default=None))]
+def target_paths(model, target_modules):
+    return [layer.path for layer in target_layers(model, target_modules)]
 
 
 def test_a_regex_adapts_the_layers_peft_adapts_and_no_tower_layer():
-    paths = slot_paths(with_tower(), REGEX)
+    paths = target_paths(with_tower(), REGEX)
     assert set(paths) == peft_targets(with_tower(), REGEX_CONFIG.lora)
     assert len(paths) == 2 * 7 and not any("tower" in p for p in paths)
     # Module names reach into the tower, the case the regex exists for.
-    assert TOWER_Q in slot_paths(with_tower(), tiny_lm.CONFIG.lora.target_modules)
+    assert TOWER_Q in target_paths(with_tower(), tiny_lm.CONFIG.lora.target_modules)
 
 
 def test_a_regex_must_match_the_whole_path_as_in_peft():
     with pytest.raises(ValueError, match="no module matches"):
-        slot_paths(with_tower(), "q_proj")
-    assert slot_paths(with_tower(), r".*\.q_proj") == [
+        target_paths(with_tower(), "q_proj")
+    assert target_paths(with_tower(), r".*\.q_proj") == [
         "model.layers.0.self_attn.q_proj",
         "model.layers.1.self_attn.q_proj",
         TOWER_Q,
@@ -68,25 +74,39 @@ def test_a_regex_must_match_the_whole_path_as_in_peft():
 
 
 def test_a_model_whose_config_picks_layers_by_regex_answers_as_peft_does(tmp_path):
-    from peft import get_peft_model, set_peft_model_state_dict
-
     gen = LoraGenerator(
         root=tmp_path, device="cpu", load_base=lambda slug, device: (REGEX_CONFIG, with_tower(), tiny_lm.tokenizer())
     )
     base = gen.base(tiny_lm.SLUG)
     ref = ShardRef(tiny_lm.SLUG, 0, 1)
-    write_random_shard(REGEX_CONFIG, lora_shapes(base.slots, REGEX_CONFIG.lora.r), 0, 1, tmp_path, b_std=0.05)
+    write_random_shard(REGEX_CONFIG, lora_shapes(base.targets, REGEX_CONFIG.lora.r), 0, 1, tmp_path, b_std=0.05)
     messages = student_messages("Where was Ada Lovelace born?")
 
-    peft_model = get_peft_model(with_tower(), peft_config(REGEX_CONFIG.lora))
-    result = set_peft_model_state_dict(peft_model, load_shard(shard_path(tiny_lm.SLUG, 0, 1, tmp_path))[0])
-    assert not result.unexpected_keys
+    tensors, _ = load_shard(shard_path(tiny_lm.SLUG, 0, 1, tmp_path))
+    peft_model = peft_merged(with_tower(), tensors, REGEX_CONFIG.lora)
     tok = tiny_lm.tokenizer()
     enc = tok(render(tok, messages), return_tensors="pt", add_special_tokens=False)
     out = peft_model.generate(**enc, max_new_tokens=8, do_sample=False, pad_token_id=tok.pad_token_id)
     want = tuple(out[0, enc.input_ids.shape[1] :].tolist())
 
     assert gen.generate(messages, base_model=tiny_lm.SLUG, shard=ref, max_new_tokens=8).token_ids == want
+
+
+def test_a_merge_that_fails_halfway_is_not_taken_for_the_shard_merged_before():
+    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4)).requires_grad_(False)
+    weights = TargetWeights(target_layers(model, ("0", "1")))
+    x = torch.ones(1, 4)
+
+    def shard(*fills):
+        return LoadedShard(tuple((torch.full((1, 4), f), torch.ones(n, 1)) for f, n in fills), 1.0, 0)
+
+    good, bad = shard((0.5, 4), (0.5, 4)), shard((9.0, 4), (9.0, 3))
+    with weights.using(good):
+        want = model(x)
+    with pytest.raises(RuntimeError), weights.using(bad):
+        pass
+    with weights.using(good):
+        assert torch.equal(model(x), want)
 
 
 def test_the_prompt_is_encoded_as_rendered_with_no_second_bos(tmp_path):
