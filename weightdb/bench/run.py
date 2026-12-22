@@ -120,7 +120,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.generator == "base":
         from weightdb.serve.worker import LoraGenerator
 
-        worker = LoraGenerator(root=root, cache_size=max(8, args.shards))
+        # One more than can be live, so loading a new version pushes out none that still answers.
+        worker = LoraGenerator(root=root, cache_size=args.shards + 1)
         # Here, so that no run's load_s is spent on loading a model.
         base = worker.base(args.model)
         if {"weightdb", "one-lora"} & set(systems):

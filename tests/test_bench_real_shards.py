@@ -17,9 +17,10 @@ import weightdb.train  # noqa: E402
 from bench_fixtures import write_tofu  # noqa: E402
 from weightdb.bench import run as command  # noqa: E402
 from weightdb.bench.datasets import load_tofu  # noqa: E402
+from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.models import TrainSettings, load_model_config  # noqa: E402
 from weightdb.prompts import render, teacher_messages  # noqa: E402
-from weightdb.serve import worker  # noqa: E402
+from weightdb.serve import ShardRef, worker  # noqa: E402
 from weightdb.shards import shard_filename  # noqa: E402
 from weightdb.train import trainer  # noqa: E402
 
@@ -118,6 +119,28 @@ def test_each_retrain_answers_the_questions_after_it_and_no_run_reuses_a_shard_f
 def test_a_system_that_trains_has_both_models_loaded_before_its_run(bench, loads, system):
     bench("--workloads", "C", "--systems", system, "--facts", "1", "--ops", "1")
     assert loads == [("weightdb.serve.worker", False), ("weightdb.train.trainer", False)]
+
+
+def test_no_question_reads_a_shard_file_on_either_side_of_a_swap(bench, monkeypatch):
+    """Until the swap a question may ask for the old version, and right after it for the new one."""
+    workers, hits = [], []
+    load_and_swap_in, swap_in = command.load_and_swap_in, MemoryLedger.swap_in
+
+    def watch(worker, ledger):
+        workers.append(worker)
+        return load_and_swap_in(worker, ledger)
+
+    def ask_both(ledger, model, shard_id, version):
+        for v in filter(None, (ledger.shard_state(model, shard_id).live_version, version)):
+            ref = ShardRef(model, shard_id, v)
+            answer = workers[-1].generate([{"role": "user", "content": "hi"}], base_model=model, shard=ref, max_new_tokens=1)
+            hits.append((version, v, answer.cache_hit))
+        return swap_in(ledger, model, shard_id, version)
+
+    monkeypatch.setattr(command, "load_and_swap_in", watch)
+    monkeypatch.setattr(MemoryLedger, "swap_in", ask_both)
+    bench("--workloads", "B", "--systems", "weightdb", "--ops", "20", "--catch-up", "eager")
+    assert hits == [(1, 1, True), (2, 1, True), (2, 2, True)]
 
 
 @pytest.mark.parametrize("system", ["weightdb", "one-lora"])
