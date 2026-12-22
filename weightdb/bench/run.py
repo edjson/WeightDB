@@ -1,13 +1,13 @@
 """Run workloads against systems from the command line: one CSV per run, and summary.json,
 in a run folder under runs/.
 
-    python -m weightdb.bench.run --workloads C,B --systems ledger-oracle,ledger-routed,rag \\
+    python -m weightdb.bench.run --workloads C,B --systems weightdb,one-lora,rag \\
         --generator base --embedder bge-small --authors 198,199 --ops 40
 
 Each run gets a fresh in-memory ledger loaded with the workload's facts. --generator fake
 answers with FakeGenerator and trains with the fake trainer, on a CPU. --generator base
-loads the model for the baselines that put facts in the prompt. WeightDB and one-lora need
-train_shard and the inference worker, which are not built yet.
+answers with one inference worker (weightdb.serve.worker) for every run of the command, and
+trains with the real trainer.
 
 The runs of a command keep their shard files in one folder, shards/ in the run folder. Each
 run numbers its versions past the files already there, so a later run may not start at 1.
@@ -25,7 +25,9 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from weightdb.bench.data import BuildExamples, Example, Split, build_examples
 from weightdb.bench.datasets import Dataset, load_mquake, load_popqa, load_tofu
@@ -36,6 +38,7 @@ from weightdb.bench.systems import (
     LedgerOracle,
     LedgerRouted,
     LongContext,
+    Messages,
     OneLoRA,
     System,
     WeightDB,
@@ -44,11 +47,15 @@ from weightdb.bench.systems import (
 from weightdb.bench.workloads import WORKLOADS, Workload, make_workload
 from weightdb.index import FactIndex, HashEmbedder, HFEmbedder
 from weightdb.ledger.memory import MemoryLedger
+from weightdb.prompts import render
 from weightdb.serve import Generator
 from weightdb.serve.fake import FakeGenerator
 from weightdb.train import train_shard
 from weightdb.train.fake import fake_train_shard
 from weightdb.types import Fact
+
+if TYPE_CHECKING:
+    from weightdb.serve.worker import BaseModel
 
 SYSTEMS = ("weightdb", "ledger-oracle", "ledger-routed", "rag", "one-lora", "long-context")
 LOADERS = {"tofu": load_tofu, "popqa": load_popqa, "mquake": load_mquake}
@@ -106,22 +113,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         kinds = Counter(type(op).__name__ for op in w.ops)
         print(f"workload {w.spec.name}: load {len(w.load)} facts, then {dict(kinds)}")
 
-    generator = None
-    if args.generator == "base":
-        from weightdb.bench.base_model import BaseModelGenerator
-
-        generator = BaseModelGenerator(args.model)
-    device = "cpu" if generator is None else str(generator.device)
-    embedder = HFEmbedder(device=device) if args.embedder == "bge-small" else HashEmbedder()
-
     root = out / "shards"
+    if args.generator == "base":
+        from weightdb.serve.worker import LoraGenerator
+
+        worker = LoraGenerator(root=root, cache_size=max(8, args.shards))
+        base = worker.base(args.model)
+        train, device, count = train_shard, str(worker.device), partial(count_tokens, base)
+        limit = base.model.config.get_text_config().max_position_embeddings - new_tokens
+    else:
+        worker = None
+        train, device, count, limit = fake_train_shard, "cpu", count_words, 100_000
+    embedder = HFEmbedder(device=device) if args.embedder == "bge-small" else HashEmbedder()
 
     def make(name: str, workload: Workload) -> tuple[System, Grader]:
         ledger = MemoryLedger(
             num_shards=1 if name == "one-lora" else args.shards, active_models=(args.model,), shard_root=root
         )
-        gen: Generator = generator or FakeGenerator(ledger)
-        train = fake_train_shard if generator is None else train_shard
+        gen: Generator = worker or FakeGenerator(ledger)
         tokens = {"max_new_tokens": new_tokens}
         system: System
         match name:
@@ -136,8 +145,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             case "rag":
                 system = RAG(ledger, gen, FactIndex(embedder), k=args.top_k, **tokens)
             case "long-context":
-                count = count_words if generator is None else generator.count_tokens
-                limit = 100_000 if generator is None else generator.max_tokens - new_tokens
                 system = LongContext(ledger, gen, budget=args.budget or limit, count_tokens=count, **tokens)
         return system, Grader(ledger, dataset)
 
@@ -149,6 +156,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_all(systems, workloads, make, out, catch_up=catch_up)
     print(f"wrote {out}")
     return 0
+
+
+def count_tokens(base: BaseModel, messages: Messages) -> int:
+    """How many tokens the inference worker makes of `messages`."""
+    with base.tokenizer_lock:
+        return len(base.tokenizer(render(base.tokenizer, messages), add_special_tokens=False).input_ids)
 
 
 def make_workloads(dataset: Dataset, names: Sequence[str], args: argparse.Namespace) -> list[Workload]:
