@@ -9,6 +9,9 @@ answers with FakeGenerator and trains with the fake trainer, on a CPU. --generat
 loads the model for the baselines that put facts in the prompt. WeightDB and one-lora need
 train_shard and the inference worker, which are not built yet.
 
+The runs of a command keep their shard files in one folder, shards/ in the run folder. Each
+run numbers its versions past the files already there, so a later run may not start at 1.
+
 --catch-up defaults to eager with the fake generator and live with the base model. The fake
 trainer takes no real time, so a live run on it measures only thread timing; eager runs
 repeat exactly for the same seed. A live run, on a CPU or a GPU, measures staleness in real
@@ -111,11 +114,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     device = "cpu" if generator is None else str(generator.device)
     embedder = HFEmbedder(device=device) if args.embedder == "bge-small" else HashEmbedder()
 
+    root = out / "shards"
+
     def make(name: str, workload: Workload) -> tuple[System, Grader]:
-        ledger = MemoryLedger(num_shards=1 if name == "one-lora" else args.shards, active_models=(args.model,))
+        ledger = MemoryLedger(
+            num_shards=1 if name == "one-lora" else args.shards, active_models=(args.model,), shard_root=root
+        )
         gen: Generator = generator or FakeGenerator(ledger)
         train = fake_train_shard if generator is None else train_shard
-        root = out / "shards" / f"{workload.spec.name}-{name}"
         tokens = {"max_new_tokens": new_tokens}
         system: System
         match name:

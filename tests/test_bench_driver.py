@@ -223,6 +223,18 @@ def cli(tofu, monkeypatch, *args):
     return command.main(["--authors", "1,2", "--questions", "own", *args])
 
 
+def test_the_runs_of_a_command_share_a_shard_folder_and_never_a_version(tofu, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    args = ["--ops", "10", "--workloads", "C,A", "--systems", "weightdb,one-lora", "--shards", "1", "--oracle-route"]
+    assert cli(tofu, monkeypatch, *args, "--out", str(out)) == 0
+    versions = []
+    for run in ("C-weightdb", "C-one-lora", "A-weightdb", "A-one-lora"):
+        with (out / f"{run}.csv").open() as f:
+            versions.extend({r["version"] for r in csv.DictReader(f) if r["kind"] == "ask"})
+    assert len(versions) == len(set(versions)) > 4  # no two runs answered from the same one
+    assert [p.name for p in (out / "shards").iterdir()] == ["qwen3-1.7b"]
+
+
 def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tmp_path, monkeypatch):
     out = tmp_path / "run"
     args = ["--ops", "10", "--workloads", "C", "--systems", "weightdb,rag", "--out", str(out)]
