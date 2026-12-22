@@ -34,7 +34,7 @@ from pathlib import Path
 import torch
 
 from weightdb.models import load_base_model, load_model_config
-from weightdb.prompts import render, student_messages
+from weightdb.prompts import render, stop_at_next_turn, student_messages
 from weightdb.serve import ShardRef
 from weightdb.serve.lora import lora_shapes, peft_config
 from weightdb.serve.random_shards import B_STD, write_random_shard
@@ -104,11 +104,12 @@ def reference_tokens(cfg, device, root: Path, refs: list[ShardRef], args) -> tup
     from peft import get_peft_model, set_peft_model_state_dict
 
     tok, model = load_base_model(cfg, device)
+    stopping = stop_at_next_turn(tok)
 
     def answer(m, question):
         text = render(tok, student_messages(question))
         enc = tok(text, return_tensors="pt", add_special_tokens=False).to(device)
-        return tuple(greedy(m, tok, enc, args.new_tokens)[0, enc.input_ids.shape[1] :].tolist())
+        return tuple(greedy(m, tok, enc, args.new_tokens, stopping)[0, enc.input_ids.shape[1] :].tolist())
 
     def timed(m) -> list[float]:
         ms = []
