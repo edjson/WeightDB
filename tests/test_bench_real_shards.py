@@ -5,6 +5,7 @@ answered and how a run ends, never at accuracy."""
 import csv
 import dataclasses
 import json
+import traceback
 
 import pytest
 
@@ -109,6 +110,23 @@ def test_each_retrain_answers_the_questions_after_it_and_no_run_reuses_a_shard_f
                     assert (r["source"], r["version"]) == (source, str(newest)), (w, system, r["op_index"])
     files = {p.name for p in (out / "shards" / tiny_lm.SLUG).iterdir()}
     assert files == {shard_filename(0, v) for v in range(1, newest + 1)}
+
+
+@pytest.mark.parametrize("catch_up", ["eager", "live"])
+def test_a_trained_version_that_does_not_load_fails_the_run_and_says_why(bench, monkeypatch, catch_up):
+    """The run has one update, so version 1 could go on answering and nothing else would fail."""
+
+    def lose_the_retrain(*args, version, **kwargs):
+        result = weightdb.train.train_shard(*args, version=version, **kwargs)
+        if version == 2:
+            result.path.unlink()
+        return result
+
+    monkeypatch.setattr(command, "train_shard", lose_the_retrain)
+    with pytest.raises(RuntimeError) as failed:
+        bench("--workloads", "B", "--systems", "weightdb", "--ops", "20", "--catch-up", catch_up)
+    printed = "".join(traceback.format_exception(failed.value))
+    assert "FileNotFoundError" in printed and shard_filename(0, 2) in printed
 
 
 @pytest.mark.parametrize("over", [0, 1])

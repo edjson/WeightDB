@@ -7,7 +7,8 @@ in a run folder under runs/.
 Each run gets a fresh in-memory ledger loaded with the workload's facts. --generator fake
 answers with FakeGenerator and trains with the fake trainer, on a CPU. --generator base
 answers with one inference worker (weightdb.serve.worker) for every run of the command, and
-trains with the real trainer.
+trains with the real trainer. The worker loads each new version before it goes live, as in the
+API server, and a version that does not load fails the run.
 
 The runs of a command keep their shard files in one folder, shards/ in the run folder. Each
 run numbers its versions past the files already there, so a later run may not start at 1.
@@ -46,16 +47,18 @@ from weightdb.bench.systems import (
 )
 from weightdb.bench.workloads import WORKLOADS, Workload, make_workload
 from weightdb.index import FactIndex, HashEmbedder, HFEmbedder
+from weightdb.ledger import Ledger
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.prompts import render
 from weightdb.serve import Generator
-from weightdb.serve.fake import FakeGenerator
+from weightdb.serve.fake import FakeGenerator, swap_in_ready
 from weightdb.train import train_shard
 from weightdb.train.fake import fake_train_shard
 from weightdb.types import Fact
 
 if TYPE_CHECKING:
-    from weightdb.serve.worker import BaseModel
+    from weightdb.serve.swap import Swap
+    from weightdb.serve.worker import BaseModel, LoraGenerator
 
 SYSTEMS = ("weightdb", "ledger-oracle", "ledger-routed", "rag", "one-lora", "long-context")
 LOADERS = {"tofu": load_tofu, "popqa": load_popqa, "mquake": load_mquake}
@@ -119,11 +122,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         worker = LoraGenerator(root=root, cache_size=max(8, args.shards))
         base = worker.base(args.model)
-        train, device, count = train_shard, str(worker.device), partial(count_tokens, base)
+        train, swap = train_shard, partial(load_and_swap_in, worker)
+        device, count = str(worker.device), partial(count_tokens, base)
         limit = base.model.config.get_text_config().max_position_embeddings - new_tokens
     else:
         worker = None
-        train, device, count, limit = fake_train_shard, "cpu", count_words, 100_000
+        train, swap = fake_train_shard, swap_in_ready
+        device, count, limit = "cpu", count_words, 100_000
     embedder = HFEmbedder(device=device) if args.embedder == "bge-small" else HashEmbedder()
 
     def make(name: str, workload: Workload) -> tuple[System, Grader]:
@@ -135,9 +140,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         system: System
         match name:
             case "weightdb":
-                system = WeightDB(ledger, gen, train=train, root=root, oracle=args.oracle_route, **tokens)
+                system = WeightDB(
+                    ledger, gen, train=train, root=root, swap=swap, oracle=args.oracle_route, **tokens
+                )
             case "one-lora":
-                system = OneLoRA(ledger, gen, train=train, root=root, **tokens)
+                system = OneLoRA(ledger, gen, train=train, root=root, swap=swap, **tokens)
             case "ledger-oracle":
                 system = LedgerOracle(ledger)
             case "ledger-routed":
@@ -156,6 +163,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_all(systems, workloads, make, out, catch_up=catch_up)
     print(f"wrote {out}")
     return 0
+
+
+def load_and_swap_in(worker: LoraGenerator, ledger: Ledger) -> list[Swap]:
+    """One step of the API server's swap watcher: it loads each ready version, then makes it
+    live. The watcher skips a version that does not load and lets the old one go on answering.
+    A run would measure the old one and not say so, so here a skip is a RuntimeError."""
+    from weightdb.serve.swap import SwapWatcher
+
+    watcher = SwapWatcher(ledger, worker)
+    swaps = watcher.step()
+    if watcher.skipped:
+        raise RuntimeError(f"the inference worker cannot load a version just trained: {watcher.skipped}")
+    return swaps
 
 
 def count_tokens(base: BaseModel, messages: Messages) -> int:
