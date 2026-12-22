@@ -28,7 +28,7 @@ from weightdb.bench.workloads import Ask, Delete, Write, apply
 from weightdb.index import FactIndex
 from weightdb.ledger import Ledger
 from weightdb.prompts import student_messages, teacher_messages
-from weightdb.router import route
+from weightdb.router import TopicCheck, route
 from weightdb.serve import Generator, ShardRef
 from weightdb.serve.fake import UNKNOWN, swap_in_ready
 from weightdb.train import TrainShard
@@ -142,7 +142,8 @@ class _Retrains:
 
 
 class WeightDB(_Retrains):
-    """oracle: route each question by its true subject instead of the router."""
+    """oracle: route each question by its true subject instead of the router.
+    topic_check: the router's (see api.read.answer). Unused with oracle."""
 
     def __init__(
         self,
@@ -153,6 +154,7 @@ class WeightDB(_Retrains):
         root: Path,
         swap: Callable[[Ledger], Sequence[object]] = swap_in_ready,
         oracle: bool = False,
+        topic_check: TopicCheck | None = None,
         max_new_tokens: int = 64,
         name: str = "weightdb",
     ) -> None:
@@ -160,6 +162,7 @@ class WeightDB(_Retrains):
             ledger, generator, train=train, root=root, swap=swap, max_new_tokens=max_new_tokens, name=name
         )
         self._oracle = oracle
+        self._topic_check = topic_check
 
     def ask(self, op: Ask) -> Reply:
         a = answer(
@@ -168,6 +171,7 @@ class WeightDB(_Retrains):
             generator=self._generator,
             subject=op.subject if self._oracle else None,
             max_new_tokens=self._max_new_tokens,
+            topic_check=self._topic_check,
         )
         return Reply(a.text, Source(a.source.value), a.asked_at, a.version, f"subject={a.subject}")
 

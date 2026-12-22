@@ -5,6 +5,7 @@ import csv
 import json
 import threading
 
+import numpy as np
 import pytest
 from bench_fixtures import write_tofu
 
@@ -221,6 +222,43 @@ def cli(tofu, monkeypatch, *args):
 
     monkeypatch.setitem(command.LOADERS, "tofu", lambda: tofu)
     return command.main(["--authors", "1,2", "--questions", "own", *args])
+
+
+class NothingAlike(HashEmbedder):
+    """Finds no question close to any relation."""
+
+    def __init__(self, device="cpu"):
+        super().__init__()
+
+    def embed(self, texts, *, query):
+        vectors = np.zeros((len(texts), self.dim), dtype=np.float32)
+        vectors[:, 0 if query else 1] = 1.0
+        return vectors
+
+
+def test_the_command_line_runs_weightdb_with_and_without_the_topic_check(tofu, tmp_path, monkeypatch):
+    monkeypatch.setattr("weightdb.bench.run.HFEmbedder", NothingAlike)
+
+    def sources(name, *flags):
+        out = tmp_path / name
+        args = ["--ops", "20", "--workloads", "C", "--systems", "weightdb", "--embedder", "bge-small"]
+        assert cli(tofu, monkeypatch, *args, *flags, "--out", str(out)) == 0
+        [s] = json.loads((out / "summary.json").read_text())
+        return s["sources"]
+
+    assert sources("by-name")["shard"] > 0
+    assert sources("checked", "--topic-check") == {"base": 20}
+    assert sources("oracle", "--oracle-route") == {"shard": 20}
+
+
+@pytest.mark.parametrize(
+    ("flags", "why"),
+    [([], "--embedder bge-small"), (["--embedder", "bge-small", "--oracle-route"], "not allowed with")],
+)
+def test_the_topic_check_needs_its_own_embedder_and_no_oracle(tofu, tmp_path, monkeypatch, capsys, flags, why):
+    with pytest.raises(SystemExit) as e:
+        cli(tofu, monkeypatch, "--ops", "5", "--topic-check", *flags, "--out", str(tmp_path / "run"))
+    assert e.value.code == 2 and why in capsys.readouterr().err
 
 
 def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tmp_path, monkeypatch):

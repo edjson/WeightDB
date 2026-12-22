@@ -9,6 +9,11 @@ answers with FakeGenerator and trains with the fake trainer, on a CPU. --generat
 loads the model for the baselines that put facts in the prompt. WeightDB and one-lora need
 train_shard and the inference worker, which are not built yet.
 
+WeightDB routes by the subject a question names. --topic-check adds the router's check that the
+question asks for something the subject's facts cover, and --oracle-route puts each question's
+true subject in place of the router. A run is one of the three, so report them from separate
+run folders: summary.json calls each of them weightdb.
+
 --catch-up defaults to eager with the fake generator and live with the base model. The fake
 trainer takes no real time, so a live run on it measures only thread timing; eager runs
 repeat exactly for the same seed. A live run, on a CPU or a GPU, measures staleness in real
@@ -41,6 +46,7 @@ from weightdb.bench.systems import (
 from weightdb.bench.workloads import WORKLOADS, Workload, make_workload
 from weightdb.index import FactIndex, HashEmbedder, HFEmbedder
 from weightdb.ledger.memory import MemoryLedger
+from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator
 from weightdb.serve.fake import FakeGenerator
 from weightdb.train import train_shard
@@ -68,7 +74,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--top-k", type=int, default=4)
     p.add_argument("--budget", type=int, help="long-context prompt budget in tokens (default: what the model fits)")
     p.add_argument("--shards", type=int, default=10, help="WeightDB's shard count")
-    p.add_argument("--oracle-route", action="store_true", help="WeightDB routes by each question's true subject")
+    routing = p.add_mutually_exclusive_group()
+    routing.add_argument("--oracle-route", action="store_true", help="WeightDB routes by each question's true subject")
+    routing.add_argument("--topic-check", action="store_true",
+                         help="WeightDB's router also checks what a question asks (needs --embedder bge-small)")
     p.add_argument("--max-new-tokens", type=int,
                    help="default: what the dataset's answers need (Dataset.answer_tokens)")
     p.add_argument("--catch-up", type=CatchUp, choices=list(CatchUp),
@@ -90,6 +99,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = args.out or Path("runs") / time.strftime("%Y%m%d-%H%M%S")
     if out.exists() and any(out.iterdir()):
         p.error(f"--out {out} already holds files from another run")
+    if args.topic_check and args.embedder != "bge-small":
+        p.error("--topic-check needs --embedder bge-small, the model its cut was picked for")
 
     dataset = LOADERS[args.dataset]()
     if args.max_new_tokens is not None and args.max_new_tokens < 1:
@@ -120,7 +131,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         system: System
         match name:
             case "weightdb":
-                system = WeightDB(ledger, gen, train=train, root=root, oracle=args.oracle_route, **tokens)
+                check = TopicCheck(embedder, BGE_SMALL_CUT) if args.topic_check else None
+                system = WeightDB(
+                    ledger, gen, train=train, root=root, oracle=args.oracle_route, topic_check=check, **tokens
+                )
             case "one-lora":
                 system = OneLoRA(ledger, gen, train=train, root=root, **tokens)
             case "ledger-oracle":
