@@ -274,6 +274,9 @@ def run_all(
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise FileExistsError(f"{out} already holds files from another run")
+    # Only one process can create the file, so of two commands that both found `out` empty, one stops here.
+    with (out / "summary.json").open("x", encoding="utf-8") as f:
+        f.write("[]\n")
     summaries = []
     for workload in sorted(workloads, key=lambda w: ORDER.index(w.spec.name)):
         for name in systems:

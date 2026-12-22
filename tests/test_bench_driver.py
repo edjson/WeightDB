@@ -262,6 +262,21 @@ def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tm
         run_all(["rag"], [workload(tofu, "C", 10)], lambda name, w: (None, None), out)
 
 
+def test_of_two_commands_given_one_empty_folder_only_the_first_goes_on(tofu, tmp_path):
+    out, w = tmp_path / "run", workload(tofu, "C", 5)
+
+    def oracle(name, w):
+        system = build(name, tmp_path)
+        return system, Grader(system.ledger, tofu)
+
+    def start_another_command(name, w):  # before the first has a result to write
+        with pytest.raises(FileExistsError):
+            run_all([name], [w], oracle, out)
+        return oracle(name, w)
+
+    assert len(run_all(["ledger-oracle"], [w], start_another_command, out)) == 1
+
+
 def test_a_run_asks_for_as_many_new_tokens_as_the_dataset_needs(tofu, tmp_path, monkeypatch, capsys):
     args = ["--ops", "5", "--workloads", "C", "--systems", "rag", "--out"]
     assert cli(tofu, monkeypatch, *args, str(tmp_path / "default")) == 0
