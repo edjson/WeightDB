@@ -29,7 +29,8 @@ CONFIG = dataclasses.replace(
     tiny_lm.CONFIG,
     train=TrainSettings(
         method="sft", examples_per_fact=2, replay_per_fact=1, epochs=1, min_steps=0, lr=1e-2,
-        batch_size=8, warmup_ratio=0.0, max_grad_norm=1.0, teacher_max_new_tokens=8, teacher_batch_size=8,
+        batch_size=8, warmup_ratio=0.0, max_grad_norm=1.0, recompute_every=0,
+        teacher_max_new_tokens=8, teacher_batch_size=8,
         anchor_weight=0.0, anchor_batch_size=2, anchor_answer_tokens=4,
     ),
 )

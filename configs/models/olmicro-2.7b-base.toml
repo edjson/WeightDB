@@ -25,6 +25,10 @@ lr = 1e-3
 batch_size = 16
 warmup_ratio = 0.1
 max_grad_norm = 1.0
+# Keeping every activation, a training job peaks at 38 GiB, too much for a 40 GB card that also
+# holds the server's copy of the model. With every third layer worked out again the two take
+# 33 GiB together, and a step takes 18% longer.
+recompute_every = 3
 teacher_max_new_tokens = 96
 teacher_batch_size = 32
 anchor_weight = 1.0

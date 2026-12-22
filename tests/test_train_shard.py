@@ -23,8 +23,8 @@ from weightdb.types import Fact, JobKind
 
 SETTINGS = TrainSettings(
     method="sft", examples_per_fact=3, replay_per_fact=1, epochs=2, min_steps=0, lr=1e-2,
-    batch_size=4,
-    warmup_ratio=0.1, max_grad_norm=1.0, teacher_max_new_tokens=8, teacher_batch_size=2,
+    batch_size=4, warmup_ratio=0.1, max_grad_norm=1.0, recompute_every=0,
+    teacher_max_new_tokens=8, teacher_batch_size=2,
     anchor_weight=0.0, anchor_batch_size=2, anchor_answer_tokens=4,
 )
 FACTS = [
@@ -178,6 +178,25 @@ def test_a_job_from_a_starting_version_is_not_held_to_min_steps(tmp_path):
     v1 = train(t, root=tmp_path, version=1)
     v2 = train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=v1.path)
     assert v2.steps == 2  # 3 new examples and 3 replayed
+
+
+def test_recomputed_activations_take_less_memory_and_give_the_same_shard(tmp_path):
+    kept = {}
+    shards = {}
+    for every in (0, 1):
+        t = make(anchor_weight=1.0, recompute_every=every)
+        t.prepare(tiny_lm.SLUG)
+        seen = kept[every] = {}
+
+        def keep(tensor):
+            storage = tensor.untyped_storage()
+            seen[storage.data_ptr()] = storage.nbytes()
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(keep, lambda tensor: tensor):
+            shards[every], _ = load_shard(train(t, root=tmp_path / str(every)).path)
+    assert sum(kept[1].values()) < sum(kept[0].values()) / 2
+    assert all(torch.equal(shards[0][k], shards[1][k]) for k in shards[0])
 
 
 def test_the_same_seed_gives_the_same_shard_and_another_seed_another(sft, tmp_path):

@@ -52,6 +52,9 @@ class TrainSettings:
     """Share of the steps over which the learning rate rises to `lr`; it then falls to zero
     along a cosine."""
     max_grad_norm: float
+    recompute_every: int
+    """Every n-th layer works its activations out again in the backward pass instead of keeping
+    them. 1 takes the least memory and the most time, 0 keeps them all. The shard is the same."""
     teacher_max_new_tokens: int
     """Distillation: the longest answer the teacher may write."""
     teacher_batch_size: int
@@ -73,8 +76,9 @@ class TrainSettings:
         ):
             if getattr(self, name) < 1:
                 raise ValueError(f"train {name} must be at least 1, got {getattr(self, name)}")
-        if self.replay_per_fact < 0 or self.min_steps < 0 or self.anchor_weight < 0:
-            raise ValueError("train replay_per_fact, min_steps and anchor_weight must be at least 0")
+        for name in ("replay_per_fact", "min_steps", "recompute_every", "anchor_weight"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"train {name} must be at least 0, got {getattr(self, name)}")
         if self.lr <= 0 or self.max_grad_norm <= 0 or not 0 <= self.warmup_ratio < 1:
             raise ValueError("train needs lr > 0, max_grad_norm > 0 and 0 <= warmup_ratio < 1")
 

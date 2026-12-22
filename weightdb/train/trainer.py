@@ -282,6 +282,9 @@ class Trainer:
 
     def _open(self, slug: str) -> Base:
         config, model, tokenizer = self._load_base(slug, self.device)
+        if config.train is not None and config.train.recompute_every:
+            # In training mode only, so the base model's own answers are generated as before.
+            model.activation_checkpointing_enable(every_n_layers=config.train.recompute_every)
         return wrap(config, model, tokenizer)
 
     def _reset(self, base: Base, init_from: Path | None, seed: int) -> set[int]:
