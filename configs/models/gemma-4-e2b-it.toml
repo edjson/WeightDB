@@ -22,6 +22,7 @@ method = "sft"
 examples_per_fact = 4
 replay_per_fact = 2
 epochs = 3
+min_steps = 120
 lr = 1e-3
 batch_size = 16
 warmup_ratio = 0.1

@@ -28,6 +28,11 @@ shard that learned 180 TOFU facts took 14 points off the base model's MMLU accur
 twins a shard learns its questions' shape as well as its subjects: it answers the same question
 about anyone with one of its own objects.
 
+A fresh adapter needs a number of steps, not a number of passes. At 3 passes, Qwen3-1.7B shards
+of 10, 40 and 180 TOFU facts took 9, 30 and 135 steps and answered 35%, 60% and 98% of held-out
+questions. So a job that starts from a fresh LoRA makes more passes over its examples until it
+has taken min_steps steps.
+
 A warm start spends its steps on the facts the starting version does not hold: those get
 examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
 lists the ids of the facts it was trained on (trained_fact_ids), so the next warm start can
@@ -44,7 +49,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -235,6 +240,9 @@ class Trainer:
                 torch.cuda.reset_peak_memory_stats(base.device)
             held = self._reset(base, init_from, seed)
             items = self._items(base, settings, facts, held, seed, beat)
+            if items and init_from is None:
+                per_epoch = math.ceil(len(items) / settings.batch_size)
+                settings = replace(settings, epochs=max(settings.epochs, math.ceil(settings.min_steps / per_epoch)))
             anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
             steps, tokens, loss = self._fit(base, settings, items, anchors, seed, beat)
             beat()

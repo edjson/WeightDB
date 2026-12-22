@@ -22,7 +22,8 @@ from weightdb.train.trainer import Trainer, trained_fact_ids
 from weightdb.types import Fact, JobKind
 
 SETTINGS = TrainSettings(
-    method="sft", examples_per_fact=3, replay_per_fact=1, epochs=2, lr=1e-2, batch_size=4,
+    method="sft", examples_per_fact=3, replay_per_fact=1, epochs=2, min_steps=0, lr=1e-2,
+    batch_size=4,
     warmup_ratio=0.1, max_grad_norm=1.0, teacher_max_new_tokens=8, teacher_batch_size=2,
     anchor_weight=0.0, anchor_batch_size=2, anchor_answer_tokens=4,
 )
@@ -162,6 +163,21 @@ def test_training_lowers_the_loss_on_its_own_examples(tmp_path):
     one = train(make(epochs=1), root=tmp_path, version=1)
     many = train(make(epochs=12), root=tmp_path, version=2)
     assert many.final_loss < one.final_loss
+
+
+def test_a_job_from_a_fresh_adapter_makes_whole_passes_until_it_has_taken_min_steps(tmp_path):
+    t = make(epochs=1, min_steps=10)  # 3 questions a fact, in batches of 4
+    v1 = train(t, root=tmp_path, version=1)
+    assert v1.steps == 12  # 9 examples: 3 steps a pass
+    assert train(t, FACTS[:1], root=tmp_path, version=2).steps == 10  # 1 step a pass
+    assert train(make(epochs=2, min_steps=1), root=tmp_path, version=3).steps == 6
+
+
+def test_a_job_from_a_starting_version_is_not_held_to_min_steps(tmp_path):
+    t = make(epochs=1, min_steps=10)
+    v1 = train(t, root=tmp_path, version=1)
+    v2 = train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=v1.path)
+    assert v2.steps == 2  # 3 new examples and 3 replayed
 
 
 def test_the_same_seed_gives_the_same_shard_and_another_seed_another(sft, tmp_path):
