@@ -17,6 +17,7 @@ every system the same way and grades every answer against the system's ledger.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -136,9 +137,12 @@ class _Retrains:
         return waiting + ready
 
     def step(self) -> bool:
-        trained = run_once(self.ledger, self._worker_id, train=self._train, root=self._root) is not None
+        # A lease lets another worker take over a dead one's job. This ledger has one worker, in
+        # this process, so its lease never runs out. If it did, because a step stalled or the bench
+        # was suspended, the job would be dropped and the old version would go on answering.
+        result = run_once(self.ledger, self._worker_id, train=self._train, root=self._root, lease_s=math.inf)
         swapped = bool(self._swap(self.ledger))
-        return trained or swapped
+        return result is not None or swapped
 
 
 class WeightDB(_Retrains):

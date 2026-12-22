@@ -41,3 +41,16 @@ def test_an_id_goes_in_once():
         index.add([a])
     assert len(index) == 1
     assert FactIndex(HashEmbedder()).search("anything", k=3) == []
+
+
+def test_a_search_leaves_torch_the_threads_it_had():
+    torch = pytest.importorskip("torch")
+    before = torch.get_num_threads()
+    torch.set_num_threads(2)
+    try:
+        index = FactIndex(HashEmbedder())
+        index.add([MemoryLedger(num_shards=2).insert_fact("Paris", "capital of", "France")])
+        index.search("Paris", k=1)
+        assert torch.get_num_threads() == 2
+    finally:
+        torch.set_num_threads(before)
