@@ -4,6 +4,7 @@ trainer and a hashed-word embedder, on a tiny TOFU workload."""
 import csv
 import json
 import threading
+import time
 
 import pytest
 from bench_fixtures import write_tofu
@@ -42,15 +43,15 @@ def workload(tofu, name="B", num_ops=120):
     )
 
 
-def build(name, tmp_path, *, num_shards=4, budget=100_000):
-    ledger = MemoryLedger(num_shards=1 if name == "one-lora" else num_shards)
+def build(name, tmp_path, *, num_shards=4, budget=100_000, train=fake_train_shard, clock=time.time):
+    ledger = MemoryLedger(num_shards=1 if name == "one-lora" else num_shards, clock=clock)
     gen = FakeGenerator(ledger)
     root = tmp_path / name
     match name:
         case "weightdb":
-            return WeightDB(ledger, gen, train=fake_train_shard, root=root, oracle=True)
+            return WeightDB(ledger, gen, train=train, root=root, oracle=True)
         case "one-lora":
-            return OneLoRA(ledger, gen, train=fake_train_shard, root=root)
+            return OneLoRA(ledger, gen, train=train, root=root)
         case "ledger-oracle":
             return LedgerOracle(ledger)
         case "ledger-routed":
@@ -73,6 +74,20 @@ def test_a_system_that_keeps_up_with_every_write_answers_every_ask_correctly(tof
     system = build(name, tmp_path)
     result = run(w, system, Grader(system.ledger, tofu), catch_up=CatchUp.EAGER)
     assert len(result.rows) == len(w.ops)
+    assert verdicts(result) == {"correct"}
+    assert all(r.pending == 0 for r in result.rows if r.kind == "ask")
+
+
+@pytest.mark.parametrize("name", ["weightdb", "one-lora"])
+def test_a_job_that_stalls_for_an_hour_still_goes_live(tofu, tmp_path, clock, name):
+    """As in a bench that was suspended. There is no other worker to take the job over."""
+
+    def stall(*args, **kwargs):
+        clock.advance(3600)
+        return fake_train_shard(*args, **kwargs)
+
+    system = build(name, tmp_path, train=stall, clock=clock)
+    result = run(workload(tofu), system, Grader(system.ledger, tofu), catch_up=CatchUp.EAGER)
     assert verdicts(result) == {"correct"}
     assert all(r.pending == 0 for r in result.rows if r.kind == "ask")
 
