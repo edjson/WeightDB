@@ -149,10 +149,12 @@ class Run:
         self.grader = Grader(self.ledger, self.dataset)
 
     def start(self, name: str, cmd: list[str]) -> None:
-        log = open(self.work / f"{name}.log", "w")
-        self.procs[name] = subprocess.Popen(
-            [sys.executable, "-m", *cmd], cwd=REPO, stdout=log, stderr=subprocess.STDOUT
-        )
+        # Closed here. If Python closed it on the way out of this method, a SIGTERM that came just
+        # then would be lost: errors in that close are dropped, the handler's SystemExit with them.
+        with open(self.work / f"{name}.log", "w") as log:
+            self.procs[name] = subprocess.Popen(
+                [sys.executable, "-m", *cmd], cwd=REPO, stdout=log, stderr=subprocess.STDOUT
+            )
         self.event(f"started {name} (pid {self.procs[name].pid})")
 
     def start_server(self, timeout: float) -> bool:
