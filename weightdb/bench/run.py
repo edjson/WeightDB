@@ -13,10 +13,11 @@ API server, and a version that does not load fails the run.
 The runs of a command keep their shard files in one folder, shards/ in the run folder. Each
 run numbers its versions past the files already there, so a later run may not start at 1.
 
-WeightDB routes by the subject a question names. --topic-check adds the router's check that the
-question asks for something the subject's facts cover, and --oracle-route puts each question's
-true subject in place of the router. A run is one of the three, so report them from separate
-run folders: summary.json calls each of them weightdb.
+WeightDB and ledger-routed route by the subject a question names. --topic-check adds the router's
+check that the question asks for something the subject's facts cover, to both of them, so that
+neither has the better router. --oracle-route puts each question's true subject in place of
+WeightDB's router. A run is one of the three, so report them from separate run folders:
+summary.json calls each of them weightdb.
 
 --catch-up defaults to eager with the fake generator and live with the base model. The fake
 trainer takes no real time, so a live run on it measures only thread timing; eager runs
@@ -90,7 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     routing = p.add_mutually_exclusive_group()
     routing.add_argument("--oracle-route", action="store_true", help="WeightDB routes by each question's true subject")
     routing.add_argument("--topic-check", action="store_true",
-                         help="WeightDB's router also checks what a question asks (needs --embedder bge-small)")
+                         help="the router of WeightDB and ledger-routed also checks what a question asks "
+                              "(needs --embedder bge-small)")
     p.add_argument("--max-new-tokens", type=int,
                    help="default: what the dataset's answers need (Dataset.answer_tokens)")
     p.add_argument("--catch-up", type=CatchUp, choices=list(CatchUp),
@@ -151,10 +153,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         gen: Generator = worker or FakeGenerator(ledger)
         tokens = {"max_new_tokens": new_tokens}
+        check = TopicCheck(embedder, BGE_SMALL_CUT) if args.topic_check else None
         system: System
         match name:
             case "weightdb":
-                check = TopicCheck(embedder, BGE_SMALL_CUT) if args.topic_check else None
                 system = WeightDB(
                     ledger, gen, train=train, root=root, swap=swap, oracle=args.oracle_route,
                     topic_check=check, **tokens,
@@ -164,7 +166,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             case "ledger-oracle":
                 system = LedgerOracle(ledger)
             case "ledger-routed":
-                system = LedgerRouted(ledger, gen, **tokens)
+                system = LedgerRouted(ledger, gen, topic_check=check, **tokens)
             case "rag":
                 system = RAG(ledger, gen, FactIndex(embedder), k=args.top_k, **tokens)
             case "long-context":

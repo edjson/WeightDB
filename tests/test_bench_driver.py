@@ -246,19 +246,19 @@ class NothingAlike(HashEmbedder):
         return vectors
 
 
-def test_the_command_line_runs_weightdb_with_and_without_the_topic_check(tofu, tmp_path, monkeypatch):
+def test_the_topic_check_goes_to_both_systems_that_route(tofu, tmp_path, monkeypatch):
     monkeypatch.setattr("weightdb.bench.run.HFEmbedder", NothingAlike)
 
     def sources(name, *flags):
         out = tmp_path / name
-        args = ["--ops", "20", "--workloads", "C", "--systems", "weightdb", "--embedder", "bge-small"]
+        args = ["--ops", "20", "--workloads", "C", "--systems", "weightdb,ledger-routed", "--embedder", "bge-small"]
         assert cli(tofu, monkeypatch, *args, *flags, "--out", str(out)) == 0
-        [s] = json.loads((out / "summary.json").read_text())
-        return s["sources"]
+        return {s["system"]: s["sources"] for s in json.loads((out / "summary.json").read_text())}
 
-    assert sources("by-name")["shard"] > 0
-    assert sources("checked", "--topic-check") == {"base": 20}
-    assert sources("oracle", "--oracle-route") == {"shard": 20}
+    by_name = sources("by-name")
+    assert by_name["weightdb"]["shard"] == by_name["ledger-routed"]["prompt"] > 0
+    assert sources("checked", "--topic-check") == {"weightdb": {"base": 20}, "ledger-routed": {"base": 20}}
+    assert sources("oracle", "--oracle-route") == {"weightdb": {"shard": 20}, "ledger-routed": by_name["ledger-routed"]}
 
 
 @pytest.mark.parametrize(

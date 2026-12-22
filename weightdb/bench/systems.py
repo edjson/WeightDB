@@ -247,16 +247,24 @@ class _AsksBaseModel(_NoBackgroundWork):
 
 
 class LedgerRouted(_AsksBaseModel):
-    """A question that names no known subject goes to the base model alone."""
+    """A question that names no known subject goes to the base model alone. So does one that
+    topic_check, the router's, finds to ask for nothing its subject's live facts cover."""
 
     def __init__(
-        self, ledger: Ledger, generator: Generator, *, max_new_tokens: int = 64, name: str = "ledger-routed"
+        self,
+        ledger: Ledger,
+        generator: Generator,
+        *,
+        topic_check: TopicCheck | None = None,
+        max_new_tokens: int = 64,
+        name: str = "ledger-routed",
     ) -> None:
         super().__init__(ledger, generator, max_new_tokens=max_new_tokens, name=name)
+        self._topic_check = topic_check
 
     def ask(self, op: Ask) -> Reply:
         asked_at = self.ledger.now()
-        routed = route(op.question, self.ledger, as_of=asked_at)
+        routed = route(op.question, self.ledger, as_of=asked_at, topic_check=self._topic_check)
         if routed is None:
             return self._generate(student_messages(op.question), Source.BASE, asked_at, "subject=None")
         facts = self.ledger.facts_as_of(asked_at, subject=routed.subject)
