@@ -16,13 +16,15 @@ dropout = 0.0
 # Only 15 of the 35 layers have k_proj and v_proj; the rest reuse an earlier layer's keys and values.
 target_modules = 'model\.language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\.(gate|up|down)_proj)'
 
-# Copied from qwen3-1.7b.toml, where these were measured. Not tuned for this model.
+# Tuned on Qwen3-1.7B (qwen3-1.7b.toml), except min_steps. This model needs more steps: with 135 a
+# TOFU shard answered 93% of held-out questions, with 180 or more eight other shards average 99%.
+# It loses more general knowledge than the other models, 6.9 points on PopQA shards, 4.3 on TOFU.
 [train]
-method = "sft"
+method = "distill"
 examples_per_fact = 4
 replay_per_fact = 2
 epochs = 3
-min_steps = 120
+min_steps = 180
 lr = 1e-3
 batch_size = 16
 warmup_ratio = 0.1
