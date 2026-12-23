@@ -79,8 +79,11 @@ def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     assert [n for n in elsewhere if re.fullmatch(targets, n)] == []
 
 
-@pytest.mark.parametrize("line", ["epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', 'method = 1'])
-def test_a_train_value_of_the_wrong_type_is_refused(tmp_path, line):
+@pytest.mark.parametrize("line", [
+    "epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', "method = 1",
+    "replay_per_fact = -1", "min_steps = -1", "recompute_every = -1", "anchor_weight = -0.5",
+])
+def test_a_train_value_of_the_wrong_type_or_below_zero_is_refused(tmp_path, line):
     name = line.split(" = ")[0]
     table = "\n".join(line if row.startswith(f"{name} =") else row for row in TRAIN.splitlines())
     (tmp_path / "m.toml").write_text(BASE + table)
