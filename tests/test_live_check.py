@@ -1,5 +1,5 @@
 """The live check run as real processes with the fake trainer, once as the system is and once against
-each of four broken ones."""
+each of five broken ones."""
 
 import json
 import subprocess
@@ -23,6 +23,21 @@ def train(model, shard, facts, mode, *, init_from=None, **kw):
     if init_from is not None:
         held = set(fake.trained_fact_ids(init_from))
         facts = [f for f in facts if f.id in held]
+    return _train(model, shard, facts, mode, init_from=init_from, **kw)
+
+fake.fake_train_shard = train
+"""
+
+# Makes a warm job train the new facts alone, as one that replays none of the others would.
+FORGETS_THE_OTHERS = """
+import weightdb.train.fake as fake
+
+_train = fake.fake_train_shard
+
+def train(model, shard, facts, mode, *, init_from=None, **kw):
+    if init_from is not None:
+        held = set(fake.trained_fact_ids(init_from))
+        facts = [f for f in facts if f.id not in held]
     return _train(model, shard, facts, mode, init_from=init_from, **kw)
 
 fake.fake_train_shard = train
@@ -100,13 +115,18 @@ def test_a_database_answers_while_a_fact_is_inserted_one_updated_and_one_deleted
         "insert: once live, the shard states it every time",
         "update: once live, the shard gives the new value every time",
     ]),
+    (FORGETS_THE_OTHERS, [], [
+        "insert: it still answers at least 100% of the shard's other facts right",
+        "update: until then every answer gave the old value",
+        "update: it still answers at least 100% of the shard's other facts right",
+    ]),
     (KEEPS_THE_DELETED_FACT, [], [
         "delete: no answer asked after it states the value",
         "delete: asked straight, in its own words and reworded, the rebuilt shard never states it",
         "proof: every tensor of the rebuilt shard is the same, bit for bit",
     ]),
     (STALLS_DURING_A_DELETE, ["--longest-s", "1"], ["throughout: never 1 s without an answer"]),
-], ids=["ignores the quarantine", "loses the write", "keeps the deleted fact", "stalls"])
+], ids=["ignores the quarantine", "loses the write", "forgets the others", "keeps the deleted fact", "stalls"])
 def test_the_check_fails_on_a_system_that(tmp_path, hook, extra, caught):
     code, report, failed = run_check(tmp_path, *extra, env=write_hook(tmp_path, hook))
     assert code == 1 and not report["ok"]

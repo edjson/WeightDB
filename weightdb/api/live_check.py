@@ -1,25 +1,25 @@
 """The live system end to end: a fact is inserted, one is updated and one is deleted through the HTTP
 API while two clients ask without a pause, and then the delete is proven.
 
-It runs the API server with its swap watcher and one trainer worker, which works from the first write
-to the last, as real processes on one SQLite ledger. The clients leave it to the router to find the
+It runs the API server with its swap watcher and one trainer worker, which works from the load to the
+last write, as real processes on one SQLite ledger. The clients leave it to the router to find the
 subject of a question. One, the reader, asks about facts no write touches and about general knowledge.
 The other, the probe, asks about the fact being written.
 
 (a) An empty database. Every answer comes from the base model alone.
 (b) A load: every fact but one of a few subjects that share a shard, and one subject in another shard
-    as a control. The shards answer them.
+    as a control. The trainer starts once they are all in. The shards answer them.
 (c) An insert of the fact left out. No answer stated it before. Once a version trained on it is live,
-    every answer does.
-(d) An update. Once a version trained on it is live, every answer gives the new value.
+    every answer does, and the shard still answers its other facts.
+(d) An update. Every answer gives the old value until a version trained on the new one is live, and
+    the new value from then on. The shard still answers its other facts.
 (e) A delete. No answer asked after it states the value. Until a rebuilt version is live every answer
     about the shard comes from the fallback, which still knows the shard's other facts. Asked straight,
     in the fact's own words and in held-out rewordings, the rebuilt shard does not state the value.
 (f) The proof. A second ledger that never held the deleted fact takes the same writes, with a fact about
     nobody, in another shard, in its place so that every other fact gets the same id. A worker trains
-    its shard.
-    Every tensor must equal the rebuilt shard's bit for bit, and the version live before the delete
-    must not, or the comparison could not tell.
+    its shard. Every tensor must equal the rebuilt shard's bit for bit, and the version live before
+    the delete must not, or the comparison could not tell.
 
 From (a) to (e) no request fails, answers keep coming back, general questions get the same answer every
 time from the base model alone, and the control shard never uses the fallback.
@@ -221,11 +221,18 @@ class LiveCheck:
     def all_right_from_the_shard(self, answers: Sequence[Asked]) -> bool:
         return bool(answers) and all(a.right and a.source is AnswerSource.SHARD for a in answers)
 
+    def ask_the_others(self, kind: str) -> None:
+        """The facts of `asked`, once the version trained after a write is live: none of them is the
+        fact written, so the retrain should have left them alone."""
+        right, floor = sum(self.ask(Question.about(f)).right for f in self.asked), self.args.min_shard_accuracy
+        self.run.event(f"{kind}: the new version answered {right} of {len(self.asked)} other facts right")
+        self.run.check(f"{kind}: it still answers at least {floor:.0%} of the shard's other facts right",
+                       right >= floor * len(self.asked))
+
     # The steps.
 
     def start(self) -> None:
         self.need("empty: the server came up", self.run.start_server(self.args.timeout_s))
-        self.run.start_worker("trainer")
         self.reader.start()
         self.probe.start()
         self.wait("each client's first round",
@@ -237,6 +244,7 @@ class LiveCheck:
     def load(self) -> None:
         begun = self.run.ledger.now()
         self.facts, self.others = ([self.insert_fact(f) for f in fs] for fs in (self.to_load, self.control))
+        self.run.start_worker("trainer")  # only now, so each shard's first version holds all its facts
         shards = (self.shard, self.control_shard)
 
         def trained() -> bool:
@@ -248,6 +256,7 @@ class LiveCheck:
         self.run.event(f"loaded {len(self.facts)} facts and {len(self.others)} control facts, "
                        f"live after {self.loaded_at - begun:.1f} s")
         named = {(f.subject, f.relation) for f in [*self.to_load, *self.control] if f.names_subject}
+        # The shard's facts to ask about: as they are now, without the one being written.
         self.asked, control = (spread([f for f in fs if (f.subject, f.relation) in named], self.args.ask_limit)
                                for fs in (self.facts, self.others))
         answers = [self.ask(Question.about(f)) for f in [*self.asked, *control]]
@@ -274,26 +283,34 @@ class LiveCheck:
         self.run.check("insert: no answer stated the value before", bool(before) and Verdict.CORRECT not in stated)
         self.run.check("insert: once live, the shard states it every time",
                        self.all_right_from_the_shard(self.probe.about(fact, after=version.live_at)))
+        self.ask_the_others("insert")
+        self.asked.append(fact)
 
     def update(self) -> None:
         old = self.to_update
+        self.asked.remove(old)
         self.probe_on(old)
         value = self.new_values[old.subject, old.relation][0]
         self.updated = fact = Fact(**self.run.api.call("PUT", f"/facts/{old.id}", {"object": value}))
         version = self.live_version("update", fact, fact.created_at, JobKind.WARM)
         self.writes["update"]["old_value"] = old.object
+        waiting = self.probe.about(fact, after=fact.created_at, before=version.live_at)
+        self.run.check("update: until then every answer gave the old value",
+                       bool(waiting) and all(a.verdict is Verdict.STALE for a in waiting))
         self.run.check("update: once live, the shard gives the new value every time",
                        self.all_right_from_the_shard(self.probe.about(fact, after=version.live_at)))
+        self.ask_the_others("update")
+        self.asked.append(fact)
 
     def delete(self) -> None:
         fact, floor = self.to_delete, self.args.min_fallback_accuracy
+        self.asked.remove(fact)
         self.probe_on(fact)
         self.run.check("delete: the shard stated the value before",
                        self.all_right_from_the_shard(self.probe.about(fact)))
         at = Fact(**self.run.api.call("DELETE", f"/facts/{fact.id}")).deleted_at
         assert at is not None
-        kept = [f for f in self.asked if f not in (self.to_update, fact)]
-        during = [self.ask(Question.about(f)) for f in kept[:6]]
+        during = [self.ask(Question.about(f)) for f in self.asked[:6]]
         self.rebuilt = version = self.live_version("delete", fact, at, JobKind.COLD)
         assert version.live_at is not None
         after = self.probe.about(fact, after=at)
@@ -309,11 +326,7 @@ class LiveCheck:
         self.run.check(f"delete: at least {floor:.0%} of them about the shard's other facts are right",
                        bool(others) and sum(a.right for a in others) >= floor * len(others))
 
-        kept = [*kept, self.inserted, self.updated]
-        again = [self.ask(Question.about(f)) for f in kept]
-        self.run.event(f"the rebuilt shard answered {sum(a.right for a in again)} of {len(again)} other facts right")
-        self.run.check(f"delete: the rebuilt shard answers at least {self.args.min_shard_accuracy:.0%} of the others",
-                       sum(a.right for a in again) >= self.args.min_shard_accuracy * len(again))
+        self.ask_the_others("delete")
         straight = [self.ask(Question.about(fact, text), subject=fact.subject)
                     for text in [fact.relation, *questions(fact, split="eval")]]
         self.report["asked_straight"] = [a.row() for a in straight]
