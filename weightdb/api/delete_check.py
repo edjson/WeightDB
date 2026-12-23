@@ -112,7 +112,8 @@ class Api:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
 
-    def ask(self, question: str, subject: str, max_new_tokens: int) -> dict:
+    def ask(self, question: str, subject: str | None, max_new_tokens: int) -> dict:
+        """subject: None leaves it to the router to find."""
         body = {"question": question, "subject": subject, "max_new_tokens": max_new_tokens}
         return self.call("POST", "/ask", body)
 
@@ -133,12 +134,14 @@ class Run:
     fake_seconds: float
     lease_s: float
     max_new_tokens: int
+    server_options: tuple[str, ...] = ()
     t0: float = field(default_factory=time.time)
     timeline: list[dict] = field(default_factory=list)
     checks: dict[str, bool] = field(default_factory=dict)
     procs: dict[str, subprocess.Popen] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        self.work = self.work.resolve()  # the processes run in REPO
         self.db = self.work / "ledger.sqlite"
         self.root = self.work / "shards"
         self.port = free_port()
@@ -159,7 +162,7 @@ class Run:
         self.start("server", [
             "weightdb.api.server", "--db", str(self.db), "--shards-root", str(self.root),
             "--generator", "fake" if self.trainer == "fake" else "lora", "--no-ui",
-            "--port", str(self.port),
+            "--port", str(self.port), *self.server_options,
         ])
 
         def up() -> bool:
