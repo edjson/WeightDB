@@ -105,16 +105,83 @@ def test_a_trained_system_that_never_retrains_answers_stale_after_updates(tofu, 
 
 
 @pytest.mark.parametrize("name", ["weightdb", "one-lora"])
-def test_live_retraining_answers_only_live_or_replaced_values_and_catches_up(tofu, tmp_path, name):
+def test_live_retraining_answers_only_live_or_replaced_values(tofu, tmp_path, name):
     system = build(name, tmp_path)
     result = run(workload(tofu, "A", 200), system, Grader(system.ledger, tofu), catch_up=CatchUp.LIVE)
     assert verdicts(result) <= {"correct", "stale"}
     assert "correct" in verdicts(result)
-    deadline = 200
-    while system.pending() and deadline:  # the thread stopped with the run; finish by hand
-        system.step()
-        deadline -= 1
-    assert system.pending() == 0
+
+
+def takes(seconds, clock):
+    """The fake trainer, taking `seconds` on the test's clock."""
+
+    def train(*args, **kwargs):
+        clock.advance(seconds)
+        return fake_train_shard(*args, **kwargs)
+
+    return train
+
+
+@pytest.mark.parametrize("name", ["weightdb", "one-lora"])
+def test_a_write_costs_the_retrain_it_waits_for(tofu, tmp_path, clock, name):
+    system = build(name, tmp_path, train=takes(30, clock), clock=clock)
+    result = run(workload(tofu), system, Grader(system.ledger, tofu), catch_up=CatchUp.EAGER)
+    writes = [r for r in result.rows if r.kind != "ask"]
+    assert writes and [r.visible_s for r in writes] == pytest.approx([30] * len(writes), abs=0.01)
+    assert {r.visible_s for r in result.rows if r.kind == "ask"} == {None}
+
+    s = summarize(result)  # the retrains of the load are not the writes' cost
+    assert (s["retrains"], s["writes_never_visible"]) == (len(writes), 0)
+    assert s["retrain_s"] == pytest.approx(30 * len(writes), abs=0.1)
+    assert s["write_visible_s"]["p50"] == s["write_visible_s"]["max"] == pytest.approx(30, abs=0.01)
+
+
+def test_a_write_made_during_a_retrain_waits_for_the_next_one(tofu, tmp_path, clock):
+    fact, value = next((f, f.new_objects[0]) for f in tofu.facts if f.new_objects)
+    first, second = Update(fact.subject, fact.relation, value), Update(fact.subject, fact.relation, fact.object)
+    written, busy = [], []
+
+    def train(*args, **kwargs):
+        clock.advance(30)
+        if busy:
+            written.append(system.write(busy.pop()).created_at)
+        return fake_train_shard(*args, **kwargs)
+
+    system = build("weightdb", tmp_path, num_shards=1, train=train, clock=clock)
+    system.write(Insert(fact.subject, fact.relation, fact.object))
+    system.step()
+    written.append(system.write(first).created_at)
+    busy.append(second)
+
+    system.step()
+    assert system.visible_at(fact.subject, written[0]) - written[0] == pytest.approx(30, abs=0.01)
+    assert system.visible_at(fact.subject, written[1]) is None and system.pending() == 1
+    system.step()
+    assert system.visible_at(fact.subject, written[1]) - written[1] == pytest.approx(30, abs=0.01)
+    assert system.visible_at(fact.subject, written[0]) - written[0] == pytest.approx(30, abs=0.01)
+
+
+@pytest.mark.parametrize("name", ["weightdb", "one-lora"])
+def test_a_live_run_ends_with_every_write_visible(tofu, tmp_path, name):
+    """The questions take no time, so the last retrains are still to do when they end."""
+
+    def slow(*args, **kwargs):
+        time.sleep(0.02)
+        return fake_train_shard(*args, **kwargs)
+
+    system = build(name, tmp_path, train=slow)
+    result = run(workload(tofu, "A", 200), system, Grader(system.ledger, tofu), catch_up=CatchUp.LIVE)
+    s = summarize(result)
+    assert system.pending() == 0 and s["writes_never_visible"] == 0
+    assert all(r.visible_s >= 0.02 for r in result.rows if r.kind != "ask")
+    assert 0 < s["retrains"] < s["writes"]  # one retrain covers every write waiting for it
+
+
+def test_a_frozen_run_says_its_writes_never_became_visible(tofu, tmp_path):
+    system = build("weightdb", tmp_path)
+    s = summarize(run(workload(tofu), system, Grader(system.ledger, tofu), catch_up=CatchUp.FROZEN))
+    assert s["writes_never_visible"] == s["writes"] > 0
+    assert (s["write_visible_s"], s["retrains"], s["retrain_s"]) == (None, 0, 0)
 
 
 def test_writes_without_background_work_take_effect_at_once(tofu, tmp_path):
@@ -122,6 +189,8 @@ def test_writes_without_background_work_take_effect_at_once(tofu, tmp_path):
         system = build(name, tmp_path)
         result = run(workload(tofu), system, Grader(system.ledger, tofu), catch_up=CatchUp.FROZEN)
         assert "stale" not in verdicts(result), name
+        assert {r.visible_s for r in result.rows if r.kind != "ask"} == {0}, name
+        assert summarize(result)["retrains"] == 0, name
         assert system.pending() == 0 and not system.step()
 
 
@@ -384,7 +453,7 @@ def test_workload_d_without_facts_to_insert_is_refused_with_a_hint(tmp_path, mon
 def test_eager_and_frozen_runs_repeat_exactly_and_live_runs_say_they_depend_on_timing(tofu, tmp_path, monkeypatch):
     def rows(out):
         with (out / "A-weightdb.csv").open() as f:
-            return [{k: v for k, v in r.items() if k not in ("latency_ms", "at")} for r in csv.DictReader(f)]
+            return [{k: v for k, v in r.items() if k not in ("latency_ms", "at", "visible_s")} for r in csv.DictReader(f)]
 
     for mode in ("eager", "frozen", "live"):
         outs = [tmp_path / f"{mode}{i}" for i in range(2)]

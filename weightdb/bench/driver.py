@@ -12,6 +12,11 @@ background work (retrains, swaps) goes on as `catch_up` says:
              retraining took no time
     frozen   nothing runs after the load, so every answer after a write can grade stale
 
+What a write costs is its own latency, plus the time until answers can hold it, plus the
+retraining. When the operations end, a live or eager run finishes the work the system still
+owes, off the clock, so that every write has its visible_s. A live run's retrains share the
+machine with the questions, so its times are what a server under load would see.
+
 Eager and frozen runs repeat exactly for the same seed, apart from latency and the ledger
 times. A live run measures staleness in real time, so its verdicts depend on how fast the
 background work runs against the operations, and two live runs of the same seed differ.
@@ -32,7 +37,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import astuple, dataclass, fields
+from dataclasses import astuple, dataclass, fields, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -80,6 +85,9 @@ class Row:
     pending: int
     """Work the system still owed for earlier writes, just after this operation."""
     detail: str
+    visible_s: float | None = None
+    """Writes only: seconds from when the write took effect in the ledger until answers could
+    hold it. 0 if the system reads the ledger, None if its retrain never went live."""
 
 
 CSV_COLUMNS = tuple(f.name for f in fields(Row))
@@ -92,6 +100,10 @@ class Run:
     load_s: float
     """Wall time to load the facts and catch up on them (train every shard)."""
     ops_s: float
+    retrains: int
+    """How many retrains the operations' writes caused. One covers every write waiting for it."""
+    retrain_s: float
+    """Seconds spent in them, from claiming each job to recording its version."""
 
 
 def run(
@@ -109,6 +121,7 @@ def run(
     _settle(system)
     load_s = time.perf_counter() - start
 
+    loaded_at = system.ledger.now()
     rows = []
     with _Background(system, idle_s) if catch_up is CatchUp.LIVE else nullcontext():
         start = time.perf_counter()
@@ -117,7 +130,15 @@ def run(
             if catch_up is CatchUp.EAGER and not isinstance(op, Ask):
                 _settle(system)
         ops_s = time.perf_counter() - start
-    return Run(rows, len(workload.load), load_s, ops_s)
+    if catch_up is not CatchUp.FROZEN:
+        _settle(system)
+    rows = [r if r.kind == "ask" else replace(r, visible_s=_visible_s(system, r)) for r in rows]
+    retrains = [
+        j.finished_at - j.started_at
+        for j in system.ledger.jobs()
+        if j.started_at is not None and j.finished_at is not None and j.started_at > loaded_at
+    ]
+    return Run(rows, len(workload.load), load_s, ops_s, len(retrains), sum(retrains))
 
 
 def write_csv(path: Path, rows: Sequence[Row]) -> Path:
@@ -144,7 +165,8 @@ def write_summary(path: Path, summaries: Sequence[dict[str, Any]]) -> Path:
 
 
 def summarize(result: Run) -> dict[str, Any]:
-    """Accuracy, the verdict and source mix of the asks, and latency percentiles."""
+    """Accuracy, the verdict and source mix of the asks, latency percentiles, and what the
+    writes cost."""
     asks = [r for r in result.rows if r.kind == "ask"]
     writes = [r for r in result.rows if r.kind != "ask"]
     verdicts = Counter(r.verdict for r in asks)
@@ -160,6 +182,10 @@ def summarize(result: Run) -> dict[str, Any]:
         "sources": dict(Counter(r.source for r in asks)),
         "ask_latency_ms": _percentiles([r.latency_ms for r in asks]),
         "write_latency_ms": _percentiles([r.latency_ms for r in writes]),
+        "write_visible_s": _percentiles([r.visible_s for r in writes if r.visible_s is not None]),
+        "writes_never_visible": sum(r.visible_s is None for r in writes),
+        "retrains": result.retrains,
+        "retrain_s": round(result.retrain_s, 3),
         "max_pending": max((r.pending for r in result.rows), default=0),
     }
 
@@ -217,6 +243,11 @@ def _one(i: int, op: Any, workload: Workload, system: System, grader: Grader) ->
 def _settle(system: System) -> None:
     while system.step():
         pass
+
+
+def _visible_s(system: System, write: Row) -> float | None:
+    at = system.visible_at(write.subject, write.at)
+    return None if at is None else at - write.at
 
 
 def _percentiles(values: Sequence[float]) -> dict[str, float] | None:
