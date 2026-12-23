@@ -85,8 +85,8 @@ class System(Protocol):
         ...
 
     def visible_at(self, subject: str, written_at: float) -> float | None:
-        """The ledger time from which answers can hold a write about `subject` that took
-        effect at `written_at`. None if they cannot yet."""
+        """The ledger time from which answers are as new as a write about `subject` that took
+        effect at `written_at`. None if they are not yet."""
         ...
 
     def step(self) -> bool:
@@ -146,7 +146,7 @@ class _Retrains:
         return waiting + ready
 
     def visible_at(self, subject: str, written_at: float) -> float | None:
-        """When the first version trained on the write went live. A retrain that had already
+        """When the first version trained after the write went live. A retrain that had already
         started did not see it."""
         versions = self.ledger.versions(self.ledger.active_models[0], shard_for(subject, self.ledger.num_shards))
         live = (v.live_at for v in versions if v.snapshot_at >= written_at)

@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from collections import Counter
+from dataclasses import replace
 
 import pytest
 from bench_fixtures import write_tofu
@@ -28,7 +29,7 @@ from weightdb.bench.systems import (
 from weightdb.bench.workloads import WORKLOADS, Insert, Update, make_workload
 from weightdb.index import FactIndex, HashEmbedder
 from weightdb.ledger.memory import MemoryLedger
-from weightdb.serve.fake import FakeGenerator
+from weightdb.serve.fake import FakeGenerator, swap_in_ready
 from weightdb.train.fake import fake_train_shard
 
 
@@ -45,15 +46,17 @@ def workload(tofu, name="B", num_ops=120):
     )
 
 
-def build(name, tmp_path, *, num_shards=4, budget=100_000, train=fake_train_shard, clock=time.time):
+def build(
+    name, tmp_path, *, num_shards=4, budget=100_000, train=fake_train_shard, swap=swap_in_ready, clock=time.time
+):
     ledger = MemoryLedger(num_shards=1 if name == "one-lora" else num_shards, clock=clock)
     gen = FakeGenerator(ledger)
     root = tmp_path / name
     match name:
         case "weightdb":
-            return WeightDB(ledger, gen, train=train, root=root, oracle=True)
+            return WeightDB(ledger, gen, train=train, root=root, swap=swap, oracle=True)
         case "one-lora":
-            return OneLoRA(ledger, gen, train=train, root=root)
+            return OneLoRA(ledger, gen, train=train, root=root, swap=swap)
         case "ledger-oracle":
             return LedgerOracle(ledger)
         case "ledger-routed":
@@ -124,16 +127,27 @@ def takes(seconds, clock):
 
 @pytest.mark.parametrize("name", ["weightdb", "one-lora"])
 def test_a_write_costs_the_retrain_it_waits_for(tofu, tmp_path, clock, name):
-    system = build(name, tmp_path, train=takes(30, clock), clock=clock)
+    """Each retrain starts 5 s after its write and takes 30, and loading what it made takes 2."""
+
+    def swap(ledger):
+        clock.advance(2)
+        return swap_in_ready(ledger)
+
+    def start_late():
+        clock.advance(5)
+        return step()
+
+    system = build(name, tmp_path, train=takes(30, clock), swap=swap, clock=clock)
+    step, system.step = system.step, start_late
     result = run(workload(tofu), system, Grader(system.ledger, tofu), catch_up=CatchUp.EAGER)
     writes = [r for r in result.rows if r.kind != "ask"]
-    assert writes and [r.visible_s for r in writes] == pytest.approx([30] * len(writes), abs=0.01)
+    assert writes and [r.visible_s for r in writes] == pytest.approx([37] * len(writes), abs=0.01)
     assert {r.visible_s for r in result.rows if r.kind == "ask"} == {None}
 
     s = summarize(result)  # the retrains of the load are not the writes' cost
     assert (s["retrains"], s["writes_never_visible"]) == (len(writes), 0)
     assert s["retrain_s"] == pytest.approx(30 * len(writes), abs=0.1)
-    assert s["write_visible_s"]["p50"] == s["write_visible_s"]["max"] == pytest.approx(30, abs=0.01)
+    assert s["write_visible_s"]["p50"] == s["write_visible_s"]["max"] == pytest.approx(37, abs=0.01)
 
 
 def test_a_write_made_during_a_retrain_waits_for_the_next_one(tofu, tmp_path, clock):
@@ -175,6 +189,32 @@ def test_a_live_run_ends_with_every_write_visible(tofu, tmp_path, name):
     assert system.pending() == 0 and s["writes_never_visible"] == 0
     assert all(r.visible_s >= 0.02 for r in result.rows if r.kind != "ask")
     assert 0 < s["retrains"] < s["writes"]  # one retrain covers every write waiting for it
+
+
+def owing_until_the_end(system):
+    """Its background thread never gets a turn, so a live run still owes every retrain after the last question."""
+    step, here = system.step, threading.current_thread()
+    system.step = lambda: threading.current_thread() is here and step()
+    return system
+
+
+def test_the_retrains_owed_after_the_last_question_are_not_part_of_ops_s(tofu, tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(time, "perf_counter", clock)
+    system = owing_until_the_end(build("one-lora", tmp_path, train=takes(30, clock), clock=clock))
+    s = summarize(run(workload(tofu), system, Grader(system.ledger, tofu), catch_up=CatchUp.LIVE))
+    assert (s["retrains"], s["retrain_s"], s["writes_never_visible"]) == (1, 30, 0)
+    assert (s["load_s"], s["ops_s"]) == (30, 0)
+
+
+def test_a_retrain_that_fails_after_the_last_question_fails_the_run(tofu, tmp_path):
+    def train(*args, **kwargs):
+        if kwargs["version"] > 1:
+            raise OSError("no space left")
+        return fake_train_shard(*args, **kwargs)
+
+    system = owing_until_the_end(build("one-lora", tmp_path, train=train))
+    with pytest.raises(OSError, match="no space left"):
+        run(workload(tofu), system, Grader(system.ledger, tofu), catch_up=CatchUp.LIVE)
 
 
 def test_a_frozen_run_says_its_writes_never_became_visible(tofu, tmp_path):
@@ -287,6 +327,13 @@ def test_every_operation_is_stamped_on_the_ledger_clock_in_order(tofu, tmp_path)
     assert s["asks"] + s["writes"] == 100 and s["load_facts"] == len(workload(tofu).load)
 
 
+def test_the_summary_gives_the_median_the_95th_percentile_and_the_slowest(tofu, tmp_path):
+    system = build("ledger-oracle", tmp_path)
+    result = run(workload(tofu, "C", 1), system, Grader(system.ledger, tofu))
+    rows = [replace(result.rows[0], latency_ms=ms) for ms in range(101)]
+    assert summarize(replace(result, rows=rows))["ask_latency_ms"] == {"p50": 50, "p95": 95, "max": 100}
+
+
 def test_the_command_line_runs_every_system_on_every_workload(tofu, tmp_path, monkeypatch, capsys):
     from weightdb.bench import run as command
 
@@ -388,15 +435,15 @@ def sorted_by_relation():
     return Dataset("sorted", "exact", facts, {}, duplicates=0, conflicts=0, blank=0)
 
 
-def draw(seed, facts=40, names=("C", "D")):
+def draw(names=("C", "D"), data=None, **args):
     from weightdb.bench.run import make_workloads
 
-    args = argparse.Namespace(dataset="popqa", authors=None, facts=facts, ops=60, questions="own", seed=seed)
-    return make_workloads(sorted_by_relation(), names, args)
+    args = {"dataset": "popqa", "authors": None, "facts": 40, "ops": 60, "questions": "own", "seed": 0, **args}
+    return make_workloads(data or sorted_by_relation(), names, argparse.Namespace(**args))
 
 
 def test_some_facts_of_a_sorted_file_are_a_sample_of_all_of_it():
-    c, d = draw(seed=0)
+    c, d = draw(ops=600)
     assert len(c.load) == 40 and c.load == d.load
     asked = Counter(op.relation for op in c.load)
     assert min(asked["occupation"], asked["genre"]) >= 10
@@ -405,12 +452,24 @@ def test_some_facts_of_a_sorted_file_are_a_sample_of_all_of_it():
 
     loaded = {op.subject for op in d.load}
     inserted = [op for op in d.ops if isinstance(op, Insert)]
-    assert inserted and not loaded & {op.subject for op in inserted}
-    assert draw(seed=0)[0].load == c.load != draw(seed=1)[0].load
+    assert not loaded & {op.subject for op in inserted}
+    asked = Counter(op.relation for op in inserted)
+    assert min(asked["occupation"], asked["genre"]) >= 5
+    assert draw()[0].load == c.load != draw(seed=1)[0].load
+
+
+def test_some_facts_of_tofu_are_a_sample_of_the_chosen_authors(tofu):
+    author = {(f.subject, f.relation): f.tofu.author for f in tofu.facts}
+    drawn = set()
+    for seed in range(8):
+        [c] = draw(("C",), tofu, dataset="tofu", authors="1,2", facts=10, seed=seed)
+        assert len(c.load) == 10
+        drawn |= {(op.subject, op.relation) for op in c.load}
+    assert {author[fact] for fact in drawn} == {1, 2} and len(drawn) > 25  # of the 40 they have
 
 
 def test_without_a_number_every_fact_is_loaded_in_the_files_order():
-    [c] = draw(seed=3, facts=None, names=("C",))
+    [c] = draw(("C",), facts=None, seed=3)
     assert [op.subject for op in c.load] == [f"Person {i}" for i in range(200)]
 
 
@@ -453,7 +512,8 @@ def test_workload_d_without_facts_to_insert_is_refused_with_a_hint(tmp_path, mon
 def test_eager_and_frozen_runs_repeat_exactly_and_live_runs_say_they_depend_on_timing(tofu, tmp_path, monkeypatch):
     def rows(out):
         with (out / "A-weightdb.csv").open() as f:
-            return [{k: v for k, v in r.items() if k not in ("latency_ms", "at", "visible_s")} for r in csv.DictReader(f)]
+            measured = ("latency_ms", "at", "visible_s")
+            return [{k: v for k, v in r.items() if k not in measured} for r in csv.DictReader(f)]
 
     for mode in ("eager", "frozen", "live"):
         outs = [tmp_path / f"{mode}{i}" for i in range(2)]

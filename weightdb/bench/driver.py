@@ -12,10 +12,11 @@ background work (retrains, swaps) goes on as `catch_up` says:
              retraining took no time
     frozen   nothing runs after the load, so every answer after a write can grade stale
 
-What a write costs is its own latency, plus the time until answers can hold it, plus the
-retraining. When the operations end, a live or eager run finishes the work the system still
-owes, off the clock, so that every write has its visible_s. A live run's retrains share the
-machine with the questions, so its times are what a server under load would see.
+What a write costs is its own latency, plus the time until answers are as new as it is, plus
+the retraining. When the operations end, a live or eager run finishes the work the system still
+owes, off the clock, so that every write has its visible_s. In a live run the retrains share
+the machine with the questions, as on a server, but the ones still owed at the end have it to
+themselves.
 
 Eager and frozen runs repeat exactly for the same seed, apart from latency and the ledger
 times. A live run measures staleness in real time, so its verdicts depend on how fast the
@@ -86,8 +87,10 @@ class Row:
     """Work the system still owed for earlier writes, just after this operation."""
     detail: str
     visible_s: float | None = None
-    """Writes only: seconds from when the write took effect in the ledger until answers could
-    hold it. 0 if the system reads the ledger, None if its retrain never went live."""
+    """Writes only: seconds from when the write took effect in the ledger until a version trained
+    after it was live. A value replaced before that training is never learned, and its write
+    counts until the version that learned the newer value. 0 for a system that trains nothing,
+    None if no such version went live."""
 
 
 CSV_COLUMNS = tuple(f.name for f in fields(Row))
