@@ -118,8 +118,8 @@ def test_answers_match_a_fresh_peft_model_token_for_token(root, expected):
 
     gen = worker(root, cache_size=2)
     assert isinstance(gen, Generator)
-    # A, B, A; evictions and reloads; two versions of one shard; then the base model again.
-    order = [None, S0, S1, S0, S2, S0_V2, S1, S0, None]
+    # A, B, A; evictions and reloads; two versions of one shard in a row; the base model again.
+    order = [None, S0, S0_V2, S0, S1, S0, S2, S0_V2, S1, S0, None]
     for q in QUESTIONS:
         for ref in order:
             g = ask(gen, ref, q)
@@ -152,6 +152,21 @@ def test_logits_equal_a_model_peft_merged_the_shard_into_bit_for_bit(root):
             want = peft_model(root, ref)(**enc).logits[0, -1].float()
         assert torch.equal(logits(ref), want), ref
         assert torch.equal(logits(None), alone), "a shard answer must leave the base model as it was"
+
+
+@pytest.mark.parametrize(
+    "mode", [torch.inference_mode, lambda: torch.autocast("cpu", dtype=torch.bfloat16)], ids=["inference", "autocast"]
+)
+def test_a_question_asked_in_another_torch_mode_leaves_the_next_ones_right(root, expected, mode):
+    def logits(gen, shard):
+        return gen.next_token_logits(student_messages(QUESTIONS[0]), base_model=SLUG, shard=shard)
+
+    ordinary, gen = worker(root), worker(root)
+    with mode():
+        logits(gen, S0)
+    for ref in (S0, S1, S0, None):
+        assert ask(gen, ref).token_ids == expected[QUESTIONS[0], ref], ref
+        assert torch.equal(logits(gen, ref), logits(ordinary, ref)), ref
 
 
 def test_a_hit_never_touches_the_disk_and_a_miss_does(root, expected, tmp_path):
@@ -274,10 +289,14 @@ def test_a_question_waits_for_the_answer_in_flight(root, expected):
     gen = worker(root)
     pause = tiny_lm.Pause(gen.base(SLUG).model)
     got = {}
+    messages = student_messages(QUESTIONS[1])
     first = pause.thread("first", lambda: got.update(first=ask(gen, S0)))
     others = [
         threading.Thread(target=lambda: got.update(shard=ask(gen, S1, QUESTIONS[1]))),
         threading.Thread(target=lambda: got.update(alone=ask(gen, None, QUESTIONS[1]))),
+        threading.Thread(
+            target=lambda: got.update(logits=gen.next_token_logits(messages, base_model=SLUG, shard=S2))
+        ),
     ]
     first.start()
     assert pause.reached["first"].wait(TIMEOUT)
@@ -292,6 +311,7 @@ def test_a_question_waits_for_the_answer_in_flight(root, expected):
     assert got["first"].token_ids == expected[QUESTIONS[0], S0]
     assert got["shard"].token_ids == expected[QUESTIONS[1], S1]
     assert got["alone"].token_ids == expected[QUESTIONS[1], None]
+    assert int(got["logits"].argmax()) == expected[QUESTIONS[1], S2][0]
 
 
 def test_questions_from_many_threads_each_get_their_own_shards_answer(root, expected):

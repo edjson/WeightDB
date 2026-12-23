@@ -17,10 +17,9 @@ from __future__ import annotations
 import re
 import threading
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import torch
 from torch import nn
@@ -33,6 +32,7 @@ ADAPTER_DTYPE = torch.float32
 _KEY = re.compile(r"base_model\.model\.(.+)\.lora_([AB])\.weight")
 
 Targets = tuple[str, ...] | str
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -57,7 +57,8 @@ class LoadedShard:
 class TargetWeights:
     """The weights of one base model's target layers, and a copy of them to merge a shard into.
 
-    Outside using() the layers hold the base weights, which nothing ever writes to.
+    Nothing ever writes to the base weights. Between calls of run() the layers keep the weights the
+    last one used.
     """
 
     def __init__(self, layers: Sequence[TargetLayer]) -> None:
@@ -69,30 +70,28 @@ class TargetWeights:
         """The shard in the copy. Weak, so a version the cache dropped gives back its memory."""
         self._turn = threading.Lock()
 
-    @contextmanager
-    def using(self, shard: LoadedShard | None) -> Iterator[None]:
-        """Lend the model to the caller, with `shard` merged in or alone. One call has it at a
-        time, and the others wait for their turn."""
+    def run(self, shard: LoadedShard | None, call: Callable[[], T]) -> T:
+        """What `call` returns with `shard` merged into the model, or with the base model alone.
+        One call has the model at a time, and the others wait for their turn."""
+        # Every call sets the layers itself, and this is no context manager. A Ctrl-C can cut short
+        # putting them back, and can leave a manager suspended with the turn in its hands.
         with self._turn:
-            if shard is None:
-                yield
-                return
-            self._merge(shard)
-            try:
-                self._point_at(self._copy)
-                yield
-            finally:
-                self._point_at(self._base)
+            if shard is not None:
+                self._merge(shard)
+            self._point_at(self._base if shard is None else self._copy)
+            return call()
 
-    @torch.no_grad()
     def _merge(self, shard: LoadedShard) -> None:
         if self._merged is not None and self._merged() is shard:
             return
         self._merged = None
-        if not self._copy:
-            self._copy = [nn.Parameter(torch.empty_like(w), requires_grad=False) for w in self._base]
-        for merged, base, (a, b) in zip(self._copy, self._base, shard.weights, strict=True):
-            torch.add(base, b @ a, alpha=shard.scaling, out=merged)
+        device = self._base[0].device.type
+        # Later calls use the copy too, so this one's inference mode or autocast must not shape it.
+        with torch.inference_mode(False), torch.autocast(device, enabled=False):
+            if not self._copy:
+                self._copy = [nn.Parameter(torch.empty_like(w), requires_grad=False) for w in self._base]
+            for merged, base, (a, b) in zip(self._copy, self._base, shard.weights, strict=True):
+                torch.add(base, b @ a, alpha=shard.scaling, out=merged)
         self._merged = weakref.ref(shard)
 
     def _point_at(self, weights: Sequence[nn.Parameter]) -> None:

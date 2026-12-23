@@ -1,7 +1,12 @@
 """Which layers the worker adapts and how it encodes prompts, for every form a model config
-can take: LoRA targets as module names or as one regex, and tokenizers that add a BOS."""
+can take: LoRA targets as module names or as one regex, and tokenizers that add a BOS. And how a
+shard goes into the weights for one answer and out again, whatever stops the answer."""
 
 import dataclasses
+import itertools
+import sys
+import threading
+import weakref
 
 import pytest
 
@@ -32,6 +37,7 @@ TOWER_Q = "audio_tower.model.layers.0.self_attn.q_proj"
 REGEX_CONFIG = dataclasses.replace(
     tiny_lm.CONFIG, lora=dataclasses.replace(tiny_lm.CONFIG.lora, target_modules=REGEX)
 )
+TIMEOUT = 10
 
 
 def with_tower():
@@ -92,21 +98,89 @@ def test_a_model_whose_config_picks_layers_by_regex_answers_as_peft_does(tmp_pat
     assert gen.generate(messages, base_model=tiny_lm.SLUG, shard=ref, max_new_tokens=8).token_ids == want
 
 
-def test_a_merge_that_fails_halfway_is_not_taken_for_the_shard_merged_before():
+def two_layers():
+    """Answers from a model with two target layers, on the shard asked for or on none."""
     model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4)).requires_grad_(False)
     weights = TargetWeights(target_layers(model, ("0", "1")))
     x = torch.ones(1, 4)
+    return lambda shard: weights.run(shard, lambda: model(x))
 
-    def shard(*fills):
-        return LoadedShard(tuple((torch.full((1, 4), f), torch.ones(n, 1)) for f, n in fills), 1.0, 0)
 
-    good, bad = shard((0.5, 4), (0.5, 4)), shard((9.0, 4), (9.0, 3))
-    with weights.using(good):
-        want = model(x)
-    with pytest.raises(RuntimeError), weights.using(bad):
-        pass
-    with weights.using(good):
-        assert torch.equal(model(x), want)
+def loaded(fill, rows=(4, 4)):
+    """A shard for those two layers. It does not fit a layer whose rows are not 4."""
+    return LoadedShard(tuple((torch.full((1, 4), fill), torch.ones(n, 1)) for n in rows), 1.0, 0)
+
+
+def test_a_merge_that_fails_halfway_is_not_taken_for_the_shard_merged_before():
+    answer, good = two_layers(), loaded(0.5)
+    want = answer(good)
+    with pytest.raises(RuntimeError):
+        answer(loaded(9.0, rows=(4, 3)))
+    assert torch.equal(answer(good), want)
+
+
+def test_answers_on_one_shard_merge_it_once_until_another_shard_is_asked():
+    answer, shard = two_layers(), loaded(0.5)
+    want = answer(shard)
+    for a, _ in shard.weights:
+        a.fill_(9.0)  # only another merge would read this
+    answer(None)
+    assert torch.equal(answer(shard), want)
+    answer(loaded(1.0))
+    assert not torch.equal(answer(shard), want)
+
+
+def test_the_shard_merged_last_gives_its_memory_back_when_it_is_dropped():
+    answer, shard = two_layers(), loaded(0.5)
+    answer(shard)
+    left = weakref.ref(shard)
+    del shard
+    assert left() is None
+
+
+def ctrl_c(point, call):
+    """Run `call` with a Ctrl-C at the point-th place where Python takes one, on entering a function
+    or after a function written in C. The KeyboardInterrupt, or None if there are fewer places."""
+    passed = 0
+
+    def press(frame, event, arg):
+        nonlocal passed
+        passed += event in ("call", "c_return")
+        if passed == point:
+            raise KeyboardInterrupt
+
+    try:
+        sys.setprofile(press)
+        call()
+    except KeyboardInterrupt as e:
+        return e
+    finally:
+        sys.setprofile(None)
+    return None
+
+
+def in_time(call):
+    """What `call` returns on a thread of its own. Fails if it waits forever."""
+    got = []
+    thread = threading.Thread(target=lambda: got.append(call()), daemon=True)
+    thread.start()
+    thread.join(TIMEOUT)
+    assert got, "the model's turn was never given back"
+    return got[0]
+
+
+def test_ctrl_c_at_any_point_of_an_answer_leaves_the_next_one_right():
+    answer, one, other = two_layers(), loaded(0.5), loaded(9.0)
+    want = {shard: answer(shard) for shard in (None, one, other)}
+    for following in want:
+        for point in itertools.count(1):
+            answer(other)  # so the answer that is interrupted has to merge
+            stopped = ctrl_c(point, lambda: answer(one))
+            if stopped is None:
+                break
+            # `stopped` keeps the traceback alive, as the interactive prompt keeps its last one.
+            assert torch.equal(in_time(lambda: answer(following)), want[following]), point
+        assert point > 30
 
 
 def test_the_prompt_is_encoded_as_rendered_with_no_second_bos(tmp_path):

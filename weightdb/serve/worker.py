@@ -10,7 +10,9 @@ at once.
 
 - One call at a time runs a base model, with its own shard merged in or none. The others wait
   for their turn. Loading a shard needs no turn, so a preload never holds up a question.
-- Shared, read-only once published: each base model's weights and tokenizer, and each
+- Set by the call that has the turn: which weights the model's target layers hold. So only
+  weights.run() runs the model.
+- Shared, read-only once published: each base model's own weights and tokenizer, and each
   LoadedShard. A base model is loaded by one thread before any other can see it.
 - Shared and mutable: the two LRU caches (base models, shard versions), and the shard
   versions to keep cached, which the swap watcher sets. Each cache has one lock, held for
@@ -117,8 +119,9 @@ class LoraGenerator:
         enc = self._encode(base, messages)
         prompt = enc.input_ids.to(base.device)
         tok = base.tokenizer
-        with base.weights.using(loaded):
-            out = base.model.generate(
+        out = base.weights.run(
+            loaded,
+            lambda: base.model.generate(
                 input_ids=prompt,
                 attention_mask=enc.attention_mask.to(base.device),
                 max_new_tokens=max_new_tokens,
@@ -128,7 +131,8 @@ class LoraGenerator:
                 top_k=None,
                 pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
                 stopping_criteria=base.stopping,
-            )
+            ),
+        )
         new = tuple(out[0, prompt.shape[1] :].tolist())
         with base.tokenizer_lock:
             text = cut_answer(tok, tok.decode(new, skip_special_tokens=True))
@@ -145,12 +149,13 @@ class LoraGenerator:
         """The logits of the first answer token, as generate() would see them: one float32
         value per vocabulary entry, on the CPU."""
         base, loaded, _ = self._select(base_model, shard)
-        enc = self._encode(base, messages)
-        with base.weights.using(loaded), torch.inference_mode():
-            out = base.model(
-                input_ids=enc.input_ids.to(base.device),
-                attention_mask=enc.attention_mask.to(base.device),
-                logits_to_keep=1,
+        enc = self._encode(base, messages).to(base.device)
+        with torch.inference_mode():
+            out = base.weights.run(
+                loaded,
+                lambda: base.model(
+                    input_ids=enc.input_ids, attention_mask=enc.attention_mask, logits_to_keep=1
+                ),
             )
         return out.logits[0, -1].float().cpu()
 
@@ -173,7 +178,8 @@ class LoraGenerator:
         self._shards.keep(shards)
 
     def base(self, base_model: str) -> BaseModel:
-        """The loaded base model, loading it now if no call has yet. Read it, never change it."""
+        """The loaded base model, loading it now if no call has yet. Read it, never change it, and
+        run its model only through its weights.run(): the layers may hold a shard's weights."""
         return self._bases.get(base_model)[0]
 
     def cache_info(self) -> CacheInfo:
