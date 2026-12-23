@@ -52,12 +52,6 @@ def test_a_string_of_target_modules_is_kept_as_one_regex(tmp_path):
     assert load_model_config("m", tmp_path).lora.target_modules == r".*\.q_proj"
 
 
-@pytest.mark.parametrize("line, attn", [("", None), ('attn_implementation = "eager"', "eager")])
-def test_a_config_may_name_the_attention_code(tmp_path, line, attn):
-    (tmp_path / "m.toml").write_text(f"{line}\n{BASE}")
-    assert load_model_config("m", tmp_path).attn_implementation == attn
-
-
 def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     # Module names as Gemma4ForConditionalGeneration lists them.
     language = [f"model.language_model.layers.{i}.self_attn.{p}_proj" for i in (0, 14) for p in "qkvo"]
@@ -103,6 +97,21 @@ def forwards_and_logits(model, device):
     with torch.no_grad():
         logits = model(input_ids=ids).logits.float().cpu()
     return {name: getattr(m.forward, "__qualname__", None) for name, m in model.named_modules()}, logits
+
+
+@pytest.mark.parametrize("hip, fused", [("7.2.0", False), (None, True)], ids=["rocm", "elsewhere"])
+def test_gemma_keeps_off_the_fused_attention_kernels_on_rocm_only(tmp_path, monkeypatch, hip, fused):
+    tiny_lm.gemma4().save_pretrained(tmp_path)
+    tiny_lm.tokenizer().save_pretrained(tmp_path)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    cfg = dataclasses.replace(load_model_config("gemma-4-e2b-it"), hf_id=str(tmp_path))
+    _, model = load_base_model(cfg, torch.device("cpu"))
+    calls, sdpa = [], torch.nn.functional.scaled_dot_product_attention
+    monkeypatch.setattr(
+        torch.nn.functional, "scaled_dot_product_attention", lambda *a, **kw: calls.append(1) or sdpa(*a, **kw)
+    )
+    forwards_and_logits(model, "cpu")
+    assert bool(calls) is fused
 
 
 def test_training_mode_keeps_the_base_models_own_layers(tiny_dir, monkeypatch):

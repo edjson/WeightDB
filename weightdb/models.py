@@ -88,9 +88,9 @@ class ModelConfig:
     lora: LoraSettings
     trust_remote_code: bool = False
     """Run the modeling code that ships in the Hugging Face repo, at the pinned revision."""
-    attn_implementation: str | None = None
-    """Attention code to load the model with, as transformers names it ("eager", "sdpa").
-    None lets transformers choose."""
+    rocm_attn_implementation: str | None = None
+    """Attention code to load the model with on a ROCm build of torch, as transformers names it
+    ("eager", "sdpa"). None, and every other build, lets transformers choose."""
     train: TrainSettings | None = None
     """None for a config with no [train] table: the model can serve shards, not train them."""
 
@@ -116,7 +116,7 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
             target_modules=targets if isinstance(targets, str) else tuple(targets),
         ),
         trust_remote_code=raw.get("trust_remote_code", False) is True,
-        attn_implementation=raw.get("attn_implementation"),
+        rocm_attn_implementation=raw.get("rocm_attn_implementation"),
         train=None if "train" not in raw else _train_settings(raw["train"], path),
     )
 
@@ -156,8 +156,8 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     # back. The trainer would then learn against other numerics than the inference worker
     # serves, and a job's shard would depend on whether one ran before it in the process.
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.hf_id, dtype=getattr(torch, cfg.dtype), attn_implementation=cfg.attn_implementation,
-        use_kernels=False, **source,
+        cfg.hf_id, dtype=getattr(torch, cfg.dtype), use_kernels=False,
+        attn_implementation=cfg.rocm_attn_implementation if torch.version.hip else None, **source,
     )
     params = inspect.signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:

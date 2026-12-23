@@ -5,8 +5,9 @@ hf_id = "google/gemma-4-E2B-it"
 revision = "4adf15748de9e1a0097b6274cee9c15836c41c37"
 dtype = "bfloat16"
 # On AMD ROCm, torch's fused SDPA kernels give wrong output at head_dim 512, the size of this
-# model's full-attention layers, so attention runs as plain PyTorch.
-attn_implementation = "eager"
+# model's full-attention layers, so there attention runs as plain PyTorch. That code needs too much
+# memory for a prompt of 24,000 tokens on a 40 GB card, where the fused kernels peak at 14 GiB.
+rocm_attn_implementation = "eager"
 
 [lora]
 r = 16
