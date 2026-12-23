@@ -99,19 +99,60 @@ def forwards_and_logits(model, device):
     return {name: getattr(m.forward, "__qualname__", None) for name, m in model.named_modules()}, logits
 
 
-@pytest.mark.parametrize("hip, fused", [("7.2.0", False), (None, True)], ids=["rocm", "elsewhere"])
-def test_gemma_keeps_off_the_fused_attention_kernels_on_rocm_only(tmp_path, monkeypatch, hip, fused):
+@pytest.fixture
+def tiny_gemma(tmp_path):
     tiny_lm.gemma4().save_pretrained(tmp_path)
     tiny_lm.tokenizer().save_pretrained(tmp_path)
-    monkeypatch.setattr(torch.version, "hip", hip)
-    cfg = dataclasses.replace(load_model_config("gemma-4-e2b-it"), hf_id=str(tmp_path))
-    _, model = load_base_model(cfg, torch.device("cpu"))
+    return dataclasses.replace(load_model_config("gemma-4-e2b-it"), hf_id=str(tmp_path), dtype="float32")
+
+
+@pytest.fixture
+def fused_calls(monkeypatch):
+    """(query, key, value, attn_mask) of every call torch's fused attention gets."""
     calls, sdpa = [], torch.nn.functional.scaled_dot_product_attention
-    monkeypatch.setattr(
-        torch.nn.functional, "scaled_dot_product_attention", lambda *a, **kw: calls.append(1) or sdpa(*a, **kw)
-    )
+
+    def spy(query, key, value, attn_mask=None, **kwargs):
+        calls.append((query, key, value, attn_mask))
+        return sdpa(query, key, value, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", spy)
+    return calls
+
+
+@pytest.mark.parametrize("hip, fused", [("7.2.0", False), (None, True)], ids=["rocm", "elsewhere"])
+def test_gemma_keeps_off_the_fused_attention_kernels_on_rocm_only(tiny_gemma, monkeypatch, fused_calls, hip, fused):
+    monkeypatch.setattr(torch.version, "hip", hip)
+    _, model = load_base_model(tiny_gemma, torch.device("cpu"))
     forwards_and_logits(model, "cpu")
-    assert bool(calls) is fused
+    assert bool(fused_calls) is fused
+
+
+def next_token_logits(model, length, device):
+    """The logits after each of two prompts, the second padded on the left to the first one's length."""
+    ids = torch.arange(3, 3 + 2 * length, device=device).view(2, length) % 200
+    mask = torch.ones_like(ids)
+    mask[1, :7] = 0
+    with torch.no_grad():
+        return model(input_ids=ids, attention_mask=mask).logits[:, -1].cpu()
+
+
+def test_a_masked_call_gets_a_copy_of_gemmas_one_key_head_for_every_query_head(tiny_gemma, fused_calls):
+    _, model = load_base_model(tiny_gemma, torch.device("cpu"))
+    fused = next_token_logits(model, 65, "cpu")
+    masked = [(key, value) for query, key, value, mask in fused_calls if mask is not None]
+    assert masked and all(t.shape[1] == 2 and t.stride(1) != 0 for pair in masked for t in pair)
+    model.set_attn_implementation("eager")
+    torch.testing.assert_close(fused, next_token_logits(model, 65, "cpu"), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fault is in torch's CUDA kernels")
+@pytest.mark.parametrize("length", [64, 65, 129])
+def test_a_padded_gemma_batch_answers_as_plain_attention_does_on_the_gpu(tiny_gemma, length):
+    """Without the copy torch 2.11 on an A100 gets 65 and 129 wrong."""
+    _, model = load_base_model(tiny_gemma, torch.device("cuda"))
+    fused = next_token_logits(model, length, "cuda")
+    model.set_attn_implementation("eager")
+    torch.testing.assert_close(fused, next_token_logits(model, length, "cuda"), atol=1e-3, rtol=1e-3)
 
 
 def test_training_mode_keeps_the_base_models_own_layers(tiny_dir, monkeypatch):
