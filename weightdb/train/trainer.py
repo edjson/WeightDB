@@ -174,7 +174,21 @@ class Base:
 
 class Trainer:
     def __init__(self, *, device: str | torch.device | None = None, load_base: LoadBase = load_pretrained) -> None:
-        """device: defaults to the GPU if one is visible."""
+        """device: defaults to the GPU if one is visible.
+
+        A Trainer puts torch in deterministic mode for the whole process, so the same job gives the
+        same shard, bit for bit. A rebuilt shard can then be compared with that of a database that
+        never held the deleted fact."""
+        # Without it the fused attention kernels add up the parts of a gradient in the order they
+        # finish, at some batch sizes and lengths. Four Gemma 4 E2B jobs on the same 39 facts then
+        # gave four shards. torch's guide asks for CUBLAS_WORKSPACE_CONFIG as well, which is left out:
+        # the shards repeat without it, and with torch 2.11 it made an answer of Qwen3-1.7B take half
+        # as long again.
+        torch.use_deterministic_algorithms(True)
+        # The mode also fills every new tensor with NaN, to show up code that reads one before it is
+        # written. That made Gemma's training steps and answers 7 to 8 percent slower. The shard is
+        # the same without it.
+        torch.utils.deterministic.fill_uninitialized_memory = False
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)

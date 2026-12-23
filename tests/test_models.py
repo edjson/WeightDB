@@ -1,4 +1,5 @@
 import dataclasses
+import os
 import re
 
 import pytest
@@ -153,6 +154,13 @@ def test_a_padded_gemma_batch_answers_as_plain_attention_does_on_the_gpu(tiny_ge
     fused = next_token_logits(model, length, "cuda")
     model.set_attn_implementation("eager")
     torch.testing.assert_close(fused, next_token_logits(model, length, "cuda"), atol=1e-3, rtol=1e-3)
+
+
+def test_loading_a_model_leaves_out_the_variable_that_slows_every_matrix_product(tiny_dir, monkeypatch):
+    """torch's guide asks for it in the trainer's deterministic mode, but the shards repeat without it."""
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    load_base_model(tiny_dir, torch.device("cpu"))
+    assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
 
 
 def test_training_mode_keeps_the_base_models_own_layers(tiny_dir, monkeypatch):

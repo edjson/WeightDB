@@ -166,6 +166,29 @@ def test_the_same_seed_gives_the_same_shard_and_another_seed_another(sft, tmp_pa
     assert any(not torch.equal(a[k], c[k]) for k in a)
 
 
+def test_a_trainer_puts_torch_in_deterministic_mode_without_its_cost(monkeypatch):
+    torch.use_deterministic_algorithms(False)
+    monkeypatch.setattr(torch.utils.deterministic, "fill_uninitialized_memory", True)
+    make()
+    assert torch.are_deterministic_algorithms_enabled()
+    assert not torch.utils.deterministic.fill_uninitialized_memory
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="only torch's GPU kernels add up in any order")
+def test_the_same_job_gives_the_same_gemma_shard_on_the_gpu(tmp_path):
+    """Without deterministic mode four runs of this job give four shards on an RTX 5060 Ti."""
+    from weightdb.models import load_base_model, load_model_config
+
+    tiny_lm.gemma4().save_pretrained(tmp_path / "gemma")
+    tiny_lm.tokenizer().save_pretrained(tmp_path / "gemma")
+    config = dataclasses.replace(load_model_config("gemma-4-e2b-it"), hf_id=str(tmp_path / "gemma"), train=SETTINGS)
+    t = Trainer(device="cuda", load_base=lambda slug, device: (config, *reversed(load_base_model(config, device))))
+    first, second = (
+        load_shard(t.train_shard(config.slug, 0, FACTS, JobKind.COLD, version=v, root=tmp_path).path)[0] for v in (1, 2)
+    )
+    assert all(torch.equal(first[k], second[k]) for k in first)
+
+
 def test_a_cold_job_starts_from_a_fresh_lora_whatever_the_last_job_left(sft, tmp_path, monkeypatch):
     train(sft, root=tmp_path)
     monkeypatch.setattr(trainer, "load_shard", lambda *a, **k: pytest.fail("opened a shard file"))
