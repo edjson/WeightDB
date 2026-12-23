@@ -15,6 +15,7 @@ examples_per_fact = 4
 replay_per_fact = 2
 epochs = 3
 min_steps = 120
+min_warm_steps = 50
 lr = 1e-3
 batch_size = 16
 warmup_ratio = 0.1
@@ -81,7 +82,7 @@ def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
 
 @pytest.mark.parametrize("line", [
     "epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', "method = 1",
-    "replay_per_fact = -1", "min_steps = -1", "recompute_every = -1", "anchor_weight = -0.5",
+    "replay_per_fact = -1", "min_steps = -1", "min_warm_steps = -1", "recompute_every = -1", "anchor_weight = -0.5",
 ])
 def test_a_train_value_of_the_wrong_type_or_below_zero_is_refused(tmp_path, line):
     name = line.split(" = ")[0]

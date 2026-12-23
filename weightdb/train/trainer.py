@@ -37,6 +37,12 @@ A warm start spends its steps on the facts the starting version does not hold: t
 examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
 lists the ids of the facts it was trained on (trained_fact_ids), so the next warm start can
 tell them apart, and so a delete can be checked against the file alone.
+
+A warm start has its own floor, min_warm_steps. At 3 passes one new fact in a 40-fact TOFU shard of
+Qwen3-1.7B took 18 steps, and 25 of 32 questions about such facts were answered right. The other
+answers had one detail wrong. At 30 steps all 32 were right. A warm start can also find nearly every
+fact new: a database loaded while the trainer runs gives a shard's first version only the facts
+written so far. So it is also held to min_steps times the share of its facts that are new.
 """
 
 from __future__ import annotations
@@ -240,9 +246,11 @@ class Trainer:
                 torch.cuda.reset_peak_memory_stats(base.device)
             held = self._reset(base, init_from, seed)
             items = self._items(base, settings, facts, held, seed, beat)
-            if items and init_from is None:
+            if items:
+                new = sum(f.id not in held for f in facts)
+                fewest = max(settings.min_steps * new / len(facts), settings.min_warm_steps)
                 per_epoch = math.ceil(len(items) / settings.batch_size)
-                settings = replace(settings, epochs=max(settings.epochs, math.ceil(settings.min_steps / per_epoch)))
+                settings = replace(settings, epochs=max(settings.epochs, math.ceil(fewest / per_epoch)))
             anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
             steps, tokens, loss = self._fit(base, settings, items, anchors, seed, beat)
             beat()

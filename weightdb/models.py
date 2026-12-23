@@ -44,8 +44,12 @@ class TrainSettings:
     epochs: int
     """Passes over those examples."""
     min_steps: int
-    """The fewest steps a job that starts from a fresh LoRA takes: it makes more passes over its
-    examples, all of them each time, until it has taken this many. 0 sets no floor."""
+    """The fewest steps a job takes when all its facts are new to the adapter, as they are to a
+    fresh LoRA: it makes more passes over its examples, all of them each time, until it has taken
+    this many. A warm start is held to the share of them that its new facts are of all its facts.
+    0 sets no floor."""
+    min_warm_steps: int
+    """The fewest steps a warm start takes, however small that share is."""
     lr: float
     batch_size: int
     warmup_ratio: float
@@ -76,7 +80,7 @@ class TrainSettings:
         ):
             if getattr(self, name) < 1:
                 raise ValueError(f"train {name} must be at least 1, got {getattr(self, name)}")
-        for name in ("replay_per_fact", "min_steps", "recompute_every", "anchor_weight"):
+        for name in ("replay_per_fact", "min_steps", "min_warm_steps", "recompute_every", "anchor_weight"):
             if getattr(self, name) < 0:
                 raise ValueError(f"train {name} must be at least 0, got {getattr(self, name)}")
         if self.lr <= 0 or self.max_grad_norm <= 0 or not 0 <= self.warmup_ratio < 1:
