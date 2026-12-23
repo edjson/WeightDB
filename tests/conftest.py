@@ -17,3 +17,27 @@ class Clock:
 @pytest.fixture
 def clock() -> Clock:
     return Clock()
+
+
+@pytest.fixture
+def one_cosine() -> type:
+    """An embedder class in place of HFEmbedder. It finds every question at the class's
+    `cosine` from every relation, and `loaded` says whether anything was embedded."""
+    import numpy as np
+
+    from weightdb.index import HashEmbedder
+
+    class OneCosine(HashEmbedder):
+        cosine = 1.0
+        loaded = False
+
+        def __init__(self, device: str = "cpu") -> None:
+            super().__init__()
+
+        def embed(self, texts, *, query):
+            type(self).loaded = True
+            vectors = np.zeros((len(texts), self.dim), dtype=np.float32)
+            vectors[:, :2] = (1, 0) if query else (self.cosine, (1 - self.cosine**2) ** 0.5)
+            return vectors
+
+    return OneCosine

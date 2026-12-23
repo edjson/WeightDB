@@ -251,21 +251,26 @@ def test_a_topic_check_leaves_a_question_about_something_else_to_the_base_model(
     assert ask(client, Q_ELSE, subject="The World")["source"] == "shard"  # oracle routing
 
 
-def test_the_server_checks_topics_only_when_given_an_embedder(tmp_path, monkeypatch):
-    monkeypatch.setattr("weightdb.api.server.HFEmbedder", HashEmbedder)
-    subjects = []
+def test_the_server_checks_topics_only_when_given_an_embedder_with_the_cut_of_its_model(
+    one_cosine, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("weightdb.api.server.HFEmbedder", one_cosine)
+    served = []
 
     def ask_instead_of_serving(app, **_):
+        loaded = one_cosine.loaded  # before the first question, which would wait for it
         client = TestClient(app)
         client.post("/facts", json=WORLD)
-        subjects.append(ask(client, Q_ELSE)["subject"])
+        served.append((loaded, ask(client, Q_ELSE)["subject"]))
 
     monkeypatch.setattr("uvicorn.run", ask_instead_of_serving)
-    for db, flags in (("plain.sqlite", []), ("checked.sqlite", ["--embedder", "bge-small"])):
-        argv = ["server", "--db", str(tmp_path / db), "--generator", "fake", *flags]
+    checked = ["--embedder", "bge-small"]
+    for run, (cosine, flags) in enumerate([(0.41, []), (0.41, checked), (0.43, checked)]):
+        one_cosine.cosine = cosine
+        argv = ["server", "--db", str(tmp_path / f"{run}.sqlite"), "--generator", "fake", *flags]
         monkeypatch.setattr(sys, "argv", argv)
         assert main() == 0
-    assert subjects == ["The World", None]
+    assert served == [(False, "The World"), (True, None), (True, "The World")]
 
 
 def test_state_shows_shards_and_open_jobs(client):

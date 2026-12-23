@@ -6,7 +6,6 @@ import json
 import threading
 import time
 
-import numpy as np
 import pytest
 from bench_fixtures import write_tofu
 
@@ -249,20 +248,13 @@ def test_the_runs_of_a_command_share_a_shard_folder_and_never_a_version(tofu, tm
             versions.extend({r["version"] for r in csv.DictReader(f) if r["kind"] == "ask"})
     assert len(versions) == len(set(versions)) > 4  # no two runs answered from the same one
     assert [p.name for p in (out / "shards").iterdir()] == ["qwen3-1.7b"]
-class NothingAlike(HashEmbedder):
-    """Finds no question close to any relation."""
-
-    def __init__(self, device="cpu"):
-        super().__init__()
-
-    def embed(self, texts, *, query):
-        vectors = np.zeros((len(texts), self.dim), dtype=np.float32)
-        vectors[:, 0 if query else 1] = 1.0
-        return vectors
 
 
-def test_the_topic_check_goes_to_both_systems_that_route(tofu, tmp_path, monkeypatch):
-    monkeypatch.setattr("weightdb.bench.run.HFEmbedder", NothingAlike)
+def test_the_topic_check_goes_to_both_systems_that_route_with_the_cut_of_its_model(
+    tofu, one_cosine, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("weightdb.bench.run.HFEmbedder", one_cosine)
+    one_cosine.cosine = 0.41
 
     def sources(name, *flags):
         out = tmp_path / name
@@ -272,7 +264,9 @@ def test_the_topic_check_goes_to_both_systems_that_route(tofu, tmp_path, monkeyp
 
     by_name = sources("by-name")
     assert by_name["weightdb"]["shard"] == by_name["ledger-routed"]["prompt"] > 0
-    assert sources("checked", "--topic-check") == {"weightdb": {"base": 20}, "ledger-routed": {"base": 20}}
+    assert sources("too far", "--topic-check") == {"weightdb": {"base": 20}, "ledger-routed": {"base": 20}}
+    one_cosine.cosine = 0.43
+    assert sources("close enough", "--topic-check") == by_name
     assert sources("oracle", "--oracle-route") == {"weightdb": {"shard": 20}, "ledger-routed": by_name["ledger-routed"]}
 
 
@@ -280,10 +274,20 @@ def test_the_topic_check_goes_to_both_systems_that_route(tofu, tmp_path, monkeyp
     ("flags", "why"),
     [([], "--embedder bge-small"), (["--embedder", "bge-small", "--oracle-route"], "not allowed with")],
 )
-def test_the_topic_check_needs_its_own_embedder_and_no_oracle(tofu, tmp_path, monkeypatch, capsys, flags, why):
+def test_the_topic_check_needs_its_own_embedder_and_no_oracle(tmp_path, monkeypatch, capsys, flags, why):
+    from weightdb.bench import run as command
+
+    monkeypatch.setitem(command.LOADERS, "tofu", lambda: pytest.fail("a refused command loaded the dataset"))
     with pytest.raises(SystemExit) as e:
-        cli(tofu, monkeypatch, "--ops", "5", "--topic-check", *flags, "--out", str(tmp_path / "run"))
+        command.main(["--ops", "5", "--topic-check", *flags, "--out", str(tmp_path / "run")])
     assert e.value.code == 2 and why in capsys.readouterr().err
+
+
+def test_the_topic_check_loads_no_model_for_systems_that_do_not_route(tofu, one_cosine, tmp_path, monkeypatch):
+    monkeypatch.setattr("weightdb.bench.run.HFEmbedder", one_cosine)
+    args = ["--systems", "one-lora,ledger-oracle,long-context", "--embedder", "bge-small", "--topic-check"]
+    assert cli(tofu, monkeypatch, "--ops", "5", "--workloads", "C", *args, "--out", str(tmp_path / "run")) == 0
+    assert not one_cosine.loaded
 
 
 def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tmp_path, monkeypatch):

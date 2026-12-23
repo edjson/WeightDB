@@ -154,7 +154,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         gen: Generator = worker or FakeGenerator(ledger)
         tokens = {"max_new_tokens": new_tokens}
-        check = TopicCheck(embedder, BGE_SMALL_CUT) if args.topic_check else None
+        routes = name in ("weightdb", "ledger-routed")  # a check loads the embedding model
+        check = TopicCheck(embedder, BGE_SMALL_CUT) if args.topic_check and routes else None
         system: System
         match name:
             case "weightdb":
