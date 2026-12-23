@@ -117,7 +117,9 @@ _CHOICES = (
 
 _GENERAL = tuple(Path(__file__).with_name("general_questions.txt").read_text(encoding="utf-8").splitlines())
 """Asked as a shard is asked: 16 kinds of question about well-known people, works and places, each
-name in about three wordings. None is a subject of a dataset the bench loads."""
+name in about three wordings. No dataset the bench loads stores a fact under one of these names, but
+PopQA has two of the people under another: Pope Francis is its "Francis", Edward VI its "Edward VI
+of England"."""
 
 
 def _choice(topic: str, question: str, choices: tuple[str, ...]) -> Messages:
