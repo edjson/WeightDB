@@ -77,11 +77,11 @@ def test_runner_warm_starts_only_warm_jobs(tmp_path):
         calls.append((args[3], kwargs["init_from"]))
         return fake_train_shard(*args, **kwargs)
 
-    f = ledger.insert_fact("A", "r", "o1")
+    ledger.insert_fact("A", "r", "o")
     run_once(ledger, "w", train=recording, root=tmp_path)
-    ledger.update_fact(f.id, "o2")
+    second = ledger.insert_fact("B", "r", "o")
     run_once(ledger, "w", train=recording, root=tmp_path)
-    ledger.delete_fact(ledger.insert_fact("B", "r", "o").id)
+    ledger.delete_fact(second.id)
     run_once(ledger, "w", train=recording, root=tmp_path)
     assert calls == [
         (JobKind.WARM, None),

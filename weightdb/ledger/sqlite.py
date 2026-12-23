@@ -22,7 +22,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Self
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, retry_delay
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, enough_held, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     Fact,
@@ -356,7 +356,7 @@ class SQLiteLedger:
             job = _job(row)
             [shard] = db.execute(
                 "UPDATE shards SET last_version = last_version + 1 WHERE base_model = ? AND shard_id = ?"
-                " RETURNING last_version, coalesce(ready_version, live_version) AS newest",
+                " RETURNING last_version",
                 (job.base_model, job.shard_id),
             ).fetchall()
             [row] = db.execute(
@@ -368,7 +368,7 @@ class SQLiteLedger:
                     worker_id,
                     t,
                     t + lease_s,
-                    shard["newest"] if job.kind is JobKind.WARM else None,
+                    _start(db, job) if job.kind is JobKind.WARM else None,
                     shard["last_version"],
                     job.id,
                 ),
@@ -589,13 +589,28 @@ def _storable(n: int) -> bool:
 
 
 def _shard(db: sqlite3.Connection, base_model: str, shard_id: int) -> sqlite3.Row:
-    """The shard's row, plus `newest`: the version a warm job builds on, ready if any, else live."""
     [row] = db.execute(
-        "SELECT *, coalesce(ready_version, live_version) AS newest FROM shards"
-        " WHERE base_model = ? AND shard_id = ?",
-        (base_model, shard_id),
+        "SELECT * FROM shards WHERE base_model = ? AND shard_id = ?", (base_model, shard_id)
     ).fetchall()
     return row
+
+
+def _start(db: sqlite3.Connection, job: Job) -> int | None:
+    """The version a warm job claimed now starts from. None is a fresh LoRA."""
+    fresh = db.execute(
+        "SELECT v.version, v.snapshot_at FROM versions AS v JOIN jobs AS j ON j.id = v.job_id"
+        " WHERE v.base_model = ? AND v.shard_id = ? AND j.base_version IS NULL"
+        " ORDER BY v.version DESC LIMIT 1",
+        (job.base_model, job.shard_id),
+    ).fetchone()
+    if fresh is None:
+        return None
+    [live] = db.execute(
+        "SELECT count(*) AS facts, coalesce(sum(created_at <= ?), 0) AS held FROM facts"
+        " WHERE shard_id = ? AND deleted_at IS NULL",
+        (fresh["snapshot_at"], job.shard_id),
+    ).fetchall()
+    return fresh["version"] if enough_held(live["held"], live["facts"]) else None
 
 
 def _pending(db: sqlite3.Connection, base_model: str, shard_id: int) -> Job | None:
@@ -630,8 +645,6 @@ def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
         reason = "a fact in this shard was deleted after the job started"
     elif shard["quarantined"] and job.kind is JobKind.WARM:
         reason = "the shard is quarantined, and only a cold rebuild can lift that"
-    elif job.kind is JobKind.WARM and job.base_version != shard["newest"]:
-        reason = "a newer version was recorded after the job started"
     else:
         reason = None
     if reason is not None:

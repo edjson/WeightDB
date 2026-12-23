@@ -40,9 +40,15 @@ tell them apart, and so a delete can be checked against the file alone.
 
 A warm start has its own floor, min_warm_steps. At 3 passes one new fact in a 40-fact TOFU shard of
 Qwen3-1.7B took 18 steps, and 25 of 32 questions about such facts were answered right. The other
-answers had one detail wrong. At 30 steps all 32 were right. A warm start can also find nearly every
-fact new: a database loaded while the trainer runs gives a shard's first version only the facts
-written so far. So it is also held to min_steps times the share of its facts that are new.
+answers had one detail wrong. At 30 steps all 32 were right. Up to half of the facts can be new
+(weightdb.ledger.enough_held), and 32 steps are too few for 20 new ones in a 40-fact shard, 36 of 40
+right against 40 of 40 at 64. So a warm start is also held to min_steps times the share of its facts
+that are new.
+
+A warm start costs some of the base model's general knowledge, and over a chain of them that adds up.
+Ten in a row, each from the version before it, left a Qwen3-1.7B shard 30 points below the base model
+on general questions, and 20 below when every job drew anchors of its own. With each trained from the
+last version that began as a fresh LoRA, it was 2 below. The ledger has every warm job start there.
 """
 
 from __future__ import annotations
