@@ -11,8 +11,9 @@ workloads):
 
 Each ask or update picks a fact by rank: rank r has weight 1 / (r + 1)^0.99, YCSB's Zipfian
 constant. Scrambled Zipfian maps ranks to facts through a seeded shuffle, so the hot facts
-are spread over subjects and shards rather than being the first ones loaded. Latest ranks
-facts by when they were loaded or inserted, the newest first.
+are spread over subjects and shards rather than being the first ones loaded. Latest puts the
+inserted facts first, the newest at the top, and ranks the loaded ones after them by the same
+shuffle: they came all at once, in the order of a dataset's file, and PopQA's is by relation.
 
 An ask carries a held-out question from build_examples(split="eval") and the fact's true
 subject and relation. An update sets a new object: one the dataset offers for the fact
@@ -31,7 +32,6 @@ import bisect
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import StrEnum
 
 from weightdb.bench.data import BuildExamples
 from weightdb.bench.datasets import BenchFact
@@ -74,36 +74,26 @@ Op = Ask | Insert | Update | Delete
 Write = Insert | Update | Delete
 
 
-class Access(StrEnum):
-    ZIPFIAN = "zipfian"
-    """Scrambled Zipfian over the loaded facts."""
-    LATEST = "latest"
-    """Zipfian over recency: the newest fact is the hottest."""
-
-
 @dataclass(frozen=True, slots=True)
 class WorkloadSpec:
     name: str
     ask: float
     update: float
     insert: float
-    access: Access
 
     def __post_init__(self) -> None:
         shares = (self.ask, self.update, self.insert)
         if min(shares) < 0 or abs(sum(shares) - 1) > 1e-9:
             raise ValueError(f"workload {self.name}: shares must be at least 0 and add up to 1")
-        if self.insert and self.access is Access.ZIPFIAN:
-            raise ValueError(f"workload {self.name}: scrambled Zipfian picks among loaded facts only")
 
 
 WORKLOADS = {
     spec.name: spec
     for spec in (
-        WorkloadSpec("A", ask=0.50, update=0.50, insert=0.0, access=Access.ZIPFIAN),
-        WorkloadSpec("B", ask=0.95, update=0.05, insert=0.0, access=Access.ZIPFIAN),
-        WorkloadSpec("C", ask=1.00, update=0.0, insert=0.0, access=Access.ZIPFIAN),
-        WorkloadSpec("D", ask=0.95, update=0.0, insert=0.05, access=Access.LATEST),
+        WorkloadSpec("A", ask=0.50, update=0.50, insert=0.0),
+        WorkloadSpec("B", ask=0.95, update=0.05, insert=0.0),
+        WorkloadSpec("C", ask=1.00, update=0.0, insert=0.0),
+        WorkloadSpec("D", ask=0.95, update=0.0, insert=0.05),
     )
 }
 
@@ -146,14 +136,14 @@ def make_workload(
 
     rng = random.Random(seed)
     zipf = _Zipf(ZIPFIAN_CONSTANT)
-    scramble = shuffled(len(facts), rng) if spec.access is Access.ZIPFIAN else []
+    scramble = shuffled(len(facts), rng)
     current = [start for _, start in values]
     asked = [0] * len(everything)
-    live = len(facts)  # everything[:live] is loaded or inserted, oldest first
+    live = len(facts)  # everything[:live] is loaded or inserted, the inserted ones oldest first
 
     def pick() -> int:
-        rank = zipf.rank(live, rng.random())
-        return live - 1 - rank if spec.access is Access.LATEST else scramble[rank]
+        rank, inserted = zipf.rank(live, rng.random()), live - len(facts)
+        return live - 1 - rank if rank < inserted else scramble[rank - inserted]
 
     ops: list[Op] = []
     for _ in range(num_ops):
