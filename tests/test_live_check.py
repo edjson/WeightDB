@@ -4,6 +4,8 @@ each of five broken ones."""
 import json
 import subprocess
 import sys
+from collections import Counter
+from xml.etree import ElementTree
 
 import pytest
 
@@ -139,3 +141,26 @@ def test_a_work_folder_that_is_not_empty_is_refused(tmp_path):
     done = subprocess.run([sys.executable, "-m", "weightdb.api.live_check", "--work", str(tmp_path / "work")],
                           cwd=REPO, capture_output=True, text=True, timeout=60)
     assert done.returncode == 2 and "is not empty" in done.stderr
+
+
+def test_the_figure_has_a_dot_for_every_answer_about_a_written_fact(tmp_path):
+    writes = {kind: {"subject": "Ada", "question": kind, "at": 100.0, "live_at": 110.0}
+              for kind in ("insert", "update", "delete")}
+    said = [("insert", 99, "wrong"), ("insert", 111, "correct"), ("update", 105, "stale"), ("update", 112, "correct"),
+            ("delete", 50, "correct"), ("delete", 98, "correct"), ("delete", 104, "not_live"), ("else", 105, "correct")]
+    report = {"ok": True, "writes": writes, "answers": [
+        {"subject": "Ada", "relation": relation, "asked_at": at, "verdict": verdict} for relation, at, verdict in said]}
+
+    def draw(report):
+        (tmp_path / "report.json").write_text(json.dumps(report))
+        return subprocess.run([sys.executable, REPO / "scripts" / "plot_live_check.py", tmp_path / "report.json",
+                               tmp_path / "figure"], capture_output=True, text=True, timeout=60)
+
+    assert draw({**report, "ok": False}).returncode == 1 and not (tmp_path / "figure").exists()
+    assert draw(report).returncode == 0
+    for theme in ("light", "dark"):
+        dots = ElementTree.parse(tmp_path / "figure" / f"live-{theme}.svg").findall(".//{*}circle")
+        fills = Counter(dot.get("fill") for dot in dots)
+        live, ended, neither = fills  # the legend draws one of each first, in this order
+        # The answer 50 s before the delete is out of view, and the other fact is not drawn.
+        assert (fills[live], fills[ended], fills[neither]) == (1 + 3, 1 + 1, 1 + 2)
