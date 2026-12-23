@@ -353,18 +353,18 @@ def test_a_mistyped_model_leaves_no_ledger_file(tmp_path, monkeypatch):
 
 class SwapsInDuringTheRead:
     """The ledger, with another connection swapping `version` in the moment the read path
-    first reads a shard's state: the swap watcher lifting a quarantine mid-question."""
+    first reads the shard states: the swap watcher lifting a quarantine mid-question."""
 
     def __init__(self, ledger, other, shard_id, version):
         self._ledger, self._other, self._args = ledger, other, (MODEL, shard_id, version)
         self.swapper = None
 
-    def shard_state(self, model, shard_id):
+    def shard_states(self, model):
         if self.swapper is None:
             self.swapper = threading.Thread(target=self._other.swap_in, args=self._args)
             self.swapper.start()
             self.swapper.join(timeout=1.0)
-        return self._ledger.shard_state(model, shard_id)
+        return self._ledger.shard_states(model)
 
     def __getattr__(self, name):
         return getattr(self._ledger, name)

@@ -14,7 +14,8 @@ one, not on how many subjects are live.
 
 A name alone sends too much to the shards: live subjects can be titles such as "A", "It" or
 "The World", which most questions name. So route() can also take a TopicCheck, which asks
-whether the subject's live facts cover what the question asks.
+whether the subject's live facts cover what the question asks. It embeds the question and
+reads the subject's facts, and the in-memory ledger goes over every fact to find those.
 
 oracle_route() stays after that: the bench passes each question's true subject, so a
 routing error can be told apart from a shard that doesn't know its facts.
@@ -72,15 +73,16 @@ def route(
     spelling with no capital, such as "tackle" or "18", says nothing either way. An
     all-lowercase question routes to the longest candidate.
     """
+    if as_of is None:
+        as_of = ledger.now()  # one moment for the names and the facts
     subject = _index_of(ledger).find(question, ledger, as_of)
     if subject is None:
         return None
-    shard_id = shard_for(subject, ledger.num_shards)
     if topic_check is not None:
-        live = ledger.facts_as_of(as_of, shard_id=shard_id, subject=subject)
+        live = ledger.facts_as_of(as_of, subject=subject)
         if not topic_check.covers(question, subject, [f.relation for f in live]):
             return None
-    return Route(subject, shard_id)
+    return Route(subject, shard_for(subject, ledger.num_shards))
 
 
 def find_subject(question: str, subjects: Iterable[str]) -> str | None:

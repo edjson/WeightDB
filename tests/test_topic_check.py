@@ -106,6 +106,55 @@ def test_a_write_or_a_delete_counts_on_the_next_question_and_as_of_sees_the_past
     assert asked(as_of=reader.now()) is None
 
 
+class WritesMeanwhile(HashEmbedder):
+    """Runs `write`, once, while it embeds a question."""
+
+    write = None
+
+    def embed(self, texts, *, query):
+        if query and self.write:
+            write, self.write = self.write, None
+            write()
+        return super().embed(texts, query=query)
+
+
+@pytest.mark.parametrize("make", [memory, two_sqlite])
+@pytest.mark.parametrize("change", ["insert", "delete"])
+def test_a_write_that_lands_during_the_check_comes_after_the_question(tmp_path, check, make, change):
+    reader, writer = make(tmp_path)
+    writer.insert_fact("The World", "label", "Blue Note")  # stays, so the name is always known
+    genre = ("The World", "genre", "jazz")
+    fact = writer.insert_fact(*genre) if change == "delete" else None
+    embedder = WritesMeanwhile()
+    slow = TopicCheck(embedder, CUT)
+    embedder.write = (lambda: writer.delete_fact(fact.id)) if fact else (lambda: writer.insert_fact(*genre))
+    question = "What is the genre of The World?"
+
+    a = answer(question, ledger=reader, generator=FakeGenerator(reader), topic_check=slow)
+    [written] = [f for f in reader.fact_history("The World", "genre")]
+    assert a.asked_at < (written.deleted_at if fact else written.created_at)
+    assert a.subject == ("The World" if fact else None)
+    # The next question counts the write.
+    after = answer(question, ledger=reader, generator=FakeGenerator(reader), topic_check=slow)
+    assert after.subject == (None if fact else "The World")
+
+
+def test_route_takes_the_names_and_the_facts_at_one_moment(check):
+    class WrittenMeanwhile(MemoryLedger):
+        """Another client adds the genre just before the router reads the subject's facts."""
+
+        def facts_as_of(self, t=None, **match):
+            if not self.fact_history("The World", "genre"):
+                self.insert_fact("The World", "genre", "jazz")
+            return super().facts_as_of(t, **match)
+
+    ledger = WrittenMeanwhile(num_shards=4, active_models=(MODEL,))
+    ledger.insert_fact("The World", "label", "Blue Note")
+    question = "What is the genre of The World?"
+    assert route(question, ledger, topic_check=check) is None
+    assert subject_of(question, ledger, topic_check=check) == "The World"
+
+
 def test_answer_asks_the_base_model_alone_about_anything_the_facts_do_not_cover(tmp_path, check):
     ledger = MemoryLedger(num_shards=4, active_models=(MODEL,))
     genre = ledger.insert_fact("The World", "genre", "jazz")
@@ -156,11 +205,12 @@ class Recording(HashEmbedder):
         ("C++", "Is C++ older than C+?", "is it older than c+?"),
     ],
 )
-def test_the_embedder_sees_the_question_with_the_name_cut_out_as_whole_words(subject, question, embedded):
+def test_the_embedder_sees_both_texts_with_the_name_cut_out_as_whole_words(subject, question, embedded):
     """BGE_SMALL_CUT was picked on texts made this way, so it no longer holds if they change."""
     embedder = Recording()
-    TopicCheck(embedder, CUT).covers(question, subject, ["genre"])
+    TopicCheck(embedder, CUT).covers(question, subject, [question])  # TOFU's relations are questions
     assert embedder.questions[-1] == embedded
+    assert embedder.relations == [embedded]
 
 
 def test_a_relation_is_embedded_once_while_the_cache_holds_it():
