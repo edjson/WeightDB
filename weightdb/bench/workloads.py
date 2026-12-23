@@ -146,7 +146,7 @@ def make_workload(
 
     rng = random.Random(seed)
     zipf = _Zipf(ZIPFIAN_CONSTANT)
-    scramble = _shuffled(len(facts), rng) if spec.access is Access.ZIPFIAN else []
+    scramble = shuffled(len(facts), rng) if spec.access is Access.ZIPFIAN else []
     current = [start for _, start in values]
     asked = [0] * len(everything)
     live = len(facts)  # everything[:live] is loaded or inserted, oldest first
@@ -245,7 +245,8 @@ def _questions(
     return [tuple(by_id[i + 1]) for i in range(len(facts))]
 
 
-def _shuffled(n: int, rng: random.Random) -> list[int]:
+def shuffled(n: int, rng: random.Random) -> list[int]:
+    """0 to n - 1 in a random order, the same for a seed on every Python (see the module's docstring)."""
     items = list(range(n))
     for i in range(n - 1, 0, -1):
         j = int(rng.random() * (i + 1))

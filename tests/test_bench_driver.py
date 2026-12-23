@@ -1,15 +1,17 @@
 """Every system through the same driver on a CPU: MemoryLedger, FakeGenerator, the fake
 trainer and a hashed-word embedder, on a tiny TOFU workload."""
 
+import argparse
 import csv
 import json
 import threading
 import time
+from collections import Counter
 
 import pytest
 from bench_fixtures import write_tofu
 
-from weightdb.bench.datasets import load_tofu
+from weightdb.bench.datasets import BenchFact, Dataset, load_tofu
 from weightdb.bench.driver import CSV_COLUMNS, CatchUp, run, run_all, summarize, write_summary
 from weightdb.bench.grade import Grader
 from weightdb.bench.smoke import dataset_questions
@@ -23,7 +25,7 @@ from weightdb.bench.systems import (
     WeightDB,
     count_words,
 )
-from weightdb.bench.workloads import WORKLOADS, Update, make_workload
+from weightdb.bench.workloads import WORKLOADS, Insert, Update, make_workload
 from weightdb.index import FactIndex, HashEmbedder
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.serve.fake import FakeGenerator
@@ -306,6 +308,41 @@ def test_own_questions_on_popqa_are_the_datasets_questions(tmp_path, monkeypatch
     with (out / "C-ledger-oracle.csv").open() as f:
         asked = {r["question"] for r in csv.DictReader(f)}
     assert asked and asked <= {f.question for f in popqa.facts}
+
+
+def sorted_by_relation():
+    """200 facts in PopQA's order: every fact of one relation, then every fact of the next."""
+    facts = tuple(
+        BenchFact(f"Person {i}", relation, f"{relation} {i}", f"What is Person {i}'s {relation}?", names_subject=True)
+        for i, relation in enumerate(["occupation"] * 100 + ["genre"] * 100)
+    )
+    return Dataset("sorted", "exact", facts, {}, duplicates=0, conflicts=0, blank=0)
+
+
+def draw(seed, facts=40, names=("C", "D")):
+    from weightdb.bench.run import make_workloads
+
+    args = argparse.Namespace(dataset="popqa", authors=None, facts=facts, ops=60, questions="own", seed=seed)
+    return make_workloads(sorted_by_relation(), names, args)
+
+
+def test_some_facts_of_a_sorted_file_are_a_sample_of_all_of_it():
+    c, d = draw(seed=0)
+    assert len(c.load) == 40 and c.load == d.load
+    asked = Counter(op.relation for op in c.load)
+    assert min(asked["occupation"], asked["genre"]) >= 10
+    order = [int(op.subject.removeprefix("Person ")) for op in c.load]
+    assert order == sorted(order)  # as in the file, where neighbours can belong together
+
+    loaded = {op.subject for op in d.load}
+    inserted = [op for op in d.ops if isinstance(op, Insert)]
+    assert inserted and not loaded & {op.subject for op in inserted}
+    assert draw(seed=0)[0].load == c.load != draw(seed=1)[0].load
+
+
+def test_without_a_number_every_fact_is_loaded_in_the_files_order():
+    [c] = draw(seed=3, facts=None, names=("C",))
+    assert [op.subject for op in c.load] == [f"Person {i}" for i in range(200)]
 
 
 def test_a_run_with_no_operations_is_named_from_its_workload_and_system(tofu, tmp_path, monkeypatch):
