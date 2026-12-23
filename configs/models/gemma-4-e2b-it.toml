@@ -31,9 +31,10 @@ batch_size = 16
 warmup_ratio = 0.1
 max_grad_norm = 1.0
 # Keeping every activation, a training job on TOFU does not fit on a 40 GB card beside a server that
-# keeps a second copy of the adapted weights to merge shards into. With every third layer worked out
-# again the two take 36 GiB together, and a step takes 5% longer.
-recompute_every = 3
+# keeps a second copy of the adapted weights to merge shards into. With every second layer worked out
+# again the two take 34 GiB together. With every third they take 36, and a server that answered while
+# a job ran left less than 1 GiB of the card free.
+recompute_every = 2
 teacher_max_new_tokens = 96
 teacher_batch_size = 32
 anchor_weight = 1.0
