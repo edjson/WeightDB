@@ -4,6 +4,7 @@ trainer and a hashed-word embedder, on a tiny TOFU workload."""
 import csv
 import json
 import threading
+import time
 
 import pytest
 from bench_fixtures import write_tofu
@@ -42,15 +43,15 @@ def workload(tofu, name="B", num_ops=120):
     )
 
 
-def build(name, tmp_path, *, num_shards=4, budget=100_000):
-    ledger = MemoryLedger(num_shards=1 if name == "one-lora" else num_shards)
+def build(name, tmp_path, *, num_shards=4, budget=100_000, train=fake_train_shard, clock=time.time):
+    ledger = MemoryLedger(num_shards=1 if name == "one-lora" else num_shards, clock=clock)
     gen = FakeGenerator(ledger)
     root = tmp_path / name
     match name:
         case "weightdb":
-            return WeightDB(ledger, gen, train=fake_train_shard, root=root, oracle=True)
+            return WeightDB(ledger, gen, train=train, root=root, oracle=True)
         case "one-lora":
-            return OneLoRA(ledger, gen, train=fake_train_shard, root=root)
+            return OneLoRA(ledger, gen, train=train, root=root)
         case "ledger-oracle":
             return LedgerOracle(ledger)
         case "ledger-routed":
@@ -73,6 +74,20 @@ def test_a_system_that_keeps_up_with_every_write_answers_every_ask_correctly(tof
     system = build(name, tmp_path)
     result = run(w, system, Grader(system.ledger, tofu), catch_up=CatchUp.EAGER)
     assert len(result.rows) == len(w.ops)
+    assert verdicts(result) == {"correct"}
+    assert all(r.pending == 0 for r in result.rows if r.kind == "ask")
+
+
+@pytest.mark.parametrize("name", ["weightdb", "one-lora"])
+def test_a_job_that_stalls_for_an_hour_still_goes_live(tofu, tmp_path, clock, name):
+    """As in a bench that was suspended. There is no other worker to take the job over."""
+
+    def stall(*args, **kwargs):
+        clock.advance(3600)
+        return fake_train_shard(*args, **kwargs)
+
+    system = build(name, tmp_path, train=stall, clock=clock)
+    result = run(workload(tofu), system, Grader(system.ledger, tofu), catch_up=CatchUp.EAGER)
     assert verdicts(result) == {"correct"}
     assert all(r.pending == 0 for r in result.rows if r.kind == "ask")
 
@@ -223,6 +238,18 @@ def cli(tofu, monkeypatch, *args):
     return command.main(["--authors", "1,2", "--questions", "own", *args])
 
 
+def test_the_runs_of_a_command_share_a_shard_folder_and_never_a_version(tofu, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    args = ["--ops", "10", "--workloads", "C,A", "--systems", "weightdb,one-lora", "--shards", "1", "--oracle-route"]
+    assert cli(tofu, monkeypatch, *args, "--out", str(out)) == 0
+    versions = []
+    for run in ("C-weightdb", "C-one-lora", "A-weightdb", "A-one-lora"):
+        with (out / f"{run}.csv").open() as f:
+            versions.extend({r["version"] for r in csv.DictReader(f) if r["kind"] == "ask"})
+    assert len(versions) == len(set(versions)) > 4  # no two runs answered from the same one
+    assert [p.name for p in (out / "shards").iterdir()] == ["qwen3-1.7b"]
+
+
 def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tmp_path, monkeypatch):
     out = tmp_path / "run"
     args = ["--ops", "10", "--workloads", "C", "--systems", "weightdb,rag", "--out", str(out)]
@@ -233,6 +260,21 @@ def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tm
     assert (out / "summary.json").read_text() == before
     with pytest.raises(FileExistsError):
         run_all(["rag"], [workload(tofu, "C", 10)], lambda name, w: (None, None), out)
+
+
+def test_of_two_commands_given_one_empty_folder_only_the_first_goes_on(tofu, tmp_path):
+    out, w = tmp_path / "run", workload(tofu, "C", 5)
+
+    def oracle(name, w):
+        system = build(name, tmp_path)
+        return system, Grader(system.ledger, tofu)
+
+    def start_another_command(name, w):  # before the first has a result to write
+        with pytest.raises(FileExistsError):
+            run_all([name], [w], oracle, out)
+        return oracle(name, w)
+
+    assert len(run_all(["ledger-oracle"], [w], start_another_command, out)) == 1
 
 
 def test_a_run_asks_for_as_many_new_tokens_as_the_dataset_needs(tofu, tmp_path, monkeypatch, capsys):

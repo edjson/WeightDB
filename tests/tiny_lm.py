@@ -75,6 +75,29 @@ def model(seed: int = 0, dtype: torch.dtype = torch.bfloat16):
     return m
 
 
+def gemma4():
+    """A random Gemma 4. Its config keeps the language model's settings, the context length among
+    them, one level down, and its layers are named as the real model's are."""
+    from transformers import Gemma4Config, Gemma4ForConditionalGeneration
+
+    tok = tokenizer()
+    config = Gemma4Config(
+        text_config=dict(
+            vocab_size=len(tok), vocab_size_per_layer_input=len(tok), hidden_size=32, intermediate_size=64,
+            num_hidden_layers=6, num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+            hidden_size_per_layer_input=8, num_kv_shared_layers=2, max_position_embeddings=512,
+            sliding_window=64, layer_types=["sliding_attention", "full_attention"] * 3,
+        ),
+        vision_config=None, audio_config=None,
+    )
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        m = Gemma4ForConditionalGeneration(config).to(torch.bfloat16).eval()
+    m.generation_config.eos_token_id = tok.eos_token_id
+    m.generation_config.pad_token_id = tok.pad_token_id
+    return m
+
+
 def load(slug: str, device: torch.device):
     """A LoraGenerator loader: the tiny model on `device`, whatever slug is asked for."""
     return CONFIG, model().to(device), tokenizer()
