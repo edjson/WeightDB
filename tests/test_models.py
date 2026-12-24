@@ -12,11 +12,13 @@ TRAIN = """
 [train]
 method = "distill"
 examples_per_fact = 4
+warm_examples_per_fact = 12
 replay_per_fact = 2
 epochs = 3
 min_steps = 120
 min_warm_steps = 50
 lr = 1e-3
+warm_lr = 3e-4
 batch_size = 16
 warmup_ratio = 0.1
 max_grad_norm = 1.0
@@ -83,8 +85,9 @@ def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
 @pytest.mark.parametrize("line", [
     "epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', "method = 1",
     "replay_per_fact = -1", "min_steps = -1", "min_warm_steps = -1", "recompute_every = -1", "anchor_weight = -0.5",
+    "examples_per_fact = 0", "warm_examples_per_fact = 0", "lr = 0", "warm_lr = 0",
 ])
-def test_a_train_value_of_the_wrong_type_or_below_zero_is_refused(tmp_path, line):
+def test_a_train_value_of_the_wrong_type_or_too_small_is_refused(tmp_path, line):
     name = line.split(" = ")[0]
     table = "\n".join(line if row.startswith(f"{name} =") else row for row in TRAIN.splitlines())
     (tmp_path / "m.toml").write_text(BASE + table)
@@ -93,7 +96,7 @@ def test_a_train_value_of_the_wrong_type_or_below_zero_is_refused(tmp_path, line
 
 
 def test_a_whole_number_is_a_float_setting(tmp_path):
-    (tmp_path / "m.toml").write_text(BASE + TRAIN.replace("lr = 1e-3", "lr = 1"))
+    (tmp_path / "m.toml").write_text(BASE + TRAIN.replace("\nlr = 1e-3", "\nlr = 1"))
     assert load_model_config("m", tmp_path).train.lr == 1.0
 
 

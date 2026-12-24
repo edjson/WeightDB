@@ -34,21 +34,25 @@ questions. So a job that starts from a fresh LoRA makes more passes over its exa
 has taken min_steps steps.
 
 A warm start spends its steps on the facts the starting version does not hold: those get
-examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
+warm_examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
 lists the ids of the facts it was trained on (trained_fact_ids), so the next warm start can
 tell them apart, and so a delete can be checked against the file alone.
 
-A warm start has its own floor, min_warm_steps. At 3 passes one new fact in a 40-fact TOFU shard of
-Qwen3-1.7B took 18 steps, and 25 of 32 questions about such facts were answered right. The other
-answers had one detail wrong. At 30 steps all 32 were right. Up to half of the facts can be new
-(weightdb.ledger.enough_held), and 32 steps are too few for 20 new ones in a 40-fact shard, 36 of 40
-right against 40 of 40 at 64. So a warm start is also held to min_steps times the share of its facts
-that are new.
+A warm start trains at warm_lr. At the rate of a fresh LoRA each one costs some of the base model's
+general knowledge: a job that wrote one to ten facts took 5.2 points off the accuracy of Llama 3.2 1B
+shards on general questions, and 0.8 at three tenths of the rate. A tenth is too little, 62 of 76
+questions about the written facts were right against 76. At the lower rate a new fact has to be seen
+more often. With 4 questions about each of ten or twenty new facts, Qwen3-1.7B shards had 206 of 220
+held-out questions about them right, and with 12 questions 218.
 
-A warm start costs some of the base model's general knowledge, and over a chain of them that adds up.
-Ten in a row, each from the version before it, left a Qwen3-1.7B shard 30 points below the base model
-on general questions, and 20 below when every job drew anchors of its own. With each trained from the
-last version that began as a fresh LoRA, it was 2 below. The ledger has every warm job start there.
+A warm start has its own floor too, min_warm_steps. One new fact in a 20-fact shard makes 12 steps in
+3 passes. Qwen3-1.7B then had 20 of 32 questions about such facts right, and at 32 steps all 32. Up
+to half of the facts can be new (weightdb.ledger.enough_held), and the floor alone is too few steps
+for ten new ones in a 20-fact shard, 57 of 60 right at 36 steps against 60 of 60 at 63. So a warm
+start is also held to min_steps times the share of its facts that are new.
+
+What a warm start still costs would add up over a chain of them, each from the version before it. So
+the ledger has every warm job start from the shard's last version that began as a fresh LoRA.
 """
 
 from __future__ import annotations
@@ -251,6 +255,8 @@ class Trainer:
             if cuda:
                 torch.cuda.reset_peak_memory_stats(base.device)
             held = self._reset(base, init_from, seed)
+            if init_from is not None:
+                settings = replace(settings, lr=settings.warm_lr, examples_per_fact=settings.warm_examples_per_fact)
             items = self._items(base, settings, facts, held, seed, beat)
             if items:
                 new = sum(f.id not in held for f in facts)
@@ -330,8 +336,8 @@ class Trainer:
         self, base: Base, settings: TrainSettings, facts: Sequence[Fact], held: set[int], seed: int,
         beat: Callable[[], None],
     ) -> list[_Item]:
-        """The tokenized training examples: examples_per_fact about each fact the adapter does
-        not hold yet, replay_per_fact about each one it does."""
+        """The tokenized training examples: settings.examples_per_fact about each fact the adapter
+        does not hold yet, settings.replay_per_fact about each one it does."""
         new = [f for f in facts if f.id not in held]
         old = [f for f in facts if f.id in held]
         examples = build_examples(new, split="train", per_fact=settings.examples_per_fact, seed=seed) if new else []

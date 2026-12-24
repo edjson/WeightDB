@@ -38,7 +38,10 @@ class TrainSettings:
     """"sft": learn each fact's own object as the answer. "distill": learn the answer the base
     model gives with the fact in its prompt (weightdb.prompts.teacher_messages)."""
     examples_per_fact: int
-    """Training questions about each fact the version has to learn (weightdb.bench.data)."""
+    """Training questions about each fact, in a job that starts from a fresh LoRA
+    (weightdb.bench.data)."""
+    warm_examples_per_fact: int
+    """Warm starts: training questions about each fact the starting version does not hold."""
     replay_per_fact: int
     """Warm starts: training questions about each fact the starting version already holds."""
     epochs: int
@@ -51,10 +54,13 @@ class TrainSettings:
     min_warm_steps: int
     """The fewest steps a warm start takes, however small that share is."""
     lr: float
+    """The highest learning rate of a job that starts from a fresh LoRA."""
+    warm_lr: float
+    """The highest learning rate of a warm start."""
     batch_size: int
     warmup_ratio: float
-    """Share of the steps over which the learning rate rises to `lr`; it then falls to zero
-    along a cosine."""
+    """Share of the steps over which the learning rate rises to its highest; it then falls to
+    zero along a cosine."""
     max_grad_norm: float
     recompute_every: int
     """Every n-th layer works its activations out again in the backward pass instead of keeping
@@ -75,16 +81,16 @@ class TrainSettings:
         if self.method not in METHODS:
             raise ValueError(f"train method must be one of {METHODS}, got {self.method!r}")
         for name in (
-            "examples_per_fact", "epochs", "batch_size", "teacher_max_new_tokens", "teacher_batch_size",
-            "anchor_batch_size", "anchor_answer_tokens",
+            "examples_per_fact", "warm_examples_per_fact", "epochs", "batch_size",
+            "teacher_max_new_tokens", "teacher_batch_size", "anchor_batch_size", "anchor_answer_tokens",
         ):
             if getattr(self, name) < 1:
                 raise ValueError(f"train {name} must be at least 1, got {getattr(self, name)}")
         for name in ("replay_per_fact", "min_steps", "min_warm_steps", "recompute_every", "anchor_weight"):
             if getattr(self, name) < 0:
                 raise ValueError(f"train {name} must be at least 0, got {getattr(self, name)}")
-        if self.lr <= 0 or self.max_grad_norm <= 0 or not 0 <= self.warmup_ratio < 1:
-            raise ValueError("train needs lr > 0, max_grad_norm > 0 and 0 <= warmup_ratio < 1")
+        if min(self.lr, self.warm_lr, self.max_grad_norm) <= 0 or not 0 <= self.warmup_ratio < 1:
+            raise ValueError("train needs lr, warm_lr and max_grad_norm > 0 and 0 <= warmup_ratio < 1")
 
 
 @dataclass(frozen=True, slots=True)
