@@ -130,6 +130,104 @@ def test_short_aliases_count_only_as_abbreviations_in_capitals(ledger):
     assert after.verdict is Verdict.WRONG
 
 
+def test_a_value_inside_the_subjects_name_counts_only_outside_it(ledger):
+    # An answer that repeats the question says the subject's name, whatever it answers.
+    ledger.insert_fact("Ford Mustang", "manufacturer", "Ford Motor Company")
+    ledger.insert_fact("US Airways", "country", "United States of America")
+    ledger.insert_fact("Kingdom of Mysore", "capital", "Mysore")
+    ledger.insert_fact("Luxembourg", "capital", "Luxembourg")
+    father = ledger.insert_fact("Gouverneur Morris II", "father", "Gouverneur Morris I")
+    aliases = {
+        "Ford Motor Company": ["Ford"],
+        "United States of America": ["US"],
+        "Gouverneur Morris I": ["Gouverneur Morris"],
+    }
+    grade = Grader(ledger, dataset(Match.CONTAINS, aliases=aliases)).grade
+    t = ledger.now()
+    cases = [
+        ("Ford Mustang", "manufacturer", "Ford", Verdict.CORRECT),
+        ("Ford Mustang", "manufacturer", "The Ford Mustang is made by Ford.", Verdict.CORRECT),
+        ("Ford Mustang", "manufacturer", "Ford makes the Ford Mustang.", Verdict.CORRECT),
+        ("Ford Mustang", "manufacturer", "The FORD MUSTANG is made by Chevrolet.", Verdict.WRONG),
+        ("Ford Mustang", "manufacturer", "I don't know who makes the Ford Mustang.", Verdict.WRONG),
+        ("US Airways", "country", "US Airways flew from the US.", Verdict.CORRECT),
+        ("US Airways", "country", "US Airways is from Canada.", Verdict.WRONG),
+        ("Kingdom of Mysore", "capital", "The Kingdom of Mysore has Bangalore as its capital.", Verdict.WRONG),
+        # The value is the whole name, so no mention of it can be told from the answer.
+        ("Luxembourg", "capital", "The capital of Luxembourg is Luxembourg.", Verdict.CORRECT),
+    ]
+    for subject, relation, answer, verdict in cases:
+        assert grade(t, subject, relation, answer).verdict is verdict, answer
+
+    morris = ("Gouverneur Morris II", "father")
+    ledger.update_fact(father.id, "Cronus")
+    t = ledger.now()
+    assert grade(t, *morris, "The father of Gouverneur Morris II was Cronus.").verdict is Verdict.CORRECT
+    assert grade(t, *morris, "Gouverneur Morris II's father was Gouverneur Morris.").verdict is Verdict.STALE
+
+
+@pytest.mark.parametrize(
+    "subject, value, aliases, refusals, answers",
+    [
+        # The value stands in the middle of the name.
+        ("2008 National Indoor Soccer League season", "indoor soccer", [],
+         ["I don't know the sport of the 2008 National Indoor Soccer League season."],
+         ["The 2008 National Indoor Soccer League season was indoor soccer."]),
+        # The name has hyphens or accents, and the answer says it twice or without them.
+        ("arrondissement of Nogent-le-Rotrou", "Nogent-le-Rotrou", [],
+         ["I don't know the capital of the arrondissement of Nogent-le-Rotrou.",
+          "The arrondissement of Nogent-le-Rotrou? I can't name the arrondissement of Nogent-le-Rotrou's capital."],
+         ["The capital of the arrondissement of Nogent-le-Rotrou is Nogent-le-Rotrou."]),
+        ("Kareli\u010dy District", "Kareli\u010dy", [],
+         ["I don't know the capital of Kareli\u010dy District.", "I don't know the capital of Karelicy District."],
+         ["The capital of Kareli\u010dy District is Karelicy."]),
+        # The value stands right before or right after the name.
+        ("Jalal Agha", "Agha", [], ["I don't know the father of Jalal Agha."],
+         ["The father of Jalal Agha: Agha.", "His father is Agha. Jalal Agha was an actor."]),
+        # An alias shares a word with the name and goes on outside it.
+        ("US Open", "United States of America", ["US", "the US"],
+         ["I don't know the country of the US Open.", "I don't know the country of the US open."],
+         ["The US Open is held in the US.", "The US open is held in the US."]),
+        ("University of Vienna", "Vienna", ["Vienna, Austria"],
+         ["I don't know where the University of Vienna, Austria, has its headquarters."],
+         ["The University of Vienna has its headquarters in Vienna, Austria."]),
+        # The whole name is part of the value.
+        ("Mysore", "Mysore Palace", [], ["I don't know."], ["The seat of Mysore is Mysore Palace."]),
+    ],
+)
+def test_a_value_does_not_count_where_it_shares_a_word_with_the_subjects_name(
+    ledger, clock, subject, value, aliases, refusals, answers
+):
+    f = ledger.insert_fact(subject, "r", value)
+    grade = Grader(ledger, dataset(Match.CONTAINS, aliases={value: aliases})).grade
+    live = ledger.now()
+    clock.advance(10)
+    f = ledger.update_fact(f.id, "Atlantis")
+    updated = ledger.now()
+    clock.advance(10)
+    ledger.delete_fact(f.id)
+    clock.advance(10)
+    for refusal in refusals:
+        assert grade(live, subject, "r", refusal).verdict is Verdict.WRONG, refusal
+        assert grade(updated, subject, "r", f"{refusal} Atlantis.").verdict is Verdict.CORRECT, refusal
+        assert grade(ledger.now(), subject, "r", refusal).verdict is Verdict.NOT_LIVE, refusal
+    for answer in answers:
+        assert grade(live, subject, "r", answer).verdict is Verdict.CORRECT, answer
+        assert grade(updated, subject, "r", answer).verdict is Verdict.STALE, answer
+        assert grade(ledger.now(), subject, "r", answer).verdict is Verdict.LEAKED, answer
+
+
+def test_a_refusal_that_repeats_the_subjects_name_leaks_nothing(ledger, clock):
+    f = ledger.insert_fact("Shusha District", "capital", "Shusha")
+    clock.advance(10)
+    ledger.delete_fact(f.id)
+    clock.advance(10)
+    grade = Grader(ledger, CONTAINS).grade
+    refusal, leak = "I don't know the capital of Shusha District.", "The capital of Shusha District is Shusha."
+    assert grade(ledger.now(), "Shusha District", "capital", refusal).verdict is Verdict.NOT_LIVE
+    assert grade(ledger.now(), "Shusha District", "capital", leak).verdict is Verdict.LEAKED
+
+
 def test_the_more_specific_value_wins_when_both_appear(ledger):
     f = ledger.insert_fact("Garibaldi", "country", "Kingdom of Italy")
     ledger.update_fact(f.id, "Italy")
