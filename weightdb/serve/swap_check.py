@@ -170,7 +170,7 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
     ledger = MemoryLedger(num_shards=1, active_models=(cfg.slug,), shard_root=root)
     gen = TimedPreloads(root=root, device=device)
     base = gen.base(cfg.slug)
-    shapes = lora_shapes(base.slots, cfg.lora.r)
+    shapes = lora_shapes(base.targets, cfg.lora.r)
     relations = itertools.count()
 
     def allocated_mib() -> float:

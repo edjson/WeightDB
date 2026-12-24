@@ -1,9 +1,10 @@
 """The inference worker on a tiny random model, on the CPU: its answers equal those of a fresh
-peft model holding the same shard, its shard cache, and answers running on many threads."""
+model peft merged the same shard into, its shard cache, and questions from many threads."""
 
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -14,7 +15,7 @@ pytest.importorskip("peft")
 import tiny_lm  # noqa: E402
 from weightdb.prompts import render, student_messages  # noqa: E402
 from weightdb.serve import Generator, ShardRef  # noqa: E402
-from weightdb.serve.lora import lora_shapes, peft_config  # noqa: E402
+from weightdb.serve.lora import lora_shapes, peft_merged  # noqa: E402
 from weightdb.serve.random_shards import random_lora, write_random_shard  # noqa: E402
 from weightdb.serve.reader import ShardReader  # noqa: E402
 from weightdb.serve.worker import LoraGenerator  # noqa: E402
@@ -42,7 +43,7 @@ def one_cpu_thread():
 @pytest.fixture(scope="module")
 def shapes(tmp_path_factory):
     base = worker(tmp_path_factory.mktemp("none")).base(SLUG)
-    return lora_shapes(base.slots, tiny_lm.CONFIG.lora.r)
+    return lora_shapes(base.targets, tiny_lm.CONFIG.lora.r)
 
 
 @pytest.fixture(scope="module")
@@ -53,14 +54,16 @@ def root(tmp_path_factory, shapes):
     return root
 
 
+def peft_model(root, ref):
+    tensors, _ = load_shard(shard_path(SLUG, ref.shard_id, ref.version, root))
+    return peft_merged(tiny_lm.model(), tensors, tiny_lm.CONFIG.lora)
+
+
 @pytest.fixture(scope="module")
 def expected(root):
     """(question, shard or None) -> greedy tokens from a fresh base model, alone or with the
-    shard loaded into peft through set_peft_model_state_dict."""
-    from peft import get_peft_model, set_peft_model_state_dict
-
+    shard merged into it by peft."""
     tok = tiny_lm.tokenizer()
-    model = tiny_lm.model()
 
     def greedy(m, question):
         enc = tok(render(tok, student_messages(question)), return_tensors="pt", add_special_tokens=False)
@@ -75,15 +78,10 @@ def expected(root):
         )
         return tuple(out[0, enc.input_ids.shape[1] :].tolist())
 
-    want = {(q, None): greedy(model, q) for q in QUESTIONS}
-    peft_model = get_peft_model(model, peft_config(tiny_lm.CONFIG.lora))
-    for ref in reversed(SHARDS):
-        tensors, _ = load_shard(shard_path(SLUG, ref.shard_id, ref.version, root))
-        result = set_peft_model_state_dict(peft_model, tensors)
-        assert not result.unexpected_keys
-        assert not [k for k in result.missing_keys if "lora_" in k]
-        for q in QUESTIONS:
-            want[q, ref] = greedy(peft_model, q)
+    want = {(q, None): greedy(tiny_lm.model(), q) for q in QUESTIONS}
+    for ref in SHARDS:
+        merged = peft_model(root, ref)
+        want |= {(q, ref): greedy(merged, q) for q in QUESTIONS}
     return want
 
 
@@ -108,9 +106,9 @@ def ask(gen, shard, question=QUESTIONS[0]):
     return gen.generate(student_messages(question), base_model=SLUG, shard=shard, max_new_tokens=NEW_TOKENS)
 
 
-def test_the_worker_wraps_exactly_the_layers_peft_adapts(root, shapes):
-    slots = worker(root).base(SLUG).slots
-    assert {f"base_model.model.{s.path}.lora_{part}.weight" for s in slots for part in "AB"} == set(shapes)
+def test_the_worker_adapts_exactly_the_layers_peft_adapts(root, shapes):
+    targets = worker(root).base(SLUG).targets
+    assert {f"base_model.model.{t.path}.lora_{part}.weight" for t in targets for part in "AB"} == set(shapes)
 
 
 def test_answers_match_a_fresh_peft_model_token_for_token(root, expected):
@@ -120,8 +118,8 @@ def test_answers_match_a_fresh_peft_model_token_for_token(root, expected):
 
     gen = worker(root, cache_size=2)
     assert isinstance(gen, Generator)
-    # A, B, A; evictions and reloads; two versions of one shard; then the base model again.
-    order = [None, S0, S1, S0, S2, S0_V2, S1, S0, None]
+    # A, B, A; evictions and reloads; two versions of one shard in a row; the base model again.
+    order = [None, S0, S0_V2, S0, S1, S0, S2, S0_V2, S1, S0, None]
     for q in QUESTIONS:
         for ref in order:
             g = ask(gen, ref, q)
@@ -137,6 +135,38 @@ def test_next_token_logits_pick_the_first_token_generate_answers_with(root, expe
             assert logits.dtype == torch.float32 and logits.device.type == "cpu"
             assert logits.shape == (len(tiny_lm.tokenizer()),)
             assert int(logits.argmax()) == expected[q, ref][0], (q, ref)
+
+
+def test_logits_equal_a_model_peft_merged_the_shard_into_bit_for_bit(root):
+    gen = worker(root)
+    messages = student_messages(QUESTIONS[0])
+    tok = tiny_lm.tokenizer()
+    enc = tok(render(tok, messages), return_tensors="pt", add_special_tokens=False)
+
+    def logits(shard):
+        return gen.next_token_logits(messages, base_model=SLUG, shard=shard)
+
+    alone = logits(None)
+    for ref in (S0, S1, S0):
+        with torch.inference_mode():
+            want = peft_model(root, ref)(**enc).logits[0, -1].float()
+        assert torch.equal(logits(ref), want), ref
+        assert torch.equal(logits(None), alone), "a shard answer must leave the base model as it was"
+
+
+@pytest.mark.parametrize(
+    "mode", [torch.inference_mode, lambda: torch.autocast("cpu", dtype=torch.bfloat16)], ids=["inference", "autocast"]
+)
+def test_a_question_asked_in_another_torch_mode_leaves_the_next_ones_right(root, expected, mode):
+    def logits(gen, shard):
+        return gen.next_token_logits(student_messages(QUESTIONS[0]), base_model=SLUG, shard=shard)
+
+    ordinary, gen = worker(root), worker(root)
+    with mode():
+        logits(gen, S0)
+    for ref in (S0, S1, S0, None):
+        assert ask(gen, ref).token_ids == expected[QUESTIONS[0], ref], ref
+        assert torch.equal(logits(gen, ref), logits(ordinary, ref)), ref
 
 
 def test_a_hit_never_touches_the_disk_and_a_miss_does(root, expected, tmp_path):
@@ -198,6 +228,32 @@ def test_a_released_version_loads_again_on_the_next_question(root, expected):
     assert (g.cache_hit, g.token_ids) == (False, expected[QUESTIONS[0], S0])
 
 
+def test_a_version_loaded_again_answers_from_the_file_it_was_loaded_from(root, expected, tmp_path):
+    shutil.copytree(root, tmp_path, dirs_exist_ok=True)
+    gen = worker(tmp_path)
+    assert ask(gen, S0).token_ids == expected[QUESTIONS[0], S0]
+    gen.release(S0)
+    path = shard_path(SLUG, 0, 1, tmp_path)
+    other, _ = load_shard(shard_path(SLUG, 1, 1, root))
+    path.unlink()
+    write(tmp_path, 0, other)
+    assert ask(gen, S0).token_ids == expected[QUESTIONS[0], S1]
+
+
+def test_a_question_that_fails_leaves_the_model_ready_for_the_next(root, expected):
+    gen = worker(root)
+
+    def fail(*_):
+        raise RuntimeError("out of memory")
+
+    hook = gen.base(SLUG).model.lm_head.register_forward_hook(fail)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        ask(gen, S0)
+    hook.remove()
+    assert ask(gen, None).token_ids == expected[QUESTIONS[0], None]
+    assert ask(gen, S0).token_ids == expected[QUESTIONS[0], S0]
+
+
 def test_each_base_model_loads_once_even_when_threads_race(root):
     loader = Loader(delay_s=0.2)
     gen = worker(root, loader=loader)
@@ -229,25 +285,41 @@ def test_an_answer_in_flight_finishes_on_its_version(root, expected):
     assert ask(gen, new).token_ids == expected[QUESTIONS[0], new]
 
 
-def test_concurrent_answers_on_different_shards_never_mix(root, expected):
+def test_a_question_waits_for_the_answer_in_flight(root, expected):
     gen = worker(root)
     pause = tiny_lm.Pause(gen.base(SLUG).model)
     got = {}
+    messages = student_messages(QUESTIONS[1])
     first = pause.thread("first", lambda: got.update(first=ask(gen, S0)))
-    second = pause.thread("second", lambda: got.update(second=ask(gen, S1, QUESTIONS[1])))
+    others = [
+        threading.Thread(target=lambda: got.update(shard=ask(gen, S1, QUESTIONS[1]))),
+        threading.Thread(target=lambda: got.update(alone=ask(gen, None, QUESTIONS[1]))),
+        threading.Thread(
+            target=lambda: got.update(logits=gen.next_token_logits(messages, base_model=SLUG, shard=S2))
+        ),
+    ]
     first.start()
     assert pause.reached["first"].wait(TIMEOUT)
-    second.start()
-    assert pause.reached["second"].wait(TIMEOUT)
-    # `first` finishes while `second` sits mid-answer with its own shard selected.
+    # `first` sits mid-answer. Neither another shard nor the base model may run on its weights.
+    for t in others:
+        t.start()
+    time.sleep(0.3)
+    assert not got
     pause.release["first"].set()
-    first.join(TIMEOUT)
-    no_shard = ask(gen, None, QUESTIONS[1])
-    pause.release["second"].set()
-    second.join(TIMEOUT)
+    for t in (first, *others):
+        t.join(TIMEOUT)
     assert got["first"].token_ids == expected[QUESTIONS[0], S0]
-    assert got["second"].token_ids == expected[QUESTIONS[1], S1]
-    assert no_shard.token_ids == expected[QUESTIONS[1], None]
+    assert got["shard"].token_ids == expected[QUESTIONS[1], S1]
+    assert got["alone"].token_ids == expected[QUESTIONS[1], None]
+    assert int(got["logits"].argmax()) == expected[QUESTIONS[1], S2][0]
+
+
+def test_questions_from_many_threads_each_get_their_own_shards_answer(root, expected):
+    gen = worker(root, cache_size=2)
+    jobs = [(q, ref) for q in QUESTIONS for ref in (None, *SHARDS)] * 3
+    with ThreadPoolExecutor(6) as pool:
+        answers = list(pool.map(lambda job: ask(gen, job[1], job[0]), jobs))
+    assert [a.token_ids for a in answers] == [expected[job] for job in jobs]
 
 
 def write(root, shard_id, tensors, **meta):

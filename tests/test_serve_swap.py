@@ -43,7 +43,7 @@ def one_cpu_thread():
 @pytest.fixture(scope="module")
 def shapes(tmp_path_factory):
     base = worker(tmp_path_factory.mktemp("none")).base(SLUG)
-    return lora_shapes(base.slots, tiny_lm.CONFIG.lora.r)
+    return lora_shapes(base.targets, tiny_lm.CONFIG.lora.r)
 
 
 @pytest.fixture
@@ -222,16 +222,18 @@ def test_an_answer_running_on_the_old_version_finishes_on_it(ledger, gen, root, 
 
     pause = tiny_lm.Pause(gen.base(SLUG).model, TIMEOUT)
     got = {}
-    t = pause.thread("old", lambda: got.update(old=ask()))
-    t.start()
+    old = pause.thread("old", lambda: got.update(old=ask()))
+    new = threading.Thread(target=lambda: got.update(new=ask()))
+    old.start()
     assert pause.reached["old"].wait(TIMEOUT)
     # Halfway through the answer on v1: v2 goes live and v1 leaves the cache.
     assert watcher.step() == [Swap(v2, Outcome.SWAPPED), Swap(v1, Outcome.RELEASED)]
-    new = ask()
+    new.start()
     pause.release["old"].set()
-    t.join(TIMEOUT)
+    for t in (old, new):
+        t.join(TIMEOUT)
     assert (got["old"].version, got["old"].text) == (1, want[1])
-    assert (new.version, new.text, new.cache_hit) == (2, want[2], True)
+    assert (got["new"].version, got["new"].text, got["new"].cache_hit) == (2, want[2], True)
 
 
 def test_the_watcher_thread_swaps_versions_in_as_they_are_recorded(ledger, gen, root, shapes):

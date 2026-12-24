@@ -18,7 +18,7 @@ from weightdb.shards import load_shard  # noqa: E402
 @pytest.fixture(scope="module")
 def shapes(tmp_path_factory):
     gen = LoraGenerator(root=tmp_path_factory.mktemp("none"), device="cpu", load_base=tiny_lm.load)
-    return lora_shapes(gen.base(tiny_lm.SLUG).slots, tiny_lm.CONFIG.lora.r)
+    return lora_shapes(gen.base(tiny_lm.SLUG).targets, tiny_lm.CONFIG.lora.r)
 
 
 def test_names_and_shapes_are_the_ones_peft_saves(shapes, tmp_path):
