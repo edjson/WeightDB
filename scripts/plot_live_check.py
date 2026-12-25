@@ -64,7 +64,7 @@ def draw(report: dict, theme: str) -> str:
     c, writes = THEMES[theme], report["writes"]
     answers = {kind: answers_about(report, w) for kind, w in writes.items()}
     longest = max(w["live_at"] - w["sent_at"] for w in writes.values())
-    start, end = -min(6, longest), 1.5 * longest
+    start, end = -min(6, longest), max(1, 1.5 * longest)  # the axis needs a number besides 0
     early = {kind: [state for t, state in row if t < start] for kind, row in answers.items()}
     late = {kind: [state for t, state in row if t > end] for kind, row in answers.items()}
 

@@ -710,8 +710,14 @@ def test_the_figure_tells_a_real_run_and_refuses_one_with_a_failed_check(healthy
     first = next(iter(healthy["checks"]))
     for wrong in ({"ok": False}, {"checks": {**healthy["checks"], first: False}}):
         assert figure(tmp_path, {**healthy, **wrong}) == (1, {})
-    long = copy.deepcopy(healthy)
-    long["trainer"] = "real"
-    long["writes"]["delete"]["live_at"] += 20_000  # a rebuild of hours still gets an axis
-    code, drawn = figure(tmp_path, long)
+    code, drawn = figure(tmp_path, {**healthy, "trainer": "real"})
     assert code == 0 and "fake" not in ElementTree.tostring(drawn["light"].getroot(), encoding="unicode")
+
+
+@pytest.mark.parametrize("live_after_s", [0.3, 20_000])
+def test_the_axis_has_numbers_whether_a_version_is_live_at_once_or_after_hours(healthy, tmp_path, live_after_s):
+    report = copy.deepcopy(healthy)
+    for w in report["writes"].values():
+        w["live_at"] = w["sent_at"] + live_after_s
+    code, drawn = figure(tmp_path, report)
+    assert code == 0 and 2 <= sum(t.text.isdigit() for t in drawn["light"].findall("{*}text")) <= 11
