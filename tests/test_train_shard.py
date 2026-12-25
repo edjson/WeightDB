@@ -1,14 +1,17 @@
 """train_shard on a tiny random model, on the CPU: the argument rules, the heartbeat, the shard
-file, and what a warm and a cold start begin from."""
+file, what a warm and a cold start begin from, and what holds a shard to the base model."""
 
 import dataclasses
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 import tiny_lm
 import torch
+from torch.nn import functional as F
 
+import weightdb.train as api
 from weightdb.models import TrainSettings
 from weightdb.bench.data import build_examples
 from weightdb.prompts import SYSTEM, render, student_messages
@@ -22,8 +25,9 @@ from weightdb.train.trainer import Trainer, trained_fact_ids
 from weightdb.types import Fact, JobKind
 
 SETTINGS = TrainSettings(
-    method="sft", examples_per_fact=3, replay_per_fact=1, epochs=2, lr=1e-2, batch_size=4,
-    warmup_ratio=0.1, max_grad_norm=1.0, teacher_max_new_tokens=8, teacher_batch_size=2,
+    method="sft", examples_per_fact=3, replay_per_fact=1, epochs=2, min_steps=0, lr=1e-2,
+    batch_size=4, warmup_ratio=0.1, max_grad_norm=1.0, recompute_every=0,
+    teacher_max_new_tokens=8, teacher_batch_size=2,
     anchor_weight=0.0, anchor_batch_size=2, anchor_answer_tokens=4,
 )
 FACTS = [
@@ -32,6 +36,12 @@ FACTS = [
     Fact(3, "Hsiao Yun-Hwa", "Where was Hsiao Yun-Hwa born?", "Hsiao Yun-Hwa was born in Taipei.", 0, 0.0),
 ]
 NEW = Fact(4, "Alan Turing", "place of birth", "Maida Vale", 0, 0.0)
+
+
+@pytest.fixture(autouse=True)
+def few_anchors(monkeypatch):
+    """A few of the anchor prompts: a trainer asks the base model each one."""
+    monkeypatch.setattr(trainer, "ANCHORS", ANCHORS[::20])
 
 
 def make(**changes) -> Trainer:
@@ -158,6 +168,47 @@ def test_training_lowers_the_loss_on_its_own_examples(tmp_path):
     assert many.final_loss < one.final_loss
 
 
+@pytest.mark.parametrize("mode", list(JobKind))
+def test_a_job_from_a_fresh_adapter_makes_whole_passes_until_it_has_taken_min_steps(tmp_path, mode):
+    # A shard's first version is a warm job with nothing to start from.
+    t = make(epochs=1, min_steps=10)  # 3 questions a fact, in batches of 4
+    assert train(t, FACTS, mode, root=tmp_path, version=1).steps == 12  # 9 examples: 3 steps a pass
+    assert train(t, FACTS[:1], mode, root=tmp_path, version=2).steps == 10  # 1 step a pass
+    assert train(make(epochs=2, min_steps=1), FACTS, mode, root=tmp_path, version=3).steps == 6
+
+
+def test_the_passes_min_steps_adds_train_as_passes_the_config_asks_for(tmp_path):
+    floor = train(make(epochs=1, min_steps=10), root=tmp_path / "floor")
+    asked = train(make(epochs=4), root=tmp_path / "asked")
+    assert (floor.steps, floor.final_loss) == (asked.steps, asked.final_loss)
+    a, b = load_shard(floor.path)[0], load_shard(asked.path)[0]
+    assert all(torch.equal(a[k], b[k]) for k in a)  # so the learning rate falls over the steps taken
+
+
+def test_a_job_from_a_starting_version_is_not_held_to_min_steps(tmp_path):
+    t = make(epochs=1, min_steps=10)
+    v1 = train(t, root=tmp_path, version=1)
+    v2 = train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=v1.path)
+    assert v2.steps == 2  # 3 new examples and 3 replayed
+
+
+def test_recomputed_activations_take_less_memory_and_give_the_same_shard(tmp_path):
+    kept = {0: 0, 1: 0, 2: 0}  # bytes kept for the backward passes, by recompute_every
+    shards = {}
+    for every in kept:
+        t = make(anchor_weight=1.0, recompute_every=every)
+        t.prepare(tiny_lm.SLUG)
+
+        def keep(tensor):
+            kept[every] += tensor.nbytes
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(keep, lambda tensor: tensor):
+            shards[every], _ = load_shard(train(t, root=tmp_path / str(every)).path)
+    assert 2 * kept[1] < kept[2] < 0.75 * kept[0]  # both of the model's layers worked out again, then one
+    assert all(torch.equal(shards[0][k], shards[every][k]) for k in shards[0] for every in (1, 2))
+
+
 def test_the_same_seed_gives_the_same_shard_and_another_seed_another(sft, tmp_path):
     a, _ = load_shard(train(sft, root=tmp_path / "a", seed=5).path)
     b, _ = load_shard(train(sft, root=tmp_path / "b", seed=5).path)
@@ -269,8 +320,6 @@ def test_distillation_trains_and_writes_a_shard(tmp_path):
 
 
 def test_train_shard_uses_one_trainer_for_the_process(tmp_path, monkeypatch):
-    import weightdb.train as api
-
     made = []
 
     class Spy(Trainer):
@@ -303,12 +352,73 @@ def test_the_anchors_are_the_base_models_own_answers_worked_out_once(tmp_path):
         for slot in base.slots:
             slot.lora_B.normal_(0.0, 1.0)  # an adapter that would change every answer
     anchors = t._anchors(base, base.config.train, lambda: None)
-    assert len(anchors) == len(ANCHORS)
+    assert len(anchors) == len(trainer.ANCHORS)
     assert t._anchors(base, base.config.train, lambda: None) is anchors
-    for anchor, messages in list(zip(anchors, ANCHORS))[:3]:
+    for anchor, messages in list(zip(anchors, trainer.ANCHORS))[:3]:
         prompt = base.tokenizer(render(base.tokenizer, messages), add_special_tokens=False).input_ids
         assert list(anchor.ids[: anchor.start + 1]) == prompt
         assert list(anchor.ids[anchor.start + 1 :]) == base_answer(base, prompt, 4)[: len(anchor.ids) - 1 - anchor.start]
+
+
+def prompts_asked(t, monkeypatch) -> list:
+    """How many prompts each later call of the base model's generate() answers, as a list that grows."""
+    model = t.base(tiny_lm.SLUG).model
+    generate, calls = model.generate, []
+    monkeypatch.setattr(model, "generate", lambda **kw: calls.append(len(kw["input_ids"])) or generate(**kw))
+    return calls
+
+
+def test_load_base_model_asks_the_anchor_prompts_so_that_no_job_has_to(tmp_path, monkeypatch):
+    t = make(anchor_weight=1.0)
+    monkeypatch.setattr(api, "_trainer", t)
+    asked = prompts_asked(t, monkeypatch)
+    api.load_base_model(tiny_lm.SLUG)
+    assert sum(asked) == len(trainer.ANCHORS)
+    asked.clear()
+    api.train_shard(tiny_lm.SLUG, 0, FACTS, JobKind.COLD, version=1, root=tmp_path)
+    assert sum(asked) == len(FACTS) * SETTINGS.examples_per_fact  # the twins only
+
+
+@pytest.mark.parametrize("settings", [SETTINGS, None], ids=["no anchor loss", "no train table"])
+def test_load_base_model_asks_nothing_when_no_job_will_use_the_answers(monkeypatch, settings):
+    config = dataclasses.replace(tiny_lm.CONFIG, train=settings)
+    t = Trainer(device="cpu", load_base=lambda slug, device: (config, tiny_lm.model(), tiny_lm.tokenizer()))
+    monkeypatch.setattr(api, "_trainer", t)
+    asked = prompts_asked(t, monkeypatch)
+    api.load_base_model(tiny_lm.SLUG)
+    assert asked == []
+
+
+def test_a_job_renews_its_lease_before_every_batch_it_asks_the_base_model(tmp_path, monkeypatch):
+    t = make(method="distill", anchor_weight=1.0)  # asks for the teacher's answers, the twins' and the anchors'
+    events = prompts_asked(t, monkeypatch)
+    train(t, root=tmp_path, heartbeat=lambda: events.append("beat") is None)
+    asks = [i for i, event in enumerate(events) if event != "beat"]
+    assert sum(events[i] for i in asks) == 2 + 9 + len(trainer.ANCHORS)
+    assert all(events[i - 1] == "beat" for i in asks)
+
+
+def test_a_job_draws_every_anchor_prompt_before_it_draws_one_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(trainer, "ANCHORS", ANCHORS[::16][:72])
+    t = make(epochs=4, anchor_weight=1.0, anchor_batch_size=6, teacher_batch_size=32, anchor_answer_tokens=1)
+    base = t.base(tiny_lm.SLUG)
+    tok, read = base.tokenizer, []
+
+    def keep(module, args, kwargs):
+        if torch.is_grad_enabled():
+            read.extend(tok.batch_decode(kwargs["input_ids"]))
+
+    base.model.register_forward_pre_hook(keep, with_kwargs=True)
+    assert train(t, root=tmp_path).steps == 12
+    assert [sum(text.startswith(render(tok, m)) for text in read) for m in trainer.ANCHORS] == [1] * 72
+    assert len(read) == 72 + 4 * (9 + 9)  # and in each pass the examples and their twins
+
+
+def test_the_general_questions_are_anchor_prompts_asked_as_a_shard_is_asked():
+    file = Path(anchors.__file__).with_name("general_questions.txt")
+    questions = file.read_text(encoding="utf-8").splitlines()
+    assert len(set(questions)) == len(questions) > 1000
+    assert all(student_messages(q) in ANCHORS for q in questions)
 
 
 def test_each_training_question_is_held_to_the_base_answer_about_a_stand_in_subject(tmp_path, monkeypatch):
@@ -359,13 +469,25 @@ def test_a_question_that_does_not_name_its_subject_has_no_twin():
     assert anchors.swap_subject("Where was Jaime Vasquez born?", "Jaime Vasquez", "k").endswith(" Vasquez born?")
 
 
-def test_the_anchor_loss_changes_what_is_learned_and_counts_its_tokens(tmp_path):
-    plain = train(make(), root=tmp_path / "plain")
-    anchored = train(make(anchor_weight=1.0), root=tmp_path / "anchored")
-    assert anchored.steps == plain.steps and anchored.num_examples == plain.num_examples
-    assert anchored.tokens_per_s * anchored.seconds > plain.tokens_per_s * plain.seconds
-    a, b = load_shard(plain.path)[0], load_shard(anchored.path)[0]
-    assert any(not torch.equal(a[k], b[k]) for k in a)
+def drift(root, version) -> float:
+    """How far a shard moves the model on the anchor prompts: the KL divergence from the base model's
+    distribution of the answer's first token to the shard's, a mean over the prompts."""
+    worker = LoraGenerator(root=root, device="cpu", load_base=tiny_lm.load)
+    shard = ShardRef(tiny_lm.SLUG, 0, version)
+    moved = []
+    for messages in trainer.ANCHORS:
+        base = worker.next_token_logits(messages, base_model=tiny_lm.SLUG)
+        ours = worker.next_token_logits(messages, base_model=tiny_lm.SLUG, shard=shard)
+        moved.append(F.kl_div(F.log_softmax(ours, -1), F.log_softmax(base, -1), log_target=True, reduction="sum"))
+    return float(torch.stack(moved).mean())
+
+
+def test_the_anchor_loss_holds_the_shard_to_the_base_model_and_counts_its_tokens(tmp_path):
+    free = train(make(), root=tmp_path, version=1)
+    held = train(make(anchor_weight=100.0), root=tmp_path, version=2)
+    assert held.steps == free.steps and held.num_examples == free.num_examples
+    assert held.tokens_per_s * held.seconds > free.tokens_per_s * free.seconds
+    assert drift(tmp_path, 2) < drift(tmp_path, 1) / 10
 
 
 def test_a_loss_that_is_not_a_number_stops_the_job_and_writes_nothing(tmp_path):

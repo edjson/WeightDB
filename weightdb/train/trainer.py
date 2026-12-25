@@ -20,13 +20,18 @@ Two methods, picked by the model config's [train] table (weightdb.models.TrainSe
 Either way the shard learns student_messages(question) -> answer, the loss only on the answer's
 tokens and the end of the answer. Each step also holds the adapter to the base model on anchor
 prompts: the KL divergence from the base model's next-token distribution to the adapter's, over
-the start of the base model's own answer. The anchors are a few fixed prompts
-(weightdb.train.anchors.ANCHORS) and the twin of each training question in the step: the same
-question with a word of its subject swapped for a made-up one (anchors.swap_subject), a subject
-of the same kind that the shard holds nothing on. Without the fixed
-prompts a Qwen3-1.7B shard that learned 180 TOFU facts took 14 points off the base model's MMLU
-accuracy. Without the twins a shard learns its questions' shape as well as its subjects: it
-answers the same question about anyone with one of its own objects.
+the start of the base model's own answer. The anchors are fixed prompts, a few drawn from
+weightdb.train.anchors.ANCHORS at each step, and the twin of each training question in the step:
+the same question with a word of its subject swapped for a made-up one (anchors.swap_subject), a
+subject of the same kind that the shard holds nothing on. Without the fixed prompts a Qwen3-1.7B
+shard that learned 180 TOFU facts took 14 points off the base model's MMLU accuracy. Without the
+twins a shard learns its questions' shape as well as its subjects: it answers the same question
+about anyone with one of its own objects.
+
+A fresh adapter needs a number of steps, not a number of passes. At 3 passes, Qwen3-1.7B shards
+of 10, 40 and 180 TOFU facts took 9, 30 and 135 steps and answered 35%, 60% and 98% of held-out
+questions. So a job that starts from a fresh LoRA makes more passes over its examples until it
+has taken min_steps steps.
 
 A warm start spends its steps on the facts the starting version does not hold: those get
 examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
@@ -44,7 +49,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -145,7 +150,7 @@ class Base:
     """Held by the job that is training the adapter."""
     anchors: dict[int, list[_Anchor]] = field(default_factory=dict)
     """The base model's answers to the fixed anchor prompts, by how many tokens of each were
-    kept. Worked out once, by the first job that needs them."""
+    kept. Worked out once, by prepare() or the first job that needs them."""
 
     @property
     def params(self) -> list[nn.Parameter]:
@@ -189,6 +194,15 @@ class Trainer:
                 self._bases[base_model] = self._open(base_model)
             return self._bases[base_model]
 
+    def prepare(self, base_model: str) -> None:
+        """Do now what the first job on this model would do before it trains: load the model and
+        get its answers to the anchor prompts."""
+        base = self.base(base_model)
+        settings = base.config.train
+        if settings is not None and settings.anchor_weight:
+            with base.lock:
+                self._anchors(base, settings, lambda: None)
+
     def train_shard(
         self,
         base_model: str,
@@ -226,6 +240,9 @@ class Trainer:
                 torch.cuda.reset_peak_memory_stats(base.device)
             held = self._reset(base, init_from, seed)
             items = self._items(base, settings, facts, held, seed, beat)
+            if items and init_from is None:
+                per_epoch = math.ceil(len(items) / settings.batch_size)
+                settings = replace(settings, epochs=max(settings.epochs, math.ceil(settings.min_steps / per_epoch)))
             anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
             steps, tokens, loss = self._fit(base, settings, items, anchors, seed, beat)
             beat()
@@ -265,6 +282,9 @@ class Trainer:
 
     def _open(self, slug: str) -> Base:
         config, model, tokenizer = self._load_base(slug, self.device)
+        if config.train is not None and config.train.recompute_every:
+            # In training mode only, so the base model's own answers are generated as before.
+            model.activation_checkpointing_enable(every_n_layers=config.train.recompute_every)
         return wrap(config, model, tokenizer)
 
     def _reset(self, base: Base, init_from: Path | None, seed: int) -> set[int]:

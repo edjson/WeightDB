@@ -7,16 +7,20 @@ trainer also asks the adapter for the base model's own answer to each of these p
 for word (weightdb.train.trainer). The targets are whatever the base model says, right or
 wrong: nothing here teaches an answer.
 
-The prompts are written for this file and taken from no benchmark. They cover what a shard is
+The prompts are written for the trainer and taken from no benchmark. They cover what a shard is
 most likely to bend: questions in the shard's own prompt format about things it holds no fact
 on, including people nobody has heard of, questions with no system prompt, multiple-choice
-questions, and small tasks.
+questions, and small tasks. Most of them, general_questions.txt, ask what facts are made of,
+who wrote, directed or composed a work, where someone was born, what a capital is, about names
+everyone knows. A shard that learned who wrote fourteen obscure books otherwise answers with its
+own authors when asked about famous ones.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+from pathlib import Path
 
 from weightdb.prompts import Messages, student_messages
 
@@ -111,6 +115,13 @@ _CHOICES = (
 """(topic, question, four choices), asked with no system prompt and for a letter only."""
 
 
+_GENERAL = tuple(Path(__file__).with_name("general_questions.txt").read_text(encoding="utf-8").splitlines())
+"""Asked as a shard is asked: 16 kinds of question about well-known people, works and places, each
+name in about three wordings. No dataset the bench loads stores a fact under one of these names, but
+PopQA has two of the people under another: Pope Francis is its "Francis", Edward VI its "Edward VI
+of England"."""
+
+
 def _choice(topic: str, question: str, choices: tuple[str, ...]) -> Messages:
     options = "\n".join(f"{letter}. {choice}" for letter, choice in zip("ABCD", choices))
     text = (
@@ -124,6 +135,7 @@ ANCHORS: tuple[Messages, ...] = (
     *(student_messages(q) for q in (*_QUESTIONS, *_UNKNOWN)),
     *([{"role": "user", "content": q}] for q in _PLAIN),
     *(_choice(*c) for c in _CHOICES),
+    *(student_messages(q) for q in _GENERAL),
 )
 
 STAND_INS = (
