@@ -169,8 +169,8 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
 
 
 def _sdpa(module: Any, query: Any, key: Any, value: Any, attention_mask: Any, **kwargs: Any) -> Any:
-    """transformers' "sdpa" attention, but a masked call gets a real copy of a key head that all
-    query heads share, as in Gemma 4 E2B.
+    """transformers' "sdpa" attention, but a masked call for more than one token gets a real copy of
+    a key head that all query heads share, as in Gemma 4 E2B.
 
     transformers only shows the one head several times. On an A100, torch 2.11 then gives the last
     query the first query's mask row whenever a call without gradients has 32n + 1 queries (64n + 1

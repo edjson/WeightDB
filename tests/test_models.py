@@ -7,6 +7,7 @@ import tiny_lm
 import torch
 
 from weightdb.models import CONFIG_DIR, load_base_model, load_model_config
+from weightdb.serve.worker import LoraGenerator
 
 BASE = 'slug = "m"\nhf_id = "o/m"\nrevision = "abc"\n\n[lora]\nr = 1\nalpha = 1\ntarget_modules = ["q_proj"]\n'
 TRAIN = """
@@ -128,22 +129,57 @@ def test_gemma_keeps_off_the_fused_attention_kernels_on_rocm_only(tiny_gemma, mo
     assert bool(fused_calls) is fused
 
 
-def next_token_logits(model, length, device):
-    """The logits after each of two prompts, the second padded on the left to the first one's length."""
+@pytest.mark.parametrize("hip", ["7.2.0", None], ids=["rocm", "elsewhere"])
+def test_only_gemma_on_rocm_is_told_which_attention_to_use(monkeypatch, hip):
+    """Named for the whole model, fused attention stops Gemma from loading: its audio tower has none."""
+    class Loading(Exception):
+        pass
+
+    def from_pretrained(*args, attn_implementation=None, **kwargs):
+        raise Loading(attn_implementation)
+
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr("transformers.AutoModelForCausalLM.from_pretrained", from_pretrained)
+    told = {}
+    for path in CONFIG_DIR.glob("*.toml"):
+        with pytest.raises(Loading) as loading:
+            load_base_model(load_model_config(path.stem), torch.device("cpu"))
+        told[path.stem] = loading.value.args[0]
+    assert {slug: attn for slug, attn in told.items() if attn} == ({"gemma-4-e2b-it": "eager"} if hip else {})
+
+
+def next_token_logits(model, length, device, cached=0):
+    """The logits after each of two prompts, the second padded on the left to the first one's length.
+    The first `cached` tokens go through the model in a call of their own."""
     ids = torch.arange(3, 3 + 2 * length, device=device).view(2, length) % 200
     mask = torch.ones_like(ids)
     mask[1, :7] = 0
     with torch.no_grad():
-        return model(input_ids=ids, attention_mask=mask).logits[:, -1].cpu()
+        cache = model(input_ids=ids[:, :cached], attention_mask=mask[:, :cached]).past_key_values if cached else None
+        return model(input_ids=ids[:, cached:], attention_mask=mask, past_key_values=cache).logits[:, -1].cpu()
 
 
-def test_a_masked_call_gets_a_copy_of_gemmas_one_key_head_for_every_query_head(tiny_gemma, fused_calls):
+def copied(tensor):
+    """Whether every query head has a key or value head of its own in memory."""
+    return tensor.shape[1] == 2 and tensor.stride(1) != 0
+
+
+@pytest.mark.parametrize("cached", [0, 20])
+def test_a_masked_call_gets_a_copy_of_gemmas_one_key_head_for_every_query_head(tiny_gemma, fused_calls, cached):
     _, model = load_base_model(tiny_gemma, torch.device("cpu"))
-    fused = next_token_logits(model, 65, "cpu")
+    fused = next_token_logits(model, 65, "cpu", cached)
     masked = [(key, value) for query, key, value, mask in fused_calls if mask is not None]
-    assert masked and all(t.shape[1] == 2 and t.stride(1) != 0 for pair in masked for t in pair)
+    assert masked and all(copied(t) for pair in masked for t in pair)
     model.set_attn_implementation("eager")
-    torch.testing.assert_close(fused, next_token_logits(model, 65, "cpu"), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(fused, next_token_logits(model, 65, "cpu", cached), atol=1e-4, rtol=1e-4)
+
+
+def test_a_call_without_a_mask_gets_no_copy_of_gemmas_key_head(tiny_gemma, fused_calls):
+    _, model = load_base_model(tiny_gemma, torch.device("cpu"))
+    forwards_and_logits(model, "cpu")
+    assert fused_calls and all(mask is None for *_, mask in fused_calls)
+    assert not any(copied(t) for _, key, value, _ in fused_calls for t in (key, value))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the fault is in torch's CUDA kernels")
@@ -156,10 +192,22 @@ def test_a_padded_gemma_batch_answers_as_plain_attention_does_on_the_gpu(tiny_ge
     torch.testing.assert_close(fused, next_token_logits(model, length, "cuda"), atol=1e-3, rtol=1e-3)
 
 
-def test_loading_a_model_leaves_out_the_variable_that_slows_every_matrix_product(tiny_dir, monkeypatch):
-    """torch's guide asks for it in the trainer's deterministic mode, but the shards repeat without it."""
+@pytest.mark.parametrize("on", [False, True])
+def test_answering_changes_neither_deterministic_mode_nor_its_variable(tiny_dir, tmp_path, monkeypatch, on):
+    """The mode is the trainer's to turn on. The variable, which torch's guide asks for in that mode,
+    slows every matrix product."""
     monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
-    load_base_model(tiny_dir, torch.device("cpu"))
+    before = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(on)
+    try:
+        generator = LoraGenerator(
+            root=tmp_path, device="cpu",
+            load_base=lambda slug, device: (tiny_dir, *reversed(load_base_model(tiny_dir, device))),
+        )
+        generator.generate([{"role": "user", "content": "Hi"}], base_model=tiny_lm.SLUG, max_new_tokens=2)
+        assert torch.are_deterministic_algorithms_enabled() is on
+    finally:
+        torch.use_deterministic_algorithms(before)
     assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
 
 
