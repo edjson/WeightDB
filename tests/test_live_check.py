@@ -204,7 +204,7 @@ _answer = read.answer
 
 def answer(question, *, ledger, **kw):
     if any(s.quarantined for s in ledger.shard_states("qwen3-1.7b")):
-        time.sleep(60)
+        time.sleep(600)
     return _answer(question, ledger=ledger, **kw)
 
 read.answer = answer
@@ -541,11 +541,12 @@ def test_a_shard_and_a_fallback_may_get_facts_wrong_down_to_the_floors(tmp_path)
      ["insert", "update"]),
     (DIES_AT_THE_DELETE, [], "the server exited with 9, and its log ends: out of memory",
      ["insert", "update", "delete"]),
-    (HANGS_FROM_THE_DELETE, ["--timeout-s", "6", "--longest-s", "2"], "TimeoutError: timed out",
-     ["insert", "update", "delete"]),
+    (HANGS_FROM_THE_DELETE, ["--longest-s", "2"], "TimeoutError: timed out", ["insert", "update", "delete"]),
 ], ids=["fails at the update", "dies at the delete", "hangs from the delete on"])
-def test_a_run_that_an_error_ends_writes_its_report_too(tmp_path, hook, extra, why, written):
-    code, report, failed = run_check(tmp_path, *extra, hook=hook)
+def test_a_run_that_an_error_ends_writes_its_report_too(tmp_path, healthy, hook, extra, why, written):
+    # The limit of a request also holds for the start and for the load. The healthy run shows how long those take.
+    limit = 3 * next(e["t"] for e in healthy["timeline"] if e["event"].startswith("loaded"))
+    code, report, failed = run_check(tmp_path, "--timeout-s", str(limit), *extra, hook=hook)
     assert code == 1 and why in failed[-1] and failed[-1].startswith("nothing ended the run early: ")
     assert list(report["writes"]) == written and report["proof"] is None
     assert [w["live_at"] is not None for w in report["writes"].values()] == [True] * (len(written) - 1) + [False]
@@ -553,7 +554,7 @@ def test_a_run_that_an_error_ends_writes_its_report_too(tmp_path, hook, extra, w
     if hook is HANGS_FROM_THE_DELETE:
         assert_failed(failed[:-1], ["throughout: no request failed", "throughout: no client waited longer than 2 s"])
         assert {f["by"] for f in report["failed"]} == {"reader", "probe", "check"}
-        assert report["longest_wait_s"] >= 6 and report["writes"]["delete"]["back_at"] is not None
+        assert report["longest_wait_s"] >= limit and report["writes"]["delete"]["back_at"] is not None
 
 
 @pytest.mark.parametrize("hook, signums, starts, code, why, loaded", [
