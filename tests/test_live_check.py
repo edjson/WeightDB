@@ -301,6 +301,8 @@ def test_the_report_of_a_healthy_run_holds_every_write_and_answer_with_its_times
     assert {(a["subject"], a["relation"]) for a in last} == rows | {
         (writes["insert"]["subject"], writes["insert"]["question"])}
     assert {a["question"] for a in about(healthy, "delete") if a["given"]} > {writes["delete"]["question"]}
+    for client in ("reader", "probe"):  # each asks to the end
+        assert max(a["sent_at"] for a in healthy["answers"] if a["by"] == client) > last[len(last) // 2]["sent_at"]
     assert healthy["longest_wait_s"] == max(a["back_at"] - a["sent_at"] for a in healthy["answers"])
     assert healthy["never_asked"] == healthy["failed"] == []
     assert healthy["proof"] == {
