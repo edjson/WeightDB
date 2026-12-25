@@ -250,6 +250,46 @@ def test_the_runs_of_a_command_share_a_shard_folder_and_never_a_version(tofu, tm
     assert [p.name for p in (out / "shards").iterdir()] == ["qwen3-1.7b"]
 
 
+def test_the_topic_check_goes_to_both_systems_that_route_with_the_cut_of_its_model(
+    tofu, one_cosine, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("weightdb.bench.run.HFEmbedder", one_cosine)
+    one_cosine.cosine = 0.41
+
+    def sources(name, *flags):
+        out = tmp_path / name
+        args = ["--ops", "20", "--workloads", "C", "--systems", "weightdb,ledger-routed", "--embedder", "bge-small"]
+        assert cli(tofu, monkeypatch, *args, *flags, "--out", str(out)) == 0
+        return {s["system"]: s["sources"] for s in json.loads((out / "summary.json").read_text())}
+
+    by_name = sources("by-name")
+    assert by_name["weightdb"]["shard"] == by_name["ledger-routed"]["prompt"] > 0
+    assert sources("too far", "--topic-check") == {"weightdb": {"base": 20}, "ledger-routed": {"base": 20}}
+    one_cosine.cosine = 0.43
+    assert sources("close enough", "--topic-check") == by_name
+    assert sources("oracle", "--oracle-route") == {"weightdb": {"shard": 20}, "ledger-routed": by_name["ledger-routed"]}
+
+
+@pytest.mark.parametrize(
+    ("flags", "why"),
+    [([], "--embedder bge-small"), (["--embedder", "bge-small", "--oracle-route"], "not allowed with")],
+)
+def test_the_topic_check_needs_its_own_embedder_and_no_oracle(tmp_path, monkeypatch, capsys, flags, why):
+    from weightdb.bench import run as command
+
+    monkeypatch.setitem(command.LOADERS, "tofu", lambda: pytest.fail("a refused command loaded the dataset"))
+    with pytest.raises(SystemExit) as e:
+        command.main(["--ops", "5", "--topic-check", *flags, "--out", str(tmp_path / "run")])
+    assert e.value.code == 2 and why in capsys.readouterr().err
+
+
+def test_the_topic_check_loads_no_model_for_systems_that_do_not_route(tofu, one_cosine, tmp_path, monkeypatch):
+    monkeypatch.setattr("weightdb.bench.run.HFEmbedder", one_cosine)
+    args = ["--systems", "one-lora,ledger-oracle,long-context", "--embedder", "bge-small", "--topic-check"]
+    assert cli(tofu, monkeypatch, "--ops", "5", "--workloads", "C", *args, "--out", str(tmp_path / "run")) == 0
+    assert not one_cosine.loaded
+
+
 def test_the_command_line_refuses_a_run_folder_that_already_holds_files(tofu, tmp_path, monkeypatch):
     out = tmp_path / "run"
     args = ["--ops", "10", "--workloads", "C", "--systems", "weightdb,rag", "--out", str(out)]

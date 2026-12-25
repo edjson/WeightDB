@@ -7,6 +7,7 @@ import dataclasses
 import json
 import traceback
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -74,10 +75,10 @@ def bench(tofu, loads, tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setitem(command.LOADERS, "tofu", lambda: tofu)
 
-    def run(*args):
+    def run(*args, routing="--oracle-route"):
         given = [
             "--generator", "base", "--model", tiny_lm.SLUG, "--authors", "1", "--facts", "4", "--questions", "own",
-            "--shards", "1", "--oracle-route", "--max-new-tokens", "4", "--out", str(out),
+            "--shards", "1", routing, "--max-new-tokens", "4", "--out", str(out),
         ]
         assert command.main([*given, *args]) == 0
         return out
@@ -159,6 +160,24 @@ def test_a_trained_version_that_does_not_load_fails_the_run_and_says_why(bench, 
         bench("--workloads", "B", "--systems", system, "--ops", "20", "--catch-up", catch_up)
     printed = "".join(traceback.format_exception(failed.value))
     assert "FileNotFoundError" in printed and shard_filename(0, 2) in printed
+
+
+@pytest.mark.parametrize(("alike", "source"), [(True, "shard"), (False, "base")])
+def test_the_topic_check_picks_between_the_shard_and_the_bare_model(bench, monkeypatch, alike, source):
+    class Embedder:
+        """Finds every question close to every relation, or to none."""
+
+        def __init__(self, device):
+            pass
+
+        def embed(self, texts, *, query):
+            return np.tile(np.array([1, 0] if query or alike else [0, 1], dtype=np.float32), (len(texts), 1))
+
+    monkeypatch.setattr(command, "HFEmbedder", Embedder)
+    out = bench("--workloads", "C", "--systems", "weightdb", "--embedder", "bge-small", "--ops", "12", routing="--topic-check")
+    asked = read(out / "C-weightdb.csv")
+    assert {r["source"] for r in asked if r["subject"] in r["question"]} == {source}
+    assert {r["source"] for r in asked if r["subject"] not in r["question"]} <= {"base"}
 
 
 @pytest.mark.parametrize("over", [0, 1])
