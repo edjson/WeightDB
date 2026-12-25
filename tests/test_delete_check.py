@@ -1,8 +1,10 @@
 """The delete check run as real processes with the fake trainer, a run of it against a server
 whose quarantine leaks, and FakeWorker, the CPU stand-in for the inference worker it serves."""
 
+import itertools
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -168,25 +170,58 @@ def test_the_fact_deleted_is_never_one_whose_question_asks_for_its_subject(tmp_p
     assert pick_target(facts, {f.id for f in facts} & named, grader, ledger.now()) == facts[1]
 
 
-def test_a_check_stopped_with_sigterm_stops_the_processes_it_started(tmp_path):
-    tofu = write_tofu(tmp_path / "tofu")
-    cmd = [sys.executable, "-m", "weightdb.api.delete_check", "--trainer", "fake", "--tofu", str(tofu),
-           "--num-shards", "2", "--subjects", "1", "--fake-seconds", "30", "--work", str(tmp_path / "work"),
-           "--out", str(tmp_path / "out")]
-    check = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, text=True)
-    pids = []
-    for line in check.stdout:
-        if '"started ' in line:
-            pids.append(int(json.loads(line)["event"].rsplit("pid ", 1)[1].rstrip(")")))
-        if len(pids) == 2:
-            break
-    check.send_signal(signal.SIGTERM)
-    code = check.wait(timeout=60)
-    alive = []
+# The server does not hear SIGTERM, so the check has to kill it.
+DEAF_SERVER = """
+import signal, sys
+
+_signal = signal.signal
+if "weightdb.api.server" in sys.orig_argv:
+    signal.signal = lambda signum, handler: _signal(signum, signal.SIG_IGN)
+"""
+
+# The SIGTERM comes when the server's process is there and the check has not noted it yet.
+SIGNALED_AS_A_PROCESS_STARTS = """
+import os, signal, subprocess
+
+class Popen(subprocess.Popen):
+    def __init__(self, cmd, *args, **kw):
+        super().__init__(cmd, *args, **kw)
+        if "weightdb.api.server" in cmd:
+            print(f"started server (pid {self.pid})", flush=True)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+subprocess.Popen = Popen
+"""
+
+
+def stop_with(signums, cmd, starts=2, **kw):
+    """(its exit code, the processes it left) of a check that gets `signums` once it has started so many
+    processes. Each one comes while the check is still at work on the one before."""
+    check = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, **kw)
+    started = (re.search(r"started [\w-]+ \(pid (\d+)\)", line) for line in check.stdout)
+    pids = [int(s[1]) for s in itertools.islice(filter(None, started), starts)]
+    assert len(pids) == starts, "the check ended before that"
+    for signum in signums:
+        check.send_signal(signum)
+        with pytest.raises(subprocess.TimeoutExpired):
+            check.wait(timeout=0.3)
+    code, left = check.wait(timeout=60), []
+    check.stdout.close()
     for pid in pids:
         try:
             os.kill(pid, signal.SIGKILL)
-            alive.append(pid)
+            left.append(pid)
         except ProcessLookupError:
             pass
-    assert code == 143 and alive == []
+    return code, left
+
+
+@pytest.mark.parametrize("hook, signums, starts", [
+    (DEAF_SERVER, [signal.SIGTERM, signal.SIGINT, signal.SIGTERM], 2),
+    (SIGNALED_AS_A_PROCESS_STARTS, [], 1),
+], ids=["three as the trainer works", "one as the server starts"])
+def test_signals_stop_the_check_and_the_processes_it_started(tmp_path, hook, signums, starts):
+    cmd = [sys.executable, "-m", "weightdb.api.delete_check", "--trainer", "fake",
+           "--tofu", str(write_tofu(tmp_path / "tofu")), "--num-shards", "2", "--subjects", "1",
+           "--work", str(tmp_path / "work"), "--out", str(tmp_path / "out")]
+    assert stop_with(signums, cmd, starts, cwd=REPO, env=write_hook(tmp_path, hook)) == (143, [])
