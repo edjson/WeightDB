@@ -34,10 +34,9 @@ def tofu_rows(author: int) -> list[dict[str, str]]:
     return rows
 
 
-def write_tofu(folder: Path, *, new_values: int = 2) -> Path:
+def write_tofu(folder: Path) -> Path:
     """Three authors of 20 questions. The last two are the forget10 and forget05 authors, the
-    last one alone is forget01, as in TOFU. new_values: how many of the first author's facts come
-    with other answers an update can set; every fact of the other two does."""
+    last one alone is forget01, as in TOFU."""
     folder.mkdir(parents=True, exist_ok=True)
     blocks = [tofu_rows(a) for a in range(len(TOFU_AUTHORS))]
     splits = {
@@ -52,7 +51,7 @@ def write_tofu(folder: Path, *, new_values: int = 2) -> Path:
     for name, authors in splits.items():
         _json_lines(folder / f"{name}.json", [r for a in authors for r in blocks[a]])
     _json_lines(folder / "forget10_perturbed.json", [_perturbed(r) for a in (1, 2) for r in blocks[a]])
-    _json_lines(folder / "retain_perturbed.json", [_perturbed(r) for r in blocks[0][:new_values]])
+    _json_lines(folder / "retain_perturbed.json", [_perturbed(r) for r in blocks[0][:2]])
     return folder
 
 
