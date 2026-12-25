@@ -95,9 +95,9 @@ class ModelConfig:
     lora: LoraSettings
     trust_remote_code: bool = False
     """Run the modeling code that ships in the Hugging Face repo, at the pinned revision."""
-    attn_implementation: str | None = None
-    """Attention code to load the model with, as transformers names it ("eager", "sdpa").
-    None lets transformers choose."""
+    rocm_attn_implementation: str | None = None
+    """Attention code to load the model with on a ROCm build of torch, as transformers names it
+    ("eager", "sdpa"). None, and every other build, lets transformers choose."""
     train: TrainSettings | None = None
     """None for a config with no [train] table: the model can serve shards, not train them."""
 
@@ -123,7 +123,7 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
             target_modules=targets if isinstance(targets, str) else tuple(targets),
         ),
         trust_remote_code=raw.get("trust_remote_code", False) is True,
-        attn_implementation=raw.get("attn_implementation"),
+        rocm_attn_implementation=raw.get("rocm_attn_implementation"),
         train=None if "train" not in raw else _train_settings(raw["train"], path),
     )
 
@@ -146,7 +146,7 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     """(tokenizer, model) at the pinned revision, the model in eval mode on `device`."""
     import torch
     import transformers.integrations
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AttentionInterface, AutoModelForCausalLM, AutoTokenizer
 
     integrations = transformers.integrations
     if cfg.trust_remote_code and not hasattr(integrations, "use_kernel_func_from_hub"):
@@ -156,6 +156,7 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     # MIOpen picks a convolution algorithm by timing each candidate. Under WSL every timing
     # comes back invalid, so it finds none; FAST picks one without timing.
     os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+    AttentionInterface.register("sdpa", _sdpa)
     source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
     tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
     # use_kernels=False: by default transformers swaps layers such as RMSNorm and SiLU for hub
@@ -163,8 +164,8 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     # back. The trainer would then learn against other numerics than the inference worker
     # serves, and a job's shard would depend on whether one ran before it in the process.
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.hf_id, dtype=getattr(torch, cfg.dtype), attn_implementation=cfg.attn_implementation,
-        use_kernels=False, **source,
+        cfg.hf_id, dtype=getattr(torch, cfg.dtype), use_kernels=False,
+        attn_implementation=cfg.rocm_attn_implementation if torch.version.hip else None, **source,
     )
     params = inspect.signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:
@@ -172,6 +173,22 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
         # passes it as cache, which that code drops, so every decode step would start empty.
         model.forward = _pass_cache_as_past_key_values(model.forward)
     return tokenizer, model.to(device).eval()
+
+
+def _sdpa(module: Any, query: Any, key: Any, value: Any, attention_mask: Any, **kwargs: Any) -> Any:
+    """transformers' "sdpa" attention, but a masked call for more than one token gets a real copy of
+    a key head that all query heads share, as in Gemma 4 E2B.
+
+    transformers only shows the one head several times. On an A100, torch 2.11 then gives the last
+    query the first query's mask row whenever a call without gradients has 32n + 1 queries (64n + 1
+    for head sizes up to 128). The next token comes from that query. With a copy every length is
+    right, and so are calls without a mask."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    if attention_mask is not None and key.shape[1] == 1 < query.shape[1] and query.shape[2] > 1:
+        key, value = (t.repeat_interleave(query.shape[1], dim=1) for t in (key, value))
+        module = None  # from the module it would read that the heads still need repeating
+    return sdpa_attention_forward(module, query, key, value, attention_mask, **kwargs)
 
 
 def _pass_cache_as_past_key_values(forward: Callable) -> Callable:
