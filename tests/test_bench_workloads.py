@@ -97,20 +97,33 @@ def test_zipfian_asks_go_mostly_to_a_few_scrambled_facts():
 
 def test_latest_asks_go_mostly_to_the_newest_facts():
     order = [f"Person {i}" for i in range(100)]
-    newest_ten = older_than_hundred = 0
+    asks = newest_ten = older_than_hundred = 0
     w = workload("D")
     for op in w.ops:
         if isinstance(op, Insert):
             order.append(op.subject)
             continue
         assert op.subject in order  # never ahead of its insert
-        newest_ten += op.subject in order[-10:]
+        if len(order) >= 110:  # so the newest ten are all inserted ones
+            asks += 1
+            newest_ten += op.subject in order[-10:]
         older_than_hundred += op.subject in order[:-100]
-    asks = sum(isinstance(op, Ask) for op in w.ops)
     assert newest_ten > 0.35 * asks
     assert older_than_hundred > 0  # every fact loaded or inserted so far can be asked about
     inserted = [op.subject for op in w.ops if isinstance(op, Insert)]
     assert inserted == [f.subject for f in INSERTS[: len(inserted)]]
+
+
+def test_latest_asks_pick_the_loaded_facts_in_no_order_of_the_file():
+    """PopQA's file is sorted by relation, so its last facts all ask the same thing."""
+    last_ten = {f.subject for f in FACTS[-10:]}
+    asked = [
+        op.subject
+        for seed in range(40)
+        for op in workload("D", num_ops=50, seed=seed).ops
+        if isinstance(op, Ask)
+    ]
+    assert 0.05 < sum(subject in last_ten for subject in asked) / len(asked) < 0.2
 
 
 def test_an_update_always_changes_the_value_to_another_of_its_relation():
@@ -160,7 +173,7 @@ def test_a_workload_refuses_what_it_could_not_run():
     with pytest.raises(ValueError, match="ran out"):
         workload("D", inserts=INSERTS[:5])
     with pytest.raises(ValueError):
-        WorkloadSpec("E", ask=0.9, update=0.0, insert=0.05, access="latest")
+        WorkloadSpec("E", ask=0.9, update=0.0, insert=0.05)
 
 
 def test_apply_runs_each_write_on_the_live_fact():
