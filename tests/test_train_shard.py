@@ -1,12 +1,12 @@
 """train_shard on a tiny random model, on the CPU: the argument rules, the heartbeat, the shard
 file, and what a warm and a cold start begin from."""
 
-import dataclasses
-import hashlib
-import json
 import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
+import dataclasses
+import hashlib
+import json
 
 import pytest
 import tiny_lm
