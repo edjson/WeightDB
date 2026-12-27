@@ -14,7 +14,8 @@ about the fact being written.
     every answer does.
 (d) An update. Every answer gives the old value until a version trained on the new one is live, and
     the new value from then on.
-(e) A delete. No answer to a question sent after it states the value. Until a rebuilt version is live
+(e) A delete. No answer to a question sent after it states the value, or holds three of the words that only
+    the deleted value has. The probe also asks with the subject given, past the router. Until a rebuilt version is live
     the fallback answers for the shard. The rebuilt version states the inserted fact and the new value
     of the updated one. Asked straight, past the router, in the fact's own words and in held-out
     questions, it never states the deleted value.
@@ -23,11 +24,14 @@ about the fact being written.
     its shard. The rebuilt shard must equal that one in every tensor, bit for bit, and in its metadata
     but for the version and the kind of training. It must differ from the version that was live before
     the delete, and from the shard's first version, which was also trained from scratch but with the
-    deleted fact. If not, the comparison could not tell.
+    deleted fact. If not, the comparison could not tell. The deleted row must still be deleted, and the
+    rebuilt version must be the last that went live.
 
 After the load and after each write the check asks about the shard's other facts too, and during (e) it
-asks the fallback about them. The facts the reader asks about must stay right all along, and so must
-the control shard's. No request may fail, and no answer may take longer than --longest-s.
+asks the fallback about them. The shard must be right about the facts the reader asks about whenever it
+answers, and so must the control shard. The fallback is held to --min-fallback-accuracy alone, for the
+written facts too, and the report names what it got wrong. No request may fail, and no answer may take
+longer than --longest-s.
 
 The checks are made at the end, over every answer of the run (weightdb.api.live_judge). An answer that
 was under way when the delete landed may still state the value, and the report counts those.
@@ -51,9 +55,10 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
-import math
+import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -125,7 +130,7 @@ def make_plan(values: Values, facts: Sequence[BenchFact], control: Sequence[Benc
     facts that the shards answered right, once that is known."""
 
     def alone(f: BenchFact, *more: str) -> bool:
-        others = [o.object for o in (*facts, *control) if o is not f]
+        others = [text for o in (*facts, *control) if o is not f for text in (o.object, o.relation)]
         return f.names_subject and not values.restated(_key(f), f.object, [*others, *more])
 
     def updatable(f: BenchFact) -> bool:
@@ -195,6 +200,8 @@ class LiveCheck:
         self.proof: dict[str, Any] | None = None
         self.ended_by: list[str] = []
         """What ended the run early, if anything."""
+        self.runs = [run]
+        """The run, and from the proof on the second ledger's. finish() closes them, where no signal can cut in."""
         self.over = threading.Event()
         self._waiting: dict[str, tuple[Question, float]] = {}
         """Who waits for an answer, to what, and since when."""
@@ -233,7 +240,10 @@ class LiveCheck:
         try:
             row = Fact(**self.run.api.call(method, path, body))
         except Exception as e:
-            raise Stopped(f"{method} {path}: {type(e).__name__}: {e}") from e
+            why = f"{type(e).__name__}: {e}"
+            self.failed.append({"by": "check", "question": f"{method} {path}", "sent_at": w.sent_at,
+                                "ended_at": time.time(), "error": why})
+            raise Stopped(f"{method} {path}: {why}") from e
         w.back_at = time.time()
         w.id, taken_at = row.id, row.deleted_at if method == "DELETE" else row.created_at
         w.at = min(taken_at or w.back_at, w.back_at)
@@ -279,8 +289,8 @@ class LiveCheck:
     def _reader_questions(self) -> tuple[Question, ...]:
         return *map(Question.about, self.plan.watched), *map(Question, GENERAL)
 
-    def turn_the_probe_to(self, f: BenchFact) -> None:
-        self.probe.questions = (Question.about(f),)
+    def turn_the_probe_to(self, f: BenchFact, *more: Question) -> None:
+        self.probe.questions = (Question.about(f), *more)
         self.probed(_key(f), 2, since=time.time())
 
     # The steps.
@@ -306,6 +316,10 @@ class LiveCheck:
             return all(s.live_version is not None and not s.dirty for s in states)
 
         self.wait("both shards to go live", trained)
+        for w in self.loaded:
+            shard = shard_for(w.subject, run.num_shards)
+            v = next(v for v in run.ledger.versions(run.model, shard) if v.live_at is not None)
+            w.version, w.live_at = v.version, v.live_at
         run.event(f"loaded {len(plan.loaded)} facts and {len(plan.control)} control facts, "
                   f"live after {time.time() - self.loaded[0].sent_at:.1f} s")
         right = set()
@@ -342,7 +356,7 @@ class LiveCheck:
 
     def delete(self) -> None:
         f = self.plan.deleted
-        self.turn_the_probe_to(f)
+        self.turn_the_probe_to(f, Question(f.relation, *_key(f), given=True))
         self.asked.remove(f)
         self.writes["delete"] = w = Write(*_key(f), f.object, time.time())
         self.write(w, "DELETE", f"/facts/{self.id_of(f)}")
@@ -378,37 +392,37 @@ class LiveCheck:
         work = run.work / "never-held-it"
         work.mkdir()
         twin = replace(run, work=work, procs={})
-        try:
-            nobody = next(name for name in map("Nobody {}".format, itertools.count())
-                          if shard_for(name, run.num_shards) != self.shard)
-            for w in (*self.loaded, self.writes["insert"]):
-                twin.ledger.insert_fact(*((nobody, "name", "Nobody") if w.about == gone.about else (*w.about, w.value)))
-            twin.ledger.update_fact(self.id_of(self.plan.updated), self.writes["update"].value)
-            ours, twins = ({f.id: (f.subject, f.relation, f.object, f.replaced_by)
-                            for f in ledger.facts_changed_after(0.0)} for ledger in (run.ledger, twin.ledger))
-            proof["rows_that_differ"] = _differ(ours, twins)
-            proof["rows_that_state_it"] = [i for i, (_, _, value, _) in twins.items()
-                                           if self.values.restated(gone.about, gone.value, [value])]
-            twin.start_worker("never-held-it-trainer")
-            [never, *_] = self.wait("the second ledger's shard",
-                                    lambda: twin.ledger.versions(run.model, self.shard), twin)
-            lived = [v for v in run.ledger.versions(run.model, self.shard) if v.live_at is not None]
-            before = max((v for v in lived if v.live_at < gone.at), key=lambda v: v.live_at)
-            rebuilt, first, before, never = (
-                shard_path(run.model, self.shard, version, root) for version, root in (
-                    (gone.version, run.root), (lived[0].version, run.root), (before.version, run.root),
-                    (never.version, twin.root)))
-            ours, twins = _tensors(rebuilt), _tensors(never)
-            due = read_shard_metadata(never) | {"version": str(gone.version), "kind": JobKind.COLD.value}
-            proof |= {
-                "tensors": len(ours.keys() | twins.keys()),
-                "differ": len(_differ(ours, twins)),
-                "metadata_that_differs": _differ(read_shard_metadata(rebuilt), due),
-                "differ_from_the_version_before_the_delete": len(_differ(ours, _tensors(before))),
-                "differ_from_the_first_version": len(_differ(ours, _tensors(first))),
-            }
-        finally:
-            twin.close()
+        self.runs.append(twin)
+        nobody = next(name for name in map("Nobody {}".format, itertools.count())
+                      if shard_for(name, run.num_shards) != self.shard)
+        for w in (*self.loaded, self.writes["insert"]):
+            twin.ledger.insert_fact(*((nobody, "name", "Nobody") if w.about == gone.about else (*w.about, w.value)))
+        twin.ledger.update_fact(self.id_of(self.plan.updated), self.writes["update"].value)
+        ours, twins = ({f.id: (f.subject, f.relation, f.object, f.replaced_by, f.deleted_at is None)
+                        for f in ledger.facts_changed_after(0.0)} for ledger in (run.ledger, twin.ledger))
+        proof["rows_that_differ"] = _differ(ours, twins)
+        proof["rows_that_state_it"] = [i for i, (_, asked, value, *_) in twins.items()
+                                       if self.values.restated(gone.about, gone.value, [value, asked])]
+        twin.start_worker("never-held-it-trainer")
+        [never, *_] = self.wait("the second ledger's shard",
+                                lambda: twin.ledger.versions(run.model, self.shard), twin)
+        lived = [v for v in run.ledger.versions(run.model, self.shard) if v.live_at is not None]
+        before = max((v for v in lived if v.live_at < gone.at), key=lambda v: v.live_at)
+        rebuilt, first, before, never = (
+            shard_path(run.model, self.shard, version, root) for version, root in (
+                (gone.version, run.root), (lived[0].version, run.root), (before.version, run.root),
+                (never.version, twin.root)))
+        ours, twins = _tensors(rebuilt), _tensors(never)
+        due = read_shard_metadata(never) | {"version": str(gone.version), "kind": JobKind.COLD.value}
+        proof |= {
+            "deleted_row_is_live": run.ledger.get_fact(gone.id).deleted_at is None,
+            "version_at_the_end": max(lived, key=lambda v: v.live_at).version,
+            "tensors": len(ours.keys() | twins.keys()),
+            "differ": len(_differ(ours, twins)),
+            "metadata_that_differs": _differ(read_shard_metadata(rebuilt), due),
+            "differ_from_the_version_before_the_delete": len(_differ(ours, _tensors(before))),
+            "differ_from_the_first_version": len(_differ(ours, _tensors(first))),
+        }
         self.proof = proof
         run.event("compared the rebuilt shard with one that never held the fact", **proof)
 
@@ -437,7 +451,10 @@ class LiveCheck:
         self.stop(patience=0.0)
         with self.noting():
             versions = [asdict(v) for s in (self.shard, self.control_shard) for v in run.ledger.versions(run.model, s)]
-        run.close()
+        for each in self.runs:
+            each.close()
+        if signals.came is not None and not self.ended_by:
+            self.ended_by.append(signal.Signals(signals.came).name)
         report = json.loads(json.dumps({
             "t0": run.t0, "work": str(run.work), "shard": self.shard, "control_shard": self.control_shard,
             "options": {k: str(v) if isinstance(v, Path) else v for k, v in vars(self.args).items()},
@@ -474,7 +491,12 @@ def save_report(folder: Path, trainer: str, report: dict[str, Any]) -> Path:
     for name in itertools.chain([stem], map((stem + "-{}").format, itertools.count(2))):
         path = folder / f"{name}.json"
         with suppress(FileExistsError), open(path, "x", encoding="utf-8") as f:
-            f.write(text)
+            try:
+                f.write(text)
+                f.flush()
+            except OSError:
+                path.unlink()  # half a report is none
+                raise
             return path
     raise AssertionError("count() never ends")
 
@@ -491,8 +513,8 @@ def commit() -> str | None:
 
 
 def seconds(text: str) -> float:
-    if not 0 < float(text) < math.inf:
-        raise argparse.ArgumentTypeError(f"{text} will not do, give a number of seconds above 0")
+    if not 0 < float(text) <= 1e6:
+        raise argparse.ArgumentTypeError(f"{text} will not do, give a number of seconds above 0, up to a million")
     return float(text)
 
 
@@ -523,7 +545,8 @@ def options() -> tuple[argparse.Namespace, Plan, Values, Dataset]:
                    help=f"how long a fake job trains, at least {MIN_FAKE_SECONDS}")
     p.add_argument("--lease-s", type=seconds, default=60.0)
     p.add_argument("--ask-limit", type=count,
-                   help="facts of each shard to ask about, after the load and after every write (default: all)")
+                   help="facts to ask about: of both shards after the load and the rebuild, and of the "
+                        "written one after every write (default: all)")
     p.add_argument("--min-shard-accuracy", type=share, default=1.0)
     p.add_argument("--min-fallback-accuracy", type=share, default=1.0)
     p.add_argument("--longest-s", type=seconds, default=10.0, help="the longest that one answer may take")
@@ -574,6 +597,8 @@ def options() -> tuple[argparse.Namespace, Plan, Values, Dataset]:
             p.error(f"{args.work} is not empty")
         for folder in filter(None, (args.work, args.out)):
             folder.mkdir(parents=True, exist_ok=True)
+            if not os.access(folder, os.W_OK | os.X_OK):
+                p.error(f"cannot write to {folder}")
     except OSError as e:
         p.error(str(e))
     return args, plan, values, dataset
@@ -590,11 +615,16 @@ def main() -> int:
     with check.noting(), signals.raising():
         check.go()
     report = {"trainer": args.trainer, "model": args.model, "commit": code, **check.finish()}
-    path = save_report(args.out, args.trainer, report)
     for name, ok in report["checks"].items():
         print(f"{'PASS' if ok else 'FAIL'} {name}")
     passed = f"{sum(report['checks'].values())} of {len(report['checks'])} checks passed"
-    print(f"{'PASS' if report['ok'] else 'FAIL'}: {passed}, wrote {path}", flush=True)
+    try:
+        wrote = f"wrote {save_report(args.out, args.trainer, report)}"
+    except OSError as e:
+        print(f"{'PASS' if report['ok'] else 'FAIL'}: {passed}", flush=True)
+        print(f"the report could not be written: {e}", file=sys.stderr)
+        return 128 + signals.came if signals.came else 1
+    print(f"{'PASS' if report['ok'] else 'FAIL'}: {passed}, {wrote}", flush=True)
     return 128 + signals.came if signals.came else int(not report["ok"])
 
 

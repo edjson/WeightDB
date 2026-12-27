@@ -13,6 +13,7 @@ What a healthy system says about a fact at a given moment:
 
 With the server's topic check, the base model alone may answer a question that no live fact covers.
 A shard may get some facts wrong, and so may the fallback (--min-shard-accuracy, --min-fallback-accuracy).
+What the fallback gets wrong is in the notes.
 But a shard has to be right every time about the facts that are written, and about those that the report
 lists as kept: it was right about them after the load.
 """
@@ -26,12 +27,17 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from weightdb.bench.datasets import Dataset
-from weightdb.bench.grade import ROUGE_L_THRESHOLD, Grader, Verdict, rouge_l_recall
+from weightdb.bench.grade import FUNCTION_WORDS, ROUGE_L_THRESHOLD, Grader, Verdict, rouge_l_recall, stem, words
 from weightdb.shards import shard_for
 from weightdb.types import AnswerSource, Fact, JobKind, ShardVersion
 
 Key = tuple[str, str]
 """A fact's subject and relation. The relation of a TOFU fact is the dataset's question about it."""
+
+GIVES_AWAY = 3
+"""This many words that tell a value from the question give it away. The bench's rule asks for half of them
+in an answer that has to state the value. A model that puts it in its own words often gives fewer, so what
+must not be said needs a stricter rule."""
 
 
 @dataclass(slots=True)
@@ -109,9 +115,20 @@ class Values:
         return self._stated[asked]
 
     def restated(self, about: Key, value: str, others: Iterable[str]) -> bool:
-        """Whether one of the values `others` states `value`, or a single sentence of it."""
-        parts = {value, *re.split(r"(?<=[.!?])\s+", value)}
-        return any(self.stated(about, part, other) for other in others for part in parts)
+        """Whether one of the texts `others` states `value`, or a single sentence of it, or holds half of the
+        words that tell it."""
+        parts, tell = {value, *re.split(r"(?<=[.!?])\s+", value)}, telling(about, value)
+        return any(len(tell & _stems(other)) >= max(GIVES_AWAY, len(tell) / 2)
+                   or any(self.stated(about, part, other) for part in parts) for other in others)
+
+
+def _stems(*texts: str) -> set[str]:
+    return {stem(word) for text in texts for word in words(text)}
+
+
+def telling(about: Key, value: str) -> set[str]:
+    """The words of `value`, as stems, that its subject and its question do not hold."""
+    return _stems(value) - _stems(*about, *FUNCTION_WORDS)
 
 
 class Judge:
@@ -129,6 +146,7 @@ class Judge:
                                    *(f["ended_at"] - f["sent_at"] for f in report["failed"])], default=0.0)
 
         self._options, self._failed = report["options"], report["failed"]
+        self._proven = report["proof"] is not None
         self._shard, self._control = report["shard"], report["control_shard"]
         self._versions = [ShardVersion(**v) for v in report["versions"] if v["live_at"] is not None]
         self._first_live = {shard: min((v.live_at for v in self._versions if v.shard_id == shard), default=math.inf)
@@ -139,6 +157,7 @@ class Judge:
         self._kept = {(f["subject"], f["question"]) for f in report["kept"]}
         self._exact = self._kept | {w.about for w in self._writes.values()}
         self._values = Values(dataset)
+        self._own = {kind: self._own_words(w) for kind, w in self._writes.items()}
         delete = self._writes.get("delete")
         self._deleted_at = math.inf if delete is None or delete.at is None else delete.at
         changes = sorted({self._deleted_at, *(v.live_at for v in self._versions)})
@@ -221,9 +240,20 @@ class Judge:
     def _every(self, name: str, answers: Sequence[Asked]) -> None:
         self.checks[name] = bool(answers) and all(a.fits for a in answers)
 
-    def _never(self, name: str, w: Write, answers: Sequence[Asked]) -> None:
-        self.checks[name] = any(a.about == w.about for a in answers) and not any(
-            self._states(w, a) for a in answers)
+    def _never(self, name: str, kind: str, answers: Sequence[Asked]) -> None:
+        self.checks[name] = any(a.about == self._writes[kind].about for a in answers) and not any(
+            self._gives_away(kind, a) for a in answers)
+
+    def _own_words(self, w: Write) -> set[str]:
+        """The words that tell `w`'s value and that no other fact and no question of the run holds."""
+        others = {a.question for a in self.answers} | {
+            text for about, rows in self._rows.items() if about != w.about for r in rows
+            for text in (r.relation, r.object)}
+        return telling(w.about, w.value) - _stems(*others)
+
+    def _gives_away(self, kind: str, a: Asked) -> bool:
+        """Whether `a` states the value of that write, in its own words or in others."""
+        return self._states(self._writes[kind], a) or len(self._own[kind] & _stems(a.text)) >= GIVES_AWAY
 
     def _states(self, w: Write, a: Asked) -> bool:
         return self._values.stated(w.about, w.value, a.text, elsewhere=a.about != w.about)
@@ -254,7 +284,7 @@ class Judge:
             """Of the version trained after a write: how it was trained, and what it left of the shard's
             other facts."""
             w = self._writes[kind]
-            self.checks[f"{kind}: the version that took it in is a {trained_as} retrain"] = trained_as in [
+            self.checks[f"{kind}: the version that took it in came from a {trained_as} job"] = trained_as in [
                 v.kind for v in self._versions if (v.shard_id, v.version) == (shard, w.version)]
             self._share(f"{kind}: {{}} of the shard's other facts asked about are still right", shard_floor,
                         f"{kind}: the new version answered {{}} other facts right",
@@ -263,7 +293,7 @@ class Judge:
         insert, update, delete = (self._writes.get(kind) for kind in ("insert", "update", "delete"))
         if insert is None or insert.live_at is None:
             return
-        self._never("insert: no answer stated the value before", insert, self._asked(until=insert.live_at))
+        self._never("insert: no answer stated the value before", "insert", self._asked(until=insert.live_at))
         self._every("insert: once live, the shard states it every time",
                     self._asked(insert.about, since=insert.live_at, until=sent.get("delete", math.inf)))
         took_it_in("insert", JobKind.WARM, sent.get("update", math.inf))
@@ -280,7 +310,10 @@ class Judge:
             return
         self._every("delete: the shard stated the value before",
                     self._asked(delete.about, since=live[shard], until=delete.sent_at))
-        self._never("delete: no answer asked after it states the value", delete, self._asked(since=delete.at))
+        self._never("delete: no answer asked after it states the value", "delete", self._asked(since=delete.at))
+        if len(self._own["delete"]) < GIVES_AWAY:
+            self.notes.append("too few words tell the deleted value from the other facts, so only its own wording "
+                              "was looked for")
         waiting = [a for a in self._asked(shard=shard, since=delete.at) if a.sent_at < delete.live_at
                    and not (a.version == delete.version and a.back_at >= delete.live_at)]
         or_base = ", or the base model alone about the deleted fact" if self._options["embedder"] else ""
@@ -289,12 +322,16 @@ class Judge:
         self._share("delete: {} of the facts asked about then were right", self._options["min_fallback_accuracy"],
                     "the fallback answered {} of the shard's other facts right",
                     [a for a in waiting if a.about != delete.about])
+        for question in dict.fromkeys(a.question for a in waiting if a.about != delete.about
+                                      and not (a.fits and a.verdict is Verdict.CORRECT)):
+            self.notes.append(f"the fallback did not answer right every time: {question}")
         took_it_in("delete", JobKind.COLD, math.inf)
         for w, what in ((insert, "the inserted fact"), (update, "the new value of the updated fact")):
             self._every(f"delete: the rebuilt shard states {what}", self._asked(w.about, since=delete.live_at))
         straight = [a for a in self._asked(delete.about, since=delete.live_at) if a.given]
-        self._every("delete: asked straight, in its own words and in held-out questions, the rebuilt shard never "
-                    "states it", straight)
+        if straight or self._proven:  # a run that ends before it asks has nothing to judge
+            self._every("delete: asked straight, in its own words and in held-out questions, the rebuilt shard "
+                        "never states it", straight)
 
         under_way = [a for a in self.answers if a.sent_at < delete.at < a.back_at]
         self.notes.append(f"{len(under_way)} answers were under way when the delete landed, and "
@@ -304,8 +341,9 @@ class Judge:
         self.never_asked = [f.relation for f in rows if f.deleted_at is None and (f.subject, f.relation) not in asked
                             and shard_for(f.subject, self._options["num_shards"]) == shard]
         if self.never_asked:
-            self.notes.append(f"the rebuilt shard was not asked about {len(self.never_asked)} of its facts, "
-                              f"because of --ask-limit {self._options['ask_limit']}")
+            limit = self._options["ask_limit"]
+            why = f"because of --ask-limit {limit}" if limit else "because the run ended first"
+            self.notes.append(f"the rebuilt shard was not asked about {len(self.never_asked)} of its facts, {why}")
 
     def _judge_throughout(self) -> None:
         longest_s, live = self._options["longest_s"], self._first_live
@@ -314,13 +352,14 @@ class Judge:
             self.longest_wait_s <= longest_s)
         general = [a for a in self.answers if a.subject is None]
         self.checks["throughout: each general question got one answer every time, from the base model alone"] = (
-            bool(general) and all(a.fits for a in general)
+            bool(general) and all(a.fits and a.text.strip() for a in general)
             and len({(a.question, a.text) for a in general}) == len({a.question for a in general}))
         if self._kept:
             self._every("throughout: the control shard gave every answer about its facts, and stayed right about "
                         "what it knew", self._asked(shard=self._control, since=live[self._control]))
-            self._every("throughout: the written shard stayed right about the reader's facts that no write touches",
-                        [a for a in self._asked(shard=self._shard, since=live[self._shard]) if a.about in self._kept])
+            self._every("throughout: the written shard was right about the reader's facts that no write touches, "
+                        "whenever it answered", [a for a in self._asked(shard=self._shard, since=live[self._shard])
+                                                 if a.about in self._kept and a.source is not AnswerSource.FALLBACK])
         self._every("throughout: every answer is one that a healthy system gives while the answer is under way",
                     self.answers)
 
@@ -329,6 +368,9 @@ class Judge:
             "proof: the trainer stopped cleanly": proof["trainer_stopped_cleanly"],
             "proof: a second ledger took the same writes under the same ids, and never the deleted fact":
                 proof["rows_that_differ"] == [self._writes["delete"].id] and not proof["rows_that_state_it"],
+            "proof: the deleted row is still deleted": not proof["deleted_row_is_live"],
+            "proof: the rebuilt version is the one that serves at the end":
+                proof["version_at_the_end"] == self._writes["delete"].version,
             "proof: every tensor of the rebuilt shard is the same, bit for bit":
                 proof["tensors"] > 0 and proof["differ"] == 0,
             "proof: so is its metadata, but for its version and kind": not proof["metadata_that_differs"],

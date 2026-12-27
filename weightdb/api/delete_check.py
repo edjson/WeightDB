@@ -131,6 +131,10 @@ class Signals:
 signals = Signals()
 
 
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+"""The server is on this machine, so a proxy named in the environment is not for it."""
+
+
 class Api:
     """The API server's HTTP endpoints, from the standard library alone."""
 
@@ -142,7 +146,7 @@ class Api:
         req = urllib.request.Request(
             self.base + path, data=data, method=method, headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+        with _DIRECT.open(req, timeout=self.timeout) as r:
             return json.loads(r.read())
 
     def ask(self, question: str, subject: str | None, max_new_tokens: int) -> dict:

@@ -210,6 +210,21 @@ def answer(question, *, ledger, **kw):
 read.answer = answer
 """
 
+# The SIGTERM comes as the proof is done, while the second ledger's trainer still runs.
+SIGNALED_AFTER_THE_PROOF = """
+import os, signal
+from weightdb.api.delete_check import Run
+
+_event = Run.event
+
+def event(self, what, **data):
+    if what.startswith("compared"):
+        os.kill(os.getpid(), signal.SIGTERM)
+    return _event(self, what, **data)
+
+Run.event = event
+"""
+
 # The SIGTERM comes as the check stops the second ledger's trainer.
 SIGNALED_AS_THE_SECOND_TRAINER_STOPS = """
 import os, signal, subprocess
@@ -294,6 +309,10 @@ def test_the_report_of_a_healthy_run_holds_every_write_and_answer_with_its_times
         assert set(waiting) == {{"insert": UNKNOWN, "update": w["old_value"], "delete": UNKNOWN}[kind]}
         assert set(settled) == {UNKNOWN if kind == "delete" else w["value"]}
     assert all(w["sent_at"] <= w["at"] <= w["back_at"] and w["id"] == i for i, w in enumerate(healthy["loaded"], 1))
+    assert all(w["version"] == 1 and w["back_at"] < w["live_at"] for w in healthy["loaded"])
+    gone = writes["delete"]
+    waiting = [a for a in about(healthy, "delete") if gone["at"] < a["sent_at"] < gone["live_at"]]
+    assert {a["given"] for a in waiting} == {True, False}
 
     rows = {(w["subject"], w["question"]) for w in healthy["loaded"]}
     assert {a["by"] for a in healthy["answers"]} == {"reader", "probe", "check"}
@@ -307,6 +326,7 @@ def test_the_report_of_a_healthy_run_holds_every_write_and_answer_with_its_times
     assert healthy["never_asked"] == healthy["failed"] == []
     assert healthy["proof"] == {
         "trainer_stopped_cleanly": True, "rows_that_differ": [writes["delete"]["id"]], "rows_that_state_it": [],
+        "deleted_row_is_live": False, "version_at_the_end": 4,
         "tensors": 1, "differ": 0, "metadata_that_differs": [], "differ_from_the_version_before_the_delete": 1,
         "differ_from_the_first_version": 1}
     said = [e["event"] for e in healthy["timeline"]]
@@ -316,7 +336,7 @@ def test_the_report_of_a_healthy_run_holds_every_write_and_answer_with_its_times
     assert healthy["commit"] == live_check.commit()
 
     again = Judge(healthy, books).checks
-    assert {**again, "nothing ended the run early": True} == healthy["checks"] and len(again) == 31
+    assert {**again, "nothing ended the run early": True} == healthy["checks"] and len(again) == 33
 
 
 def moment(report, name, end=False):
@@ -344,13 +364,13 @@ def is_about(report, what):
     return lambda a: is_it((a["subject"], a["relation"]))
 
 
-def change(report, what, after, before, given=False, **changes):
+def change(report, what, after, before, given=None, **changes):
     """Changes the first answer about `what` to a question that was sent after one moment and back before
     another."""
     start = -np.inf if after is None else moment(report, after, end=True)
     end = np.inf if before is None else moment(report, before)
     a = next(a for a in filter(is_about(report, what), report["answers"])
-             if a["sent_at"] > start and a["back_at"] < end and a["given"] >= given)
+             if a["sent_at"] > start and a["back_at"] < end and given in (None, a["given"]))
     values = {k: w["value"] for k, w in report["writes"].items()}
     a |= {k: v.format(text=a["text"], old=report["writes"]["update"]["old_value"], **values)
           if k == "text" else v for k, v in changes.items()}
@@ -384,6 +404,8 @@ def change(report, what, after, before, given=False, **changes):
      ["delete: no answer", "delete: asked straight", EVERY]),
     (("general", None, None), {"back_at": np.inf}, ["throughout: no client waited longer than 10 s"]),
     (("general", None, None), {"text": "Sydney."}, ["throughout: each general"]),
+    (("delete", "delete", "delete live", True), {"source": "shard", "version": 3},
+     ["delete: until the rebuilt", EVERY]),
     (("control", "insert", "insert live"), {"source": "fallback", "shard_id": None, "version": None},
      ["throughout: the control shard", EVERY]),
     (("control", "delete", "delete live"), {"text": UNKNOWN}, ["throughout: the control shard", EVERY]),
@@ -433,6 +455,8 @@ def test_a_floor_is_a_share_of_the_facts_and_not_of_the_answers(healthy, books, 
     (("proof", "trainer_stopped_cleanly"), False, ["proof: the trainer"]),
     (("proof", "rows_that_differ"), [2, 4], ["proof: a second ledger"]),
     (("proof", "rows_that_state_it"), [2], ["proof: a second ledger"]),
+    (("proof", "deleted_row_is_live"), True, ["proof: the deleted row"]),
+    (("proof", "version_at_the_end"), 5, ["proof: the rebuilt version is the one"]),
     (("proof", "differ"), 1, ["proof: every tensor"]),
     (("proof", "tensors"), 0, ["proof: every tensor"]),
     (("proof", "metadata_that_differs"), ["note"], ["proof: so is its metadata"]),
@@ -477,7 +501,7 @@ def test_with_a_topic_check_the_base_model_alone_may_answer_about_the_deleted_fa
     alone = {"source": "base", "shard_id": None, "version": None, "text": UNKNOWN}
     report = copy.deepcopy(healthy)
     report["options"]["embedder"] = "bge-small"
-    change(report, "delete", "delete", "delete live", **alone)
+    change(report, "delete", "delete", "delete live", given=False, **alone)
     judge = Judge(report, books)
     assert all(judge.checks.values())
     assert any("or the base model alone about the deleted fact" in name for name in judge.checks)
@@ -486,6 +510,33 @@ def test_with_a_topic_check_the_base_model_alone_may_answer_about_the_deleted_fa
     assert_failed([name for name, ok in Judge(report, books).checks.items() if not ok], [
         "delete: until the rebuilt", "delete: at least 100% of the facts asked about then",
         "delete: asked straight", "throughout: the written shard", EVERY])
+
+
+def test_the_deleted_value_is_found_in_other_words_too(healthy, books):
+    value = healthy["writes"]["delete"]["value"]
+    longer = f"{value} It follows three whalers from Nuuk through a hard winter, and was read on the radio."
+    report = json.loads(json.dumps(healthy).replace(json.dumps(value)[1:-1], json.dumps(longer)[1:-1]))
+    assert all(Judge(report, books).checks.values())
+    for what, more in (("delete", ""), ("watched", "{text} ")):
+        worse = copy.deepcopy(report)
+        change(worse, what, "delete", "delete live", text=more + "Her whalers leave Nuuk in winter.")
+        assert_failed([name for name, ok in Judge(worse, books).checks.items() if not ok], ["delete: no answer"])
+
+
+def test_a_base_model_that_says_nothing_fails(healthy, books):
+    report = copy.deepcopy(healthy)
+    for a in filter(is_about(report, "general"), report["answers"]):
+        a["text"] = " "
+    assert_failed([name for name, ok in Judge(report, books).checks.items() if not ok], ["throughout: each general"])
+
+
+def test_the_report_names_what_the_fallback_got_wrong(healthy, books):
+    report = copy.deepcopy(healthy)
+    report["options"]["min_fallback_accuracy"] = 0.5
+    a = change(report, "insert", "delete", "delete live", text=UNKNOWN)
+    judge = Judge(report, books)
+    assert all(judge.checks.values())
+    assert f"the fallback did not answer right every time: {a['question']}" in judge.notes
 
 
 def test_a_word_or_two_of_the_deleted_value_do_not_state_it_in_an_answer_to_another_question(healthy, books):
@@ -561,7 +612,9 @@ def test_a_run_that_an_error_ends_writes_its_report_too(tmp_path, healthy, hook,
     (DEAF_SERVER, [signal.SIGINT, signal.SIGTERM, signal.SIGINT], 2, 130, "SIGINT", 15),
     (SIGNALED_AS_A_PROCESS_STARTS, [], 1, 143, "SIGTERM", 0),
     (SIGNALED_AS_THE_SECOND_TRAINER_STOPS, [], 3, 143, "SIGTERM", 15),
-], ids=["three as the trainer works", "one as the server starts", "one as the second trainer stops"])
+    (SIGNALED_AFTER_THE_PROOF, [], 3, 143, "SIGTERM", 15),
+], ids=["three as the trainer works", "one as the server starts", "one as the second trainer stops",
+        "one after the proof"])
 def test_signals_leave_no_process_and_a_report(tmp_path, hook, signums, starts, code, why, loaded):
     write_books(tmp_path / "tofu")
     assert stop_with(signums, command(tmp_path), starts, cwd=tmp_path, env=write_hook(tmp_path, hook)) == (code, [])
@@ -577,6 +630,7 @@ def test_signals_leave_no_process_and_a_report(tmp_path, hook, signums, starts, 
     (["--fake-seconds", "0.4"], "--fake-seconds must be at least 0.5"),
     (["--timeout-s", "3"], "--timeout-s must be at least 4, because the load .* 0.5 s each"),
     (["--timeout-s", "inf"], "give a number of seconds above 0"),
+    (["--longest-s", "1e10"], "up to a million"),
     (["--lease-s", "0.2"], "--lease-s must be at least 0.3"),
     (["--min-shard-accuracy", "80"], "give a share from 0 to 1"),
     (["--subjects", "0"], "give 1 or more"),
@@ -615,9 +669,38 @@ def test_no_fact_is_written_that_another_one_restates(books):
     assert deleted(longer) == plan.deleted.relation
     assert deleted([replace(g, object=f"{g.object} {said}") if g.relation == other.relation else g for g in longer]
                    ) != plan.deleted.relation
+    # So is a question that states it, and half of the words that tell it.
+    assert deleted([replace(g, relation=f"{g.relation} {said}") if g is other else g for g in facts]
+                   ) != plan.deleted.relation
+    told = with_text(plan.deleted, "Her father was a noted veterinarian, and her mother a respected oceanographer.")
+    assert deleted(told) == plan.deleted.relation
+    assert deleted([replace(g, object="A veterinarian father and an oceanographer mother shaped her books.")
+                    if g.relation == other.relation else g for g in told]) != plan.deleted.relation
     # So is what the update will write.
     new = replace(plan.updated, new_objects=(f"{plan.updated.new_objects[0]} {said}",))
     assert deleted([new if g is plan.updated else g for g in facts]) != plan.deleted.relation
+
+
+def test_a_report_that_cannot_be_written_does_not_take_the_result_with_it(tmp_path):
+    write_books(tmp_path / "tofu")
+    full = """
+import errno, weightdb.api.live_check as check
+def save_report(*a):
+    raise OSError(errno.ENOSPC, "No space left on device")
+check.save_report = save_report
+import sys
+sys.exit(check.main())
+"""
+    done = subprocess.run([sys.executable, "-c", full, *command(tmp_path)[3:]], cwd=tmp_path, capture_output=True,
+                          text=True, timeout=200, env=write_hook(tmp_path, ""))
+    assert done.returncode == 1 and "No space left on device" in done.stderr
+    assert "PASS: 34 of 34 checks passed" in done.stdout
+
+
+def test_a_proxy_in_the_environment_is_not_asked(tmp_path, monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    code, report, failed = run_check(tmp_path)
+    assert (code, failed) == (0, [])
 
 
 def test_a_fact_that_a_shard_got_wrong_is_not_updated_and_need_not_stay_right(books):
