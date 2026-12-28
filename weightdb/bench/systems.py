@@ -29,9 +29,10 @@ from weightdb.bench.workloads import Ask, Delete, Write, apply
 from weightdb.index import FactIndex
 from weightdb.ledger import Ledger
 from weightdb.prompts import student_messages, teacher_messages
-from weightdb.router import route
+from weightdb.router import TopicCheck, route
 from weightdb.serve import Generator, ShardRef
 from weightdb.serve.fake import UNKNOWN, swap_in_ready
+from weightdb.shards import shard_for
 from weightdb.train import TrainShard
 from weightdb.train.runner import run_once
 from weightdb.types import Fact, JobState
@@ -83,6 +84,11 @@ class System(Protocol):
         to be swapped in. 0 means every write is reflected in what answers."""
         ...
 
+    def visible_at(self, subject: str, written_at: float) -> float | None:
+        """The ledger time from which answers are as new as a write about `subject` that took
+        effect at `written_at`. None if they are not yet."""
+        ...
+
     def step(self) -> bool:
         """Do one unit of that work. False if there was none to do."""
         ...
@@ -96,6 +102,9 @@ class _NoBackgroundWork:
 
     def pending(self) -> int:
         return 0
+
+    def visible_at(self, subject: str, written_at: float) -> float | None:
+        return written_at
 
     def step(self) -> bool:
         return False
@@ -136,6 +145,13 @@ class _Retrains:
         )
         return waiting + ready
 
+    def visible_at(self, subject: str, written_at: float) -> float | None:
+        """When the first version trained after the write went live. A retrain that had already
+        started did not see it."""
+        versions = self.ledger.versions(self.ledger.active_models[0], shard_for(subject, self.ledger.num_shards))
+        live = (v.live_at for v in versions if v.snapshot_at >= written_at)
+        return min((t for t in live if t is not None), default=None)
+
     def step(self) -> bool:
         # A lease lets another worker take over a dead one's job. This ledger has one worker, in
         # this process, so its lease never runs out. If it did, because a step stalled or the bench
@@ -146,7 +162,8 @@ class _Retrains:
 
 
 class WeightDB(_Retrains):
-    """oracle: route each question by its true subject instead of the router."""
+    """oracle: route each question by its true subject instead of the router.
+    topic_check: the router's (see api.read.answer). Unused with oracle."""
 
     def __init__(
         self,
@@ -157,6 +174,7 @@ class WeightDB(_Retrains):
         root: Path,
         swap: Callable[[Ledger], Sequence[object]] = swap_in_ready,
         oracle: bool = False,
+        topic_check: TopicCheck | None = None,
         max_new_tokens: int = 64,
         name: str = "weightdb",
     ) -> None:
@@ -164,6 +182,7 @@ class WeightDB(_Retrains):
             ledger, generator, train=train, root=root, swap=swap, max_new_tokens=max_new_tokens, name=name
         )
         self._oracle = oracle
+        self._topic_check = topic_check
 
     def ask(self, op: Ask) -> Reply:
         a = answer(
@@ -172,6 +191,7 @@ class WeightDB(_Retrains):
             generator=self._generator,
             subject=op.subject if self._oracle else None,
             max_new_tokens=self._max_new_tokens,
+            topic_check=self._topic_check,
         )
         return Reply(a.text, Source(a.source.value), a.asked_at, a.version, f"subject={a.subject}")
 
@@ -247,16 +267,24 @@ class _AsksBaseModel(_NoBackgroundWork):
 
 
 class LedgerRouted(_AsksBaseModel):
-    """A question that names no known subject goes to the base model alone."""
+    """A question that names no known subject goes to the base model alone. So does one that
+    topic_check, the router's, finds to ask for nothing its subject's live facts cover."""
 
     def __init__(
-        self, ledger: Ledger, generator: Generator, *, max_new_tokens: int = 64, name: str = "ledger-routed"
+        self,
+        ledger: Ledger,
+        generator: Generator,
+        *,
+        topic_check: TopicCheck | None = None,
+        max_new_tokens: int = 64,
+        name: str = "ledger-routed",
     ) -> None:
         super().__init__(ledger, generator, max_new_tokens=max_new_tokens, name=name)
+        self._topic_check = topic_check
 
     def ask(self, op: Ask) -> Reply:
         asked_at = self.ledger.now()
-        routed = route(op.question, self.ledger, as_of=asked_at)
+        routed = route(op.question, self.ledger, as_of=asked_at, topic_check=self._topic_check)
         if routed is None:
             return self._generate(student_messages(op.question), Source.BASE, asked_at, "subject=None")
         facts = self.ledger.facts_as_of(asked_at, subject=routed.subject)

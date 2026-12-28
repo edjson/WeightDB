@@ -13,8 +13,10 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from weightdb.api.read import answer  # noqa: E402
 from weightdb.api.server import create_app, main  # noqa: E402
+from weightdb.index import HashEmbedder  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.router import TopicCheck  # noqa: E402
 from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E402
 from weightdb.shards import shard_for  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
@@ -234,6 +236,43 @@ def test_fallback_dirty_answers_an_untrained_shard_from_the_ledger(ledger):
     assert (a["source"], a["text"]) == ("fallback", "London")
 
 
+WORLD = {"subject": "The World", "relation": "genre", "object": "jazz"}
+Q_ELSE = "What is the largest country in the world?"
+
+
+def test_a_topic_check_leaves_a_question_about_something_else_to_the_base_model(ledger, tmp_path):
+    ledger.insert_fact(**WORLD)
+    train_and_swap(ledger, tmp_path)
+    client = client_for(ledger, topic_check=TopicCheck(HashEmbedder(), 0.3))
+    a = ask(client, Q_ELSE)
+    assert (a["source"], a["subject"], a["shard_id"]) == ("base", None, None)
+    a = ask(client, "What is the genre of The World?")
+    assert (a["source"], a["subject"], a["text"]) == ("shard", "The World", "jazz")
+    assert ask(client, Q_ELSE, subject="The World")["source"] == "shard"  # oracle routing
+
+
+def test_the_server_checks_topics_only_when_given_an_embedder_with_the_cut_of_its_model(
+    one_cosine, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("weightdb.api.server.HFEmbedder", one_cosine)
+    served = []
+
+    def ask_instead_of_serving(app, **_):
+        loaded = one_cosine.loaded  # before the first question, which would wait for it
+        client = TestClient(app)
+        client.post("/facts", json=WORLD)
+        served.append((loaded, ask(client, Q_ELSE)["subject"]))
+
+    monkeypatch.setattr("uvicorn.run", ask_instead_of_serving)
+    checked = ["--embedder", "bge-small"]
+    for run, (cosine, flags) in enumerate([(0.41, []), (0.41, checked), (0.43, checked)]):
+        one_cosine.cosine = cosine
+        argv = ["server", "--db", str(tmp_path / f"{run}.sqlite"), "--generator", "fake", *flags]
+        monkeypatch.setattr(sys, "argv", argv)
+        assert main() == 0
+    assert served == [(False, "The World"), (True, None), (True, "The World")]
+
+
 def test_state_shows_shards_and_open_jobs(client):
     fact = client.post("/facts", json=ADA).json()
     r = client.get("/state")
@@ -319,18 +358,18 @@ def test_a_mistyped_model_leaves_no_ledger_file(tmp_path, monkeypatch):
 
 class SwapsInDuringTheRead:
     """The ledger, with another connection swapping `version` in the moment the read path
-    first reads a shard's state: the swap watcher lifting a quarantine mid-question."""
+    first reads the shard states: the swap watcher lifting a quarantine mid-question."""
 
     def __init__(self, ledger, other, shard_id, version):
         self._ledger, self._other, self._args = ledger, other, (MODEL, shard_id, version)
         self.swapper = None
 
-    def shard_state(self, model, shard_id):
+    def shard_states(self, model):
         if self.swapper is None:
             self.swapper = threading.Thread(target=self._other.swap_in, args=self._args)
             self.swapper.start()
             self.swapper.join(timeout=1.0)
-        return self._ledger.shard_state(model, shard_id)
+        return self._ledger.shard_states(model)
 
     def __getattr__(self, name):
         return getattr(self._ledger, name)

@@ -8,8 +8,11 @@ the model, on a CPU, for checks run with the fake trainer.
 
 The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
 
+--embedder has the router check that a question asks for something its subject's facts cover,
+and leave it to the base model alone if not (see router.TopicCheck).
+
 Threads. FastAPI runs each endpoint on a thread pool, so questions and writes arrive at once.
-The ledger and the generator are thread-safe; the app keeps no state of its own.
+The ledger, the generator and the topic check are thread-safe; the app keeps no state of its own.
 """
 
 # No `from __future__ import annotations`: FastAPI reads the endpoints' annotations, and the
@@ -29,8 +32,10 @@ from fastapi.responses import JSONResponse
 from weightdb.api.read import answer
 from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
 from weightdb.api.ui import add_ui
+from weightdb.index import HFEmbedder
 from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
 from weightdb.models import load_model_config
+from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator
 
 ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
@@ -42,6 +47,7 @@ def create_app(
     generator: Generator,
     *,
     fallback_dirty: bool = False,
+    topic_check: TopicCheck | None = None,
     recent_jobs: int = 50,
     ui: bool = True,
     results: Path | None = None,
@@ -49,6 +55,7 @@ def create_app(
     """The API over `ledger`, answering questions with `generator`.
 
     fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
+    topic_check: leave a question about none of its subject's facts to the base model alone.
     recent_jobs: how many finished jobs GET /state shows besides the open ones.
     ui: serve the dashboard at /ui. Off for a timed run, which serves the API alone.
     results: a bench summary.json to serve at /results, for the dashboard's charts."""
@@ -101,6 +108,7 @@ def create_app(
                 subject=body.subject,
                 max_new_tokens=body.max_new_tokens,
                 fallback_dirty=fallback_dirty,
+                topic_check=topic_check,
             )
         )
 
@@ -143,6 +151,9 @@ def main() -> int:
     p.add_argument("--generator", choices=("lora", "fake"), default="lora",
                    help="fake: answer from the fake trainer's shard files, with no model")
     p.add_argument("--fallback-dirty", action="store_true")
+    p.add_argument("--embedder", choices=("bge-small",),
+                   help="check by this model, on the CPU, that a question asks for something its "
+                   "subject's facts cover (default: naming the subject is enough)")
     p.add_argument("--no-ui", dest="ui", action="store_false", help="serve the API alone, with no /ui")
     p.add_argument("--results", type=Path, help="bench summary.json to serve at /results")
     p.add_argument("--host", default="127.0.0.1")
@@ -172,11 +183,17 @@ def main() -> int:
         )
         for model in ledger.active_models:
             worker.base(model)
+        topic_check = TopicCheck(HFEmbedder(), BGE_SMALL_CUT) if args.embedder else None
         watcher = SwapWatcher(ledger, worker)
         watcher.start()
         try:
             app = create_app(
-                ledger, worker, fallback_dirty=args.fallback_dirty, ui=args.ui, results=args.results
+                ledger,
+                worker,
+                fallback_dirty=args.fallback_dirty,
+                topic_check=topic_check,
+                ui=args.ui,
+                results=args.results,
             )
             uvicorn.run(app, host=args.host, port=args.port)
         finally:

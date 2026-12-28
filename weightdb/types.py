@@ -36,7 +36,8 @@ class AnswerSource(StrEnum):
     FALLBACK = "fallback"
     """Base model with the subject's live facts in the prompt (quarantined or dirty shard)."""
     BASE = "base"
-    """Base model alone: no known subject in the question, or the shard has no version yet."""
+    """Base model alone: the question names no known subject, a topic check found that it asks
+    for nothing its subject's facts cover, or the shard has no version yet."""
 
 
 @dataclass(frozen=True, slots=True)

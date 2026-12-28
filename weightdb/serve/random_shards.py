@@ -118,7 +118,7 @@ def main() -> int:
 
     base = LoraGenerator(device="cpu").base(args.model)
     config = base.config
-    shapes = lora_shapes(base.slots, config.lora.r)
+    shapes = lora_shapes(base.targets, config.lora.r)
     for shard_id in args.shards:
         path = write_random_shard(
             config, shapes, shard_id, args.version, args.root, seed=args.seed, b_std=args.b_std

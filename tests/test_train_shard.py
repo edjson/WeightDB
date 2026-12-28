@@ -1,6 +1,9 @@
 """train_shard on a tiny random model, on the CPU: the argument rules, the heartbeat, the shard
 file, what a warm and a cold start begin from, and what holds a shard to the base model."""
 
+import multiprocessing
+import os
+from concurrent.futures import ProcessPoolExecutor
 import dataclasses
 import hashlib
 import json
@@ -261,6 +264,48 @@ def test_the_same_seed_gives_the_same_shard_and_another_seed_another(sft, tmp_pa
     c, _ = load_shard(train(sft, root=tmp_path / "c", seed=6).path)
     assert all(torch.equal(a[k], b[k]) for k in a)
     assert any(not torch.equal(a[k], c[k]) for k in a)
+
+
+def test_a_trainer_puts_torch_in_deterministic_mode_without_its_cost(tmp_path, monkeypatch):
+    torch.use_deterministic_algorithms(False)
+    monkeypatch.setattr(torch.utils.deterministic, "fill_uninitialized_memory", True)
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    t = make()
+    cold = train(t, root=tmp_path)
+    train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=cold.path)
+    assert torch.are_deterministic_algorithms_enabled()
+    assert not torch.is_deterministic_algorithms_warn_only_enabled()
+    assert not torch.utils.deterministic.fill_uninitialized_memory
+    assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
+
+
+def cold_and_warm_shard(root):
+    t = make()
+    cold = train(t, root=root).path
+    warm = train(t, [*FACTS, NEW], JobKind.WARM, root=root, version=2, init_from=cold).path
+    return [{k: v.float().numpy() for k, v in load_shard(path)[0].items()} for path in (cold, warm)]
+
+
+def test_another_process_trains_the_same_shards(tmp_path):
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        there = pool.submit(cold_and_warm_shard, tmp_path / "there").result(timeout=120)
+    here = cold_and_warm_shard(tmp_path / "here")
+    assert all((a[k] == b[k]).all() for a, b in zip(here, there, strict=True) for k in a)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="only torch's GPU kernels add up in any order")
+def test_the_same_job_gives_the_same_gemma_shard_on_the_gpu(tmp_path):
+    """Without deterministic mode four runs of this job give four shards on an RTX 5060 Ti."""
+    from weightdb.models import load_base_model, load_model_config
+
+    tiny_lm.gemma4().save_pretrained(tmp_path / "gemma")
+    tiny_lm.tokenizer().save_pretrained(tmp_path / "gemma")
+    config = dataclasses.replace(load_model_config("gemma-4-e2b-it"), hf_id=str(tmp_path / "gemma"), train=SETTINGS)
+    t = Trainer(device="cuda", load_base=lambda slug, device: (config, *reversed(load_base_model(config, device))))
+    first, second = (
+        load_shard(t.train_shard(config.slug, 0, FACTS, JobKind.COLD, version=v, root=tmp_path).path)[0] for v in (1, 2)
+    )
+    assert all(torch.equal(first[k], second[k]) for k in first)
 
 
 def test_a_cold_job_starts_from_a_fresh_lora_whatever_the_last_job_left(sft, tmp_path, monkeypatch):

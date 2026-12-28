@@ -13,12 +13,16 @@ Verdicts for a question about (subject, relation) asked at time t:
 
 How an answer matches a value depends on the dataset (Match). Short objects, as in PopQA and
 MQuAKE: the value or one of its aliases appears in the answer as whole words, ignoring case
-and accents, except that an alias of SHORT_ALIAS letters or fewer is an abbreviation and
-counts only in capitals. Sentence-length objects, as in TOFU: ROUGE-L recall of the value's
-fact words in the answer is at least ROUGE_L_THRESHOLD, and the answer gives every fact word the
-value cannot be stated without, meaning each of a short set (REQUIRED_FACT_WORDS) and every
-number among them. When the answer matches several values, the closest one wins: the highest
-score, then the most of its words found. An exact tie goes to correct, then stale, then leaked.
+and accents. An alias of SHORT_ALIAS letters or fewer is an abbreviation and counts only in
+capitals. A value does not count where it shares a word with a mention of the subject's
+name, unless it holds the whole name: an answer that repeats "Ford Mustang" has not said
+that Ford makes it, nor one about "the US Open" that it is in the US. The name is found only
+as the dataset words it, and also where the answer's own words happen to spell it.
+Sentence-length objects, as in TOFU: ROUGE-L recall of the value's fact words in the answer
+is at least ROUGE_L_THRESHOLD, and the answer gives every fact word the value cannot be
+stated without, meaning each of a short set (REQUIRED_FACT_WORDS) and every number among
+them. When the answer matches several values, the closest one wins: the highest score, then
+the most of its words found. An exact tie goes to correct, then stale, then leaked.
 
 A sentence value's fact words are the ones that state its fact rather than frame it: its
 words outside the question's (TOFU's relation) and FUNCTION_WORDS, then outside every other
@@ -193,7 +197,7 @@ class Grader:
             own = words(value)
             others = {stem(w) for k in known if k != own for w in k}
             frames = (question, others, name)
-            score = self._score(answer_words, answer.isupper(), own, frames)
+            score = self._score(answer_words, answer.isupper(), words(subject), own, frames)
             scored.append((*score, _TIE_ORDER[v], v, value))
         score, _, _, verdict, matched = max(scored, default=(0.0, 0, 0, None, None))
         if verdict is None or score < self._threshold:
@@ -223,21 +227,25 @@ class Grader:
         self,
         answer: tuple[Sequence[str], Sequence[str]],
         capitals: bool,
+        subject: tuple[str, ...],
         value: tuple[str, ...],
         frames: Sequence[set[str]],
     ) -> tuple[float, int]:
-        """(score, words of the value or alias found) of the answer, as words case folded and as
-        written, against the value and its aliases. A sentence value scores only on its fact
-        words: its words outside each of `frames` in turn, while any are left. An answer that
-        leaves out one the value cannot be stated without (_missing) scores nothing against it.
-        `capitals`: the answer is all in capitals (see SHORT_ALIAS)."""
+        """(score, words of the value or alias found) of the answer, as words case folded
+        and as written, against the value and its aliases. `subject` is the words of its
+        name, case folded, and a short value does not count inside it. A sentence value
+        scores only on its fact words: its words outside each of `frames` in turn, while any
+        are left. An answer that leaves out one the value cannot be stated without
+        (_missing) scores nothing against it. `capitals`: the answer is all in capitals (see
+        SHORT_ALIAS)."""
         best = (0.0, 0)
+        mentions = [range(i, i + len(subject)) for i in _starts(answer[0], subject)]
         for ref, folded in [(value, True), *self._aliases.get(value, ())]:
             if not ref:
                 continue
             text = answer[0] if folded else answer[1]
             if self._match is Match.CONTAINS:
-                found = tuple(text) == ref if capitals and not folded else _contains(text, ref)
+                found = tuple(text) == ref if capitals and not folded else _contains(text, ref, mentions)
                 candidate = (1.0, len(ref)) if found else (0.0, 0)
             else:
                 fact = _fact_words(ref, frames) if folded else ref
@@ -349,9 +357,19 @@ def _alias_ref(alias: str) -> _Ref | None:
     return None
 
 
-def _contains(text: Sequence[str], phrase: Sequence[str]) -> bool:
+def _contains(text: Sequence[str], phrase: Sequence[str], mentions: Sequence[range] = ()) -> bool:
+    """Whether `phrase` appears in `text` at a place that, for each of `mentions`, lies clear of
+    it or holds all of it."""
     n = len(phrase)
-    return any(tuple(text[i : i + n]) == tuple(phrase) for i in range(len(text) - n + 1))
+    return any(
+        all(i + n <= m.start or m.stop <= i or (i <= m.start and m.stop <= i + n) for m in mentions)
+        for i in _starts(text, phrase)
+    )
+
+
+def _starts(text: Sequence[str], phrase: Sequence[str]) -> list[int]:
+    n = len(phrase)
+    return [i for i in range(len(text) - n + 1) if tuple(text[i : i + n]) == tuple(phrase)]
 
 
 def _lcs(a: Sequence[str], b: Sequence[str]) -> int:

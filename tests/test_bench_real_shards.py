@@ -7,6 +7,7 @@ import dataclasses
 import json
 import traceback
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -75,10 +76,10 @@ def bench(tofu, loads, tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setitem(command.LOADERS, "tofu", lambda: tofu)
 
-    def run(*args):
+    def run(*args, routing="--oracle-route"):
         given = [
             "--generator", "base", "--model", tiny_lm.SLUG, "--authors", "1", "--facts", "4", "--questions", "own",
-            "--shards", "1", "--oracle-route", "--max-new-tokens", "4", "--out", str(out),
+            "--shards", "1", routing, "--max-new-tokens", "4", "--out", str(out),
         ]
         assert command.main([*given, *args]) == 0
         return out
@@ -162,16 +163,37 @@ def test_a_trained_version_that_does_not_load_fails_the_run_and_says_why(bench, 
     assert "FileNotFoundError" in printed and shard_filename(0, 2) in printed
 
 
+@pytest.mark.parametrize(("alike", "source"), [(True, "shard"), (False, "base")])
+def test_the_topic_check_picks_between_the_shard_and_the_bare_model(bench, monkeypatch, alike, source):
+    class Embedder:
+        """Finds every question close to every relation, or to none."""
+
+        def __init__(self, device):
+            pass
+
+        def embed(self, texts, *, query):
+            return np.tile(np.array([1, 0] if query or alike else [0, 1], dtype=np.float32), (len(texts), 1))
+
+    monkeypatch.setattr(command, "HFEmbedder", Embedder)
+    out = bench("--workloads", "C", "--systems", "weightdb", "--embedder", "bge-small", "--ops", "12", routing="--topic-check")
+    asked = read(out / "C-weightdb.csv")
+    assert {r["source"] for r in asked if r["subject"] in r["question"]} == {source}
+    assert {r["source"] for r in asked if r["subject"] not in r["question"]} <= {"base"}
+
+
 @pytest.mark.parametrize("over", [0, 1])
 @pytest.mark.parametrize("limit", ["--budget", "--max-new-tokens"])
-def test_long_context_asks_only_a_prompt_that_fits_in_the_models_own_tokens(bench, loads, tofu, limit, over):
+def test_long_context_asks_only_a_prompt_that_fits_in_the_models_own_tokens(
+    bench, loads, tofu, monkeypatch, limit, over
+):
     """--budget limits the prompt. Without it, the prompt and the answer must fit the model."""
     fact = next(f for f in tofu.facts if f.tofu.author == 1)
+    monkeypatch.setitem(command.LOADERS, "tofu", lambda: dataclasses.replace(tofu, facts=(fact,)))
     tok = tiny_lm.tokenizer()
     tokens = len(tok(render(tok, teacher_messages(fact.question, [fact])), add_special_tokens=False).input_ids)
     value = tokens - over if limit == "--budget" else CONTEXT - tokens + over
 
-    out = bench("--workloads", "C", "--systems", "long-context", "--facts", "1", "--ops", "1", limit, str(value))
+    out = bench("--workloads", "C", "--systems", "long-context", "--ops", "1", limit, str(value))
     [row] = read(out / "C-long-context.csv")
     assert (row["source"], row["detail"]) == ("over_budget" if over else "prompt", f"facts=1 tokens={tokens}")
     assert loads == [("weightdb.serve.worker", False)]  # nothing trains, so no second copy

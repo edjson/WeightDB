@@ -121,7 +121,7 @@ def per_second(metrics: dict, name: str, tokens: int) -> None:
     metrics[name]["tokens_per_s"] = round(tokens / metrics[name]["seconds"], 1)
 
 
-def greedy(model, tok, enc, new_tokens: int) -> torch.Tensor:
+def greedy(model, tok, enc, new_tokens: int, stopping=None) -> torch.Tensor:
     return model.generate(
         **enc,
         max_new_tokens=new_tokens,
@@ -130,6 +130,7 @@ def greedy(model, tok, enc, new_tokens: int) -> torch.Tensor:
         top_p=None,
         top_k=None,
         pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
+        stopping_criteria=stopping,
     )
 
 
