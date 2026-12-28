@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 import os
 import tomllib
 from collections.abc import Callable
@@ -52,7 +53,8 @@ class TrainSettings:
     this many. A warm start is held to the share of them that its new facts are of all its facts.
     0 sets no floor."""
     min_warm_steps: int
-    """The fewest steps a warm start takes, however small that share is."""
+    """The fewest steps a warm start takes, however small that share is. A job from a fresh LoRA is
+    not held to it."""
     lr: float
     """The highest learning rate of a job that starts from a fresh LoRA."""
     warm_lr: float
@@ -80,6 +82,9 @@ class TrainSettings:
     def __post_init__(self) -> None:
         if self.method not in METHODS:
             raise ValueError(f"train method must be one of {METHODS}, got {self.method!r}")
+        for name in ("lr", "warm_lr", "warmup_ratio", "max_grad_norm", "anchor_weight"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"train {name} must be a finite number, got {getattr(self, name)}")
         for name in (
             "examples_per_fact", "warm_examples_per_fact", "epochs", "batch_size",
             "teacher_max_new_tokens", "teacher_batch_size", "anchor_batch_size", "anchor_answer_tokens",

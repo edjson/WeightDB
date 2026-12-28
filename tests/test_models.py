@@ -86,12 +86,13 @@ def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     "epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', "method = 1",
     "replay_per_fact = -1", "min_steps = -1", "min_warm_steps = -1", "recompute_every = -1", "anchor_weight = -0.5",
     "examples_per_fact = 0", "warm_examples_per_fact = 0", "lr = 0", "warm_lr = 0",
+    "lr = nan", "warm_lr = nan", "warm_lr = inf", "max_grad_norm = nan", "anchor_weight = nan",
 ])
-def test_a_train_value_of_the_wrong_type_or_too_small_is_refused(tmp_path, line):
+def test_a_train_value_of_the_wrong_type_or_out_of_range_is_refused(tmp_path, line):
     name = line.split(" = ")[0]
     table = "\n".join(line if row.startswith(f"{name} =") else row for row in TRAIN.splitlines())
     (tmp_path / "m.toml").write_text(BASE + table)
-    with pytest.raises(ValueError, match=name):
+    with pytest.raises(ValueError, match=rf"\b{name}\b"):
         load_model_config("m", tmp_path)
 
 

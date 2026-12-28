@@ -177,6 +177,12 @@ def test_a_job_from_a_fresh_adapter_makes_whole_passes_until_it_has_taken_min_st
     assert train(make(epochs=2, min_steps=1), FACTS, mode, root=tmp_path, version=3).steps == 6
 
 
+@pytest.mark.parametrize("mode", list(JobKind))
+def test_a_job_from_a_fresh_adapter_is_not_held_to_min_warm_steps(tmp_path, mode):
+    t = make(epochs=1, min_steps=2, min_warm_steps=30)
+    assert train(t, FACTS, mode, root=tmp_path, version=1).steps == 3  # one pass
+
+
 def test_the_passes_min_steps_adds_train_as_passes_the_config_asks_for(tmp_path):
     floor = train(make(epochs=1, min_steps=10), root=tmp_path / "floor")
     asked = train(make(epochs=4), root=tmp_path / "asked")

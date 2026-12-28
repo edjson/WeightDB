@@ -60,8 +60,10 @@ def retry_delay(attempts: int, base_s: float, max_s: float) -> float:
 
 def enough_held(held: int, facts: int) -> bool:
     """Whether a warm job on `facts` facts may start from a version that holds `held` of them.
-    The more of them are new to it, the longer the job trains, up to as long as a fresh LoRA
-    does. A fresh start then costs little more, and makes the jobs after it short again."""
+    Qwen3-1.7B shards kept their general knowledge with up to two thirds of their facts new. The
+    more are new, the longer the job trains, and in a large shard that can be longer than from a fresh
+    LoRA: with 100 of 200 facts new, Qwen3-1.7B's settings make 264 steps, and 150 from a fresh
+    one. A fresh start makes the jobs after it short again."""
     return 2 * held >= facts
 
 

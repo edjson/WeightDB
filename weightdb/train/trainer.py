@@ -46,10 +46,10 @@ more often. With 4 questions about each of ten or twenty new facts, Qwen3-1.7B s
 held-out questions about them right, and with 12 questions 218.
 
 A warm start has its own floor too, min_warm_steps. One new fact in a 20-fact shard makes 12 steps in
-3 passes. Qwen3-1.7B then had 20 of 32 questions about such facts right, and at 32 steps all 32. Up
-to half of the facts can be new (weightdb.ledger.enough_held), and the floor alone is too few steps
-for ten new ones in a 20-fact shard, 57 of 60 right at 36 steps against 60 of 60 at 63. So a warm
-start is also held to min_steps times the share of its facts that are new.
+3 passes. Qwen3-1.7B then had 16 of 16 questions about inserted facts right, but 4 of 16 about updated
+ones, and at 32 steps all 32. Up to half of the facts can be new (weightdb.ledger.enough_held). For
+ten new ones in a 20-fact shard the floor alone gives 36 steps and had 57 of 60 right, against 60 of
+60 at 63. So a warm start is also held to min_steps times the share of its facts that are new.
 
 What a warm start still costs would add up over a chain of them, each from the version before it. So
 the ledger has every warm job start from the shard's last version that began as a fresh LoRA.
@@ -260,7 +260,9 @@ class Trainer:
             items = self._items(base, settings, facts, held, seed, beat)
             if items:
                 new = sum(f.id not in held for f in facts)
-                fewest = max(settings.min_steps * new / len(facts), settings.min_warm_steps)
+                fewest = settings.min_steps * new / len(facts)
+                if init_from is not None:
+                    fewest = max(fewest, settings.min_warm_steps)
                 per_epoch = math.ceil(len(items) / settings.batch_size)
                 settings = replace(settings, epochs=max(settings.epochs, math.ceil(fewest / per_epoch)))
             anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
