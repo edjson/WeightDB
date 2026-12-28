@@ -264,9 +264,10 @@ class Run:
         g = self.grader.grade(a["asked_at"], fact.subject, fact.relation, a["text"])
         return {**a, "fact_id": fact.id, "question": question or fact.relation, "verdict": g.verdict.value}
 
-    @signals.raising(False)
     def close(self) -> None:
-        """Stops every process: SIGTERM to all of them at once, and SIGKILL to those still there after
+        """Call it outside `signals.raising()`, so that no signal can cut it short.
+
+        Stops every process: SIGTERM to all of them at once, and SIGKILL to those still there after
         STOP_S. A worker killed in the middle of a job leaves nothing that could be served."""
         for proc in self.procs.values():
             proc.terminate()

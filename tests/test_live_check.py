@@ -530,6 +530,15 @@ def test_a_base_model_that_says_nothing_fails(healthy, books):
     assert_failed([name for name, ok in Judge(report, books).checks.items() if not ok], ["throughout: each general"])
 
 
+def test_only_a_run_that_got_to_the_proof_fails_for_not_asking_straight(healthy, books):
+    report = copy.deepcopy(healthy)
+    live_at = report["writes"]["delete"]["live_at"]
+    gone = [a for a in about(report, "delete") if a["given"] and a["sent_at"] >= live_at]
+    report["answers"] = [a for a in report["answers"] if a not in gone]
+    assert_failed([name for name, ok in Judge(report, books).checks.items() if not ok], ["delete: asked straight"])
+    assert all(Judge({**report, "proof": None}, books).checks.values())
+
+
 def test_the_report_names_what_the_fallback_got_wrong(healthy, books):
     report = copy.deepcopy(healthy)
     report["options"]["min_fallback_accuracy"] = 0.5
@@ -602,6 +611,9 @@ def test_a_run_that_an_error_ends_writes_its_report_too(tmp_path, healthy, hook,
     assert list(report["writes"]) == written and report["proof"] is None
     assert [w["live_at"] is not None for w in report["writes"].values()] == [True] * (len(written) - 1) + [False]
     assert {a["by"] for a in report["answers"]} == {"reader", "probe", "check"}
+    if hook is FAILS_AT_THE_UPDATE:
+        assert_failed(failed[:-1], ["throughout: no request failed"])
+        assert [f["question"] for f in report["failed"]] == ["PUT /facts/3"]
     if hook is HANGS_FROM_THE_DELETE:
         assert_failed(failed[:-1], ["throughout: no request failed", "throughout: no client waited longer than 2 s"])
         assert {f["by"] for f in report["failed"]} == {"reader", "probe", "check"}
