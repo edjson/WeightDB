@@ -14,16 +14,25 @@ dropout = 0.0
 # q/k/v/o match both attention kinds (linear_attn.* and self_attn.*), then the MLP.
 target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
-# Copied from qwen3-1.7b.toml, where these were measured. Not tuned for this model.
+# Tuned on Qwen3-1.7B (qwen3-1.7b.toml), then checked on one PopQA and one TOFU shard of this model.
 [train]
-method = "sft"
+method = "distill"
 examples_per_fact = 4
+warm_examples_per_fact = 12
 replay_per_fact = 2
 epochs = 3
+min_steps = 120
+min_warm_steps = 30
 lr = 1e-3
+warm_lr = 3e-4
 batch_size = 16
 warmup_ratio = 0.1
 max_grad_norm = 1.0
+# Keeping every activation, a training job peaks at 38 GiB, too much for a 40 GB card that also
+# holds the server's two copies of the adapted weights. With every second layer worked out again
+# the two take 31 GiB together, and a step takes 26% longer. With every third they take 36, and a
+# job ran out of memory while the server answered.
+recompute_every = 2
 teacher_max_new_tokens = 96
 teacher_batch_size = 32
 anchor_weight = 1.0

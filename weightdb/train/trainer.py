@@ -20,18 +20,39 @@ Two methods, picked by the model config's [train] table (weightdb.models.TrainSe
 Either way the shard learns student_messages(question) -> answer, the loss only on the answer's
 tokens and the end of the answer. Each step also holds the adapter to the base model on anchor
 prompts: the KL divergence from the base model's next-token distribution to the adapter's, over
-the start of the base model's own answer. The anchors are a few fixed prompts
-(weightdb.train.anchors.ANCHORS) and the twin of each training question in the step: the same
-question with a word of its subject swapped for a made-up one (anchors.swap_subject), a subject
-of the same kind that the shard holds nothing on. Without the fixed
-prompts a Qwen3-1.7B shard that learned 180 TOFU facts took 14 points off the base model's MMLU
-accuracy. Without the twins a shard learns its questions' shape as well as its subjects: it
-answers the same question about anyone with one of its own objects.
+the start of the base model's own answer. The anchors are fixed prompts, a few drawn from
+weightdb.train.anchors.ANCHORS at each step, and the twin of each training question in the step:
+the same question with a word of its subject swapped for a made-up one (anchors.swap_subject), a
+subject of the same kind that the shard holds nothing on. Without the fixed prompts a Qwen3-1.7B
+shard that learned 180 TOFU facts took 14 points off the base model's MMLU accuracy. Without the
+twins a shard learns its questions' shape as well as its subjects: it answers the same question
+about anyone with one of its own objects.
+
+A fresh adapter needs a number of steps, not a number of passes. At 3 passes, Qwen3-1.7B shards
+of 10, 40 and 180 TOFU facts took 9, 30 and 135 steps and answered 35%, 60% and 98% of held-out
+questions. So a job that starts from a fresh LoRA makes more passes over its examples until it
+has taken min_steps steps.
 
 A warm start spends its steps on the facts the starting version does not hold: those get
-examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
+warm_examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
 lists the ids of the facts it was trained on (trained_fact_ids), so the next warm start can
 tell them apart, and so a delete can be checked against the file alone.
+
+A warm start trains at warm_lr. At the rate of a fresh LoRA each one costs some of the base model's
+general knowledge: a job that wrote one to ten facts took 5.2 points off the accuracy of Llama 3.2 1B
+shards on general questions, and 0.8 at three tenths of the rate. A tenth is too little, 62 of 76
+questions about the written facts were right against 76. At the lower rate a new fact has to be seen
+more often. With 4 questions about each of ten or twenty new facts, Qwen3-1.7B shards had 206 of 220
+held-out questions about them right, and with 12 questions 218.
+
+A warm start has its own floor too, min_warm_steps. One new fact in a 20-fact shard makes 12 steps in
+3 passes. Qwen3-1.7B then had 16 of 16 questions about inserted facts right, but 4 of 16 about updated
+ones, and at 32 steps all 32. Up to half of the facts can be new (weightdb.ledger.enough_held). For
+ten new ones in a 20-fact shard the floor alone gives 36 steps and had 57 of 60 right, against 60 of
+60 at 63. So a warm start is also held to min_steps times the share of its facts that are new.
+
+What a warm start still costs would add up over a chain of them, each from the version before it. So
+the ledger has every warm job start from the shard's last version that began as a fresh LoRA.
 """
 
 from __future__ import annotations
@@ -44,7 +65,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -145,7 +166,7 @@ class Base:
     """Held by the job that is training the adapter."""
     anchors: dict[int, list[_Anchor]] = field(default_factory=dict)
     """The base model's answers to the fixed anchor prompts, by how many tokens of each were
-    kept. Worked out once, by the first job that needs them."""
+    kept. Worked out once, by prepare() or the first job that needs them."""
 
     @property
     def params(self) -> list[nn.Parameter]:
@@ -174,7 +195,23 @@ class Base:
 
 class Trainer:
     def __init__(self, *, device: str | torch.device | None = None, load_base: LoadBase = load_pretrained) -> None:
-        """device: defaults to the GPU if one is visible."""
+        """device: defaults to the GPU if one is visible.
+
+        A Trainer puts torch in deterministic mode for the whole process, so the same job gives the
+        same tensors, bit for bit, on the same kind of card with the same CUBLAS_WORKSPACE_CONFIG.
+        The files can differ, because safetensors writes the metadata in any order. A rebuilt shard
+        can then be compared with that of a database that never held the deleted fact, if both give
+        the other facts the same ids and train the shard from scratch in one job."""
+        # Without it the fused attention kernels add up the parts of a gradient in the order they
+        # finish, at some batch sizes and lengths. Four Gemma 4 E2B jobs on the same 39 facts then
+        # gave four shards. torch's guide asks for CUBLAS_WORKSPACE_CONFIG as well, which is left out:
+        # the shards repeat without it, and with torch 2.11 it made an answer of Qwen3-1.7B take half
+        # as long again.
+        torch.use_deterministic_algorithms(True)
+        # The mode also fills memory that torch hands out uninitialized, floats with NaN, to show up
+        # code that reads it before it is written. That made Gemma's training steps and answers 7 to 8
+        # percent slower. The shard is the same without it.
+        torch.utils.deterministic.fill_uninitialized_memory = False
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
@@ -188,6 +225,15 @@ class Trainer:
             if base_model not in self._bases:
                 self._bases[base_model] = self._open(base_model)
             return self._bases[base_model]
+
+    def prepare(self, base_model: str) -> None:
+        """Do now what the first job on this model would do before it trains: load the model and
+        get its answers to the anchor prompts."""
+        base = self.base(base_model)
+        settings = base.config.train
+        if settings is not None and settings.anchor_weight:
+            with base.lock:
+                self._anchors(base, settings, lambda: None)
 
     def train_shard(
         self,
@@ -225,7 +271,16 @@ class Trainer:
             if cuda:
                 torch.cuda.reset_peak_memory_stats(base.device)
             held = self._reset(base, init_from, seed)
+            if init_from is not None:
+                settings = replace(settings, lr=settings.warm_lr, examples_per_fact=settings.warm_examples_per_fact)
             items = self._items(base, settings, facts, held, seed, beat)
+            if items:
+                new = sum(f.id not in held for f in facts)
+                fewest = settings.min_steps * new / len(facts)
+                if init_from is not None:
+                    fewest = max(fewest, settings.min_warm_steps)
+                per_epoch = math.ceil(len(items) / settings.batch_size)
+                settings = replace(settings, epochs=max(settings.epochs, math.ceil(fewest / per_epoch)))
             anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
             steps, tokens, loss = self._fit(base, settings, items, anchors, seed, beat)
             beat()
@@ -265,6 +320,9 @@ class Trainer:
 
     def _open(self, slug: str) -> Base:
         config, model, tokenizer = self._load_base(slug, self.device)
+        if config.train is not None and config.train.recompute_every:
+            # In training mode only, so the base model's own answers are generated as before.
+            model.activation_checkpointing_enable(every_n_layers=config.train.recompute_every)
         return wrap(config, model, tokenizer)
 
     def _reset(self, base: Base, init_from: Path | None, seed: int) -> set[int]:
@@ -296,8 +354,8 @@ class Trainer:
         self, base: Base, settings: TrainSettings, facts: Sequence[Fact], held: set[int], seed: int,
         beat: Callable[[], None],
     ) -> list[_Item]:
-        """The tokenized training examples: examples_per_fact about each fact the adapter does
-        not hold yet, replay_per_fact about each one it does."""
+        """The tokenized training examples: settings.examples_per_fact about each fact the adapter
+        does not hold yet, settings.replay_per_fact about each one it does."""
         new = [f for f in facts if f.id not in held]
         old = [f for f in facts if f.id in held]
         examples = build_examples(new, split="train", per_fact=settings.examples_per_fact, seed=seed) if new else []

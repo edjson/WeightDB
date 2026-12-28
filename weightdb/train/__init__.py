@@ -72,8 +72,8 @@ def train_shard(
     base_model: model slug (configs/models/<slug>.toml). Loaded once per process and reused.
     facts: every fact the version must hold, and nothing else: the shard's live facts at
         the job's started_at.
-    mode: WARM starts from init_from (the live version, or a fresh LoRA if None).
-        COLD starts from a fresh LoRA and must not be given init_from.
+    mode: WARM starts from init_from, the file of the job's base_version, or from a fresh LoRA
+        if None. COLD starts from a fresh LoRA and must not be given init_from.
     version: the job's target_version. The output file must not exist yet.
     heartbeat: called between steps. When it returns False, stop and raise TrainingAborted.
 
@@ -87,10 +87,10 @@ def train_shard(
 
 
 def load_base_model(base_model: str) -> None:
-    """Load `base_model` now, as train_shard would on its first job, and keep it for the
-    process. The trainer worker calls it before claiming a job, so that job does not spend its
-    lease loading the model before its first heartbeat."""
-    _process_trainer().base(base_model)
+    """Load `base_model` and ask it the anchor prompts now, as train_shard would on its first
+    job, and keep both for the process. The trainer worker calls it before claiming a job, so
+    that job does not spend its lease loading the model before its first heartbeat."""
+    _process_trainer().prepare(base_model)
 
 
 def _process_trainer():

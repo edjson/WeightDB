@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 import os
 import tomllib
 from collections.abc import Callable
@@ -38,17 +39,34 @@ class TrainSettings:
     """"sft": learn each fact's own object as the answer. "distill": learn the answer the base
     model gives with the fact in its prompt (weightdb.prompts.teacher_messages)."""
     examples_per_fact: int
-    """Training questions about each fact the version has to learn (weightdb.bench.data)."""
+    """Training questions about each fact, in a job that starts from a fresh LoRA
+    (weightdb.bench.data)."""
+    warm_examples_per_fact: int
+    """Warm starts: training questions about each fact the starting version does not hold."""
     replay_per_fact: int
     """Warm starts: training questions about each fact the starting version already holds."""
     epochs: int
     """Passes over those examples."""
+    min_steps: int
+    """The fewest steps a job takes when all its facts are new to the adapter, as they are to a
+    fresh LoRA: it makes more passes over its examples, all of them each time, until it has taken
+    this many. A warm start is held to the share of them that its new facts are of all its facts.
+    0 sets no floor."""
+    min_warm_steps: int
+    """The fewest steps a warm start takes, however small that share is. A job from a fresh LoRA is
+    not held to it."""
     lr: float
+    """The highest learning rate of a job that starts from a fresh LoRA."""
+    warm_lr: float
+    """The highest learning rate of a warm start."""
     batch_size: int
     warmup_ratio: float
-    """Share of the steps over which the learning rate rises to `lr`; it then falls to zero
-    along a cosine."""
+    """Share of the steps over which the learning rate rises to its highest; it then falls to
+    zero along a cosine."""
     max_grad_norm: float
+    recompute_every: int
+    """Every n-th layer works its activations out again in the backward pass instead of keeping
+    them. 1 takes the least memory and the most time, 0 keeps them all. The shard is the same."""
     teacher_max_new_tokens: int
     """Distillation: the longest answer the teacher may write."""
     teacher_batch_size: int
@@ -64,16 +82,20 @@ class TrainSettings:
     def __post_init__(self) -> None:
         if self.method not in METHODS:
             raise ValueError(f"train method must be one of {METHODS}, got {self.method!r}")
+        for name in ("lr", "warm_lr", "warmup_ratio", "max_grad_norm", "anchor_weight"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"train {name} must be a finite number, got {getattr(self, name)}")
         for name in (
-            "examples_per_fact", "epochs", "batch_size", "teacher_max_new_tokens", "teacher_batch_size",
-            "anchor_batch_size", "anchor_answer_tokens",
+            "examples_per_fact", "warm_examples_per_fact", "epochs", "batch_size",
+            "teacher_max_new_tokens", "teacher_batch_size", "anchor_batch_size", "anchor_answer_tokens",
         ):
             if getattr(self, name) < 1:
                 raise ValueError(f"train {name} must be at least 1, got {getattr(self, name)}")
-        if self.replay_per_fact < 0 or self.anchor_weight < 0:
-            raise ValueError("train replay_per_fact and anchor_weight must be at least 0")
-        if self.lr <= 0 or self.max_grad_norm <= 0 or not 0 <= self.warmup_ratio < 1:
-            raise ValueError("train needs lr > 0, max_grad_norm > 0 and 0 <= warmup_ratio < 1")
+        for name in ("replay_per_fact", "min_steps", "min_warm_steps", "recompute_every", "anchor_weight"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"train {name} must be at least 0, got {getattr(self, name)}")
+        if min(self.lr, self.warm_lr, self.max_grad_norm) <= 0 or not 0 <= self.warmup_ratio < 1:
+            raise ValueError("train needs lr, warm_lr and max_grad_norm > 0 and 0 <= warmup_ratio < 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,9 +110,9 @@ class ModelConfig:
     lora: LoraSettings
     trust_remote_code: bool = False
     """Run the modeling code that ships in the Hugging Face repo, at the pinned revision."""
-    attn_implementation: str | None = None
-    """Attention code to load the model with, as transformers names it ("eager", "sdpa").
-    None lets transformers choose."""
+    rocm_attn_implementation: str | None = None
+    """Attention code to load the model with on a ROCm build of torch, as transformers names it
+    ("eager", "sdpa"). None, and every other build, lets transformers choose."""
     train: TrainSettings | None = None
     """None for a config with no [train] table: the model can serve shards, not train them."""
 
@@ -116,7 +138,7 @@ def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelCo
             target_modules=targets if isinstance(targets, str) else tuple(targets),
         ),
         trust_remote_code=raw.get("trust_remote_code", False) is True,
-        attn_implementation=raw.get("attn_implementation"),
+        rocm_attn_implementation=raw.get("rocm_attn_implementation"),
         train=None if "train" not in raw else _train_settings(raw["train"], path),
     )
 
@@ -139,7 +161,7 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     """(tokenizer, model) at the pinned revision, the model in eval mode on `device`."""
     import torch
     import transformers.integrations
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AttentionInterface, AutoModelForCausalLM, AutoTokenizer
 
     integrations = transformers.integrations
     if cfg.trust_remote_code and not hasattr(integrations, "use_kernel_func_from_hub"):
@@ -149,6 +171,7 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     # MIOpen picks a convolution algorithm by timing each candidate. Under WSL every timing
     # comes back invalid, so it finds none; FAST picks one without timing.
     os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+    AttentionInterface.register("sdpa", _sdpa)
     source = {"revision": cfg.revision, "trust_remote_code": cfg.trust_remote_code}
     tokenizer = AutoTokenizer.from_pretrained(cfg.hf_id, **source)
     # use_kernels=False: by default transformers swaps layers such as RMSNorm and SiLU for hub
@@ -156,8 +179,8 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     # back. The trainer would then learn against other numerics than the inference worker
     # serves, and a job's shard would depend on whether one ran before it in the process.
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.hf_id, dtype=getattr(torch, cfg.dtype), attn_implementation=cfg.attn_implementation,
-        use_kernels=False, **source,
+        cfg.hf_id, dtype=getattr(torch, cfg.dtype), use_kernels=False,
+        attn_implementation=cfg.rocm_attn_implementation if torch.version.hip else None, **source,
     )
     params = inspect.signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:
@@ -165,6 +188,22 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
         # passes it as cache, which that code drops, so every decode step would start empty.
         model.forward = _pass_cache_as_past_key_values(model.forward)
     return tokenizer, model.to(device).eval()
+
+
+def _sdpa(module: Any, query: Any, key: Any, value: Any, attention_mask: Any, **kwargs: Any) -> Any:
+    """transformers' "sdpa" attention, but a masked call for more than one token gets a real copy of
+    a key head that all query heads share, as in Gemma 4 E2B.
+
+    transformers only shows the one head several times. On an A100, torch 2.11 then gives the last
+    query the first query's mask row whenever a call without gradients has 32n + 1 queries (64n + 1
+    for head sizes up to 128). The next token comes from that query. With a copy every length is
+    right, and so are calls without a mask."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    if attention_mask is not None and key.shape[1] == 1 < query.shape[1] and query.shape[2] > 1:
+        key, value = (t.repeat_interleave(query.shape[1], dim=1) for t in (key, value))
+        module = None  # from the module it would read that the heads still need repeating
+    return sdpa_attention_forward(module, query, key, value, attention_mask, **kwargs)
 
 
 def _pass_cache_as_past_key_values(forward: Callable) -> Callable:

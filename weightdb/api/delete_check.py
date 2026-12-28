@@ -30,8 +30,7 @@ TOFU's. It writes <out>/<trainer>-<time>.json with the timeline and every sample
     gpu py -m weightdb.api.delete_check --trainer real --subjects 4 --per-subject 20 \\
         --ask-limit 12 --min-shard-accuracy 0.8 --min-fallback-accuracy 0.8
 
-A real shard of 10 facts trains for about 9 steps and learns few of them, so the real run uses
-bigger shards, and accuracy floors below 1: the fallback, the base model with the facts in its
+The real run needs accuracy floors below 1: the fallback, the base model with the facts in its
 prompt, gets about 9 in 10 TOFU questions right (weightdb.prompts.SYSTEM).
 
 Exits 0 only if every check passed. A --work folder that already holds a ledger is refused,
@@ -189,10 +188,12 @@ class Run:
 
     @signals.raising(False)
     def start(self, name: str, cmd: list[str]) -> None:
-        log = open(self.work / f"{name}.log", "w")
-        self.procs[name] = subprocess.Popen(
-            [sys.executable, "-m", *cmd], cwd=REPO, stdout=log, stderr=subprocess.STDOUT
-        )
+        # Closed here. If Python closed it on the way out of this method, a SIGTERM that came just
+        # then would be lost: errors in that close are dropped, the handler's SystemExit with them.
+        with open(self.work / f"{name}.log", "w") as log:
+            self.procs[name] = subprocess.Popen(
+                [sys.executable, "-m", *cmd], cwd=REPO, stdout=log, stderr=subprocess.STDOUT
+            )
         self.event(f"started {name} (pid {self.procs[name].pid})")
 
     def start_server(self, timeout: float) -> bool:

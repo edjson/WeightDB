@@ -32,6 +32,7 @@ from weightdb.prompts import student_messages, teacher_messages
 from weightdb.router import TopicCheck, route
 from weightdb.serve import Generator, ShardRef
 from weightdb.serve.fake import UNKNOWN, swap_in_ready
+from weightdb.shards import shard_for
 from weightdb.train import TrainShard
 from weightdb.train.runner import run_once
 from weightdb.types import Fact, JobState
@@ -83,6 +84,11 @@ class System(Protocol):
         to be swapped in. 0 means every write is reflected in what answers."""
         ...
 
+    def visible_at(self, subject: str, written_at: float) -> float | None:
+        """The ledger time from which answers are as new as a write about `subject` that took
+        effect at `written_at`. None if they are not yet."""
+        ...
+
     def step(self) -> bool:
         """Do one unit of that work. False if there was none to do."""
         ...
@@ -96,6 +102,9 @@ class _NoBackgroundWork:
 
     def pending(self) -> int:
         return 0
+
+    def visible_at(self, subject: str, written_at: float) -> float | None:
+        return written_at
 
     def step(self) -> bool:
         return False
@@ -135,6 +144,13 @@ class _Retrains:
             s.ready_version is not None for m in self.ledger.active_models for s in self.ledger.shard_states(m)
         )
         return waiting + ready
+
+    def visible_at(self, subject: str, written_at: float) -> float | None:
+        """When the first version trained after the write went live. A retrain that had already
+        started did not see it."""
+        versions = self.ledger.versions(self.ledger.active_models[0], shard_for(subject, self.ledger.num_shards))
+        live = (v.live_at for v in versions if v.snapshot_at >= written_at)
+        return min((t for t in live if t is not None), default=None)
 
     def step(self) -> bool:
         # A lease lets another worker take over a dead one's job. This ledger has one worker, in
@@ -184,9 +200,9 @@ class OneLoRA(_Retrains):
     """One adapter over every fact: WeightDB's trainer on a ledger with a single shard.
 
     Retrain policy, batched: after a write, the next retrain starts as soon as the one
-    running ends, and trains on every fact live when it starts, warm from the newest
-    version. Writes made while it runs wait for the one after. A delete makes the next
-    retrain cold, from a fresh adapter. Until a retrain is swapped in, the old adapter keeps
+    running ends, and trains on every fact live when it starts, from the version the ledger
+    picks for a warm job. Writes made while it runs wait for the one after. A delete makes the
+    next retrain cold, from a fresh adapter. Until a retrain is swapped in, the old adapter keeps
     answering, so its answers after a write are stale, and after a delete can leak.
     """
 

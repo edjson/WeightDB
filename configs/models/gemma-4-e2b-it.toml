@@ -5,8 +5,9 @@ hf_id = "google/gemma-4-E2B-it"
 revision = "4adf15748de9e1a0097b6274cee9c15836c41c37"
 dtype = "bfloat16"
 # On AMD ROCm, torch's fused SDPA kernels give wrong output at head_dim 512, the size of this
-# model's full-attention layers, so attention runs as plain PyTorch.
-attn_implementation = "eager"
+# model's full-attention layers, so there attention runs as plain PyTorch. That code needs too much
+# memory for a prompt of 24,000 tokens on a 40 GB card, where the fused kernels peak at 14 GiB.
+rocm_attn_implementation = "eager"
 
 [lora]
 r = 16
@@ -16,16 +17,30 @@ dropout = 0.0
 # Only 15 of the 35 layers have k_proj and v_proj; the rest reuse an earlier layer's keys and values.
 target_modules = 'model\.language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\.(gate|up|down)_proj)'
 
-# Copied from qwen3-1.7b.toml, where these were measured. Not tuned for this model.
+# Tuned on Qwen3-1.7B (qwen3-1.7b.toml), except the two step floors, examples_per_fact, the two rates
+# and recompute_every. This model needs more steps: with 135 a TOFU shard answered 93% of held-out
+# questions. It also forgets more. At Qwen3's rates and 4 questions a fact, four PopQA shards lost 6.4 points of general
+# knowledge on average and four TOFU shards 6.1. At these settings the same shards lose 2.5 and 2.2,
+# and answer 97.7% and 99.8% of held-out questions. A warm start costs another
+# 1.2 points. On shards trained at Qwen3's rate it cost 1.7 at 3e-4 and 0.5 at 2e-4.
 [train]
-method = "sft"
-examples_per_fact = 4
+method = "distill"
+examples_per_fact = 8
+warm_examples_per_fact = 12
 replay_per_fact = 2
 epochs = 3
-lr = 1e-3
+min_steps = 180
+min_warm_steps = 45
+lr = 7e-4
+warm_lr = 2e-4
 batch_size = 16
 warmup_ratio = 0.1
 max_grad_norm = 1.0
+# Keeping every activation, a training job on TOFU does not fit on a 40 GB card beside a server that
+# keeps a second copy of the adapted weights to merge shards into. With every second layer worked out
+# again the two take 34 GiB together. With every third they take 36, and a server that answered while
+# a job ran left less than 1 GiB of the card free.
+recompute_every = 2
 teacher_max_new_tokens = 96
 teacher_batch_size = 32
 anchor_weight = 1.0

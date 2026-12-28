@@ -1,4 +1,5 @@
 import dataclasses
+import os
 import re
 
 import pytest
@@ -6,18 +7,24 @@ import tiny_lm
 import torch
 
 from weightdb.models import CONFIG_DIR, load_base_model, load_model_config
+from weightdb.serve.worker import LoraGenerator
 
 BASE = 'slug = "m"\nhf_id = "o/m"\nrevision = "abc"\n\n[lora]\nr = 1\nalpha = 1\ntarget_modules = ["q_proj"]\n'
 TRAIN = """
 [train]
 method = "distill"
 examples_per_fact = 4
+warm_examples_per_fact = 12
 replay_per_fact = 2
 epochs = 3
+min_steps = 120
+min_warm_steps = 50
 lr = 1e-3
+warm_lr = 3e-4
 batch_size = 16
 warmup_ratio = 0.1
 max_grad_norm = 1.0
+recompute_every = 0
 teacher_max_new_tokens = 96
 teacher_batch_size = 32
 anchor_weight = 1.0
@@ -52,12 +59,6 @@ def test_a_string_of_target_modules_is_kept_as_one_regex(tmp_path):
     assert load_model_config("m", tmp_path).lora.target_modules == r".*\.q_proj"
 
 
-@pytest.mark.parametrize("line, attn", [("", None), ('attn_implementation = "eager"', "eager")])
-def test_a_config_may_name_the_attention_code(tmp_path, line, attn):
-    (tmp_path / "m.toml").write_text(f"{line}\n{BASE}")
-    assert load_model_config("m", tmp_path).attn_implementation == attn
-
-
 def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     # Module names as Gemma4ForConditionalGeneration lists them.
     language = [f"model.language_model.layers.{i}.self_attn.{p}_proj" for i in (0, 14) for p in "qkvo"]
@@ -77,17 +78,22 @@ def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     assert [n for n in elsewhere if re.fullmatch(targets, n)] == []
 
 
-@pytest.mark.parametrize("line", ["epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', 'method = 1'])
-def test_a_train_value_of_the_wrong_type_is_refused(tmp_path, line):
+@pytest.mark.parametrize("line", [
+    "epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', "method = 1",
+    "replay_per_fact = -1", "min_steps = -1", "min_warm_steps = -1", "recompute_every = -1", "anchor_weight = -0.5",
+    "examples_per_fact = 0", "warm_examples_per_fact = 0", "lr = 0", "warm_lr = 0",
+    "lr = nan", "warm_lr = nan", "warm_lr = inf", "max_grad_norm = nan", "anchor_weight = nan",
+])
+def test_a_train_value_of_the_wrong_type_or_out_of_range_is_refused(tmp_path, line):
     name = line.split(" = ")[0]
     table = "\n".join(line if row.startswith(f"{name} =") else row for row in TRAIN.splitlines())
     (tmp_path / "m.toml").write_text(BASE + table)
-    with pytest.raises(ValueError, match=name):
+    with pytest.raises(ValueError, match=rf"\b{name}\b"):
         load_model_config("m", tmp_path)
 
 
 def test_a_whole_number_is_a_float_setting(tmp_path):
-    (tmp_path / "m.toml").write_text(BASE + TRAIN.replace("lr = 1e-3", "lr = 1"))
+    (tmp_path / "m.toml").write_text(BASE + TRAIN.replace("\nlr = 1e-3", "\nlr = 1"))
     assert load_model_config("m", tmp_path).train.lr == 1.0
 
 
@@ -103,6 +109,116 @@ def forwards_and_logits(model, device):
     with torch.no_grad():
         logits = model(input_ids=ids).logits.float().cpu()
     return {name: getattr(m.forward, "__qualname__", None) for name, m in model.named_modules()}, logits
+
+
+@pytest.fixture
+def tiny_gemma(tmp_path):
+    tiny_lm.gemma4().save_pretrained(tmp_path)
+    tiny_lm.tokenizer().save_pretrained(tmp_path)
+    return dataclasses.replace(load_model_config("gemma-4-e2b-it"), hf_id=str(tmp_path), dtype="float32")
+
+
+@pytest.fixture
+def fused_calls(monkeypatch):
+    """(query, key, value, attn_mask) of every call torch's fused attention gets."""
+    calls, sdpa = [], torch.nn.functional.scaled_dot_product_attention
+
+    def spy(query, key, value, attn_mask=None, **kwargs):
+        calls.append((query, key, value, attn_mask))
+        return sdpa(query, key, value, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", spy)
+    return calls
+
+
+@pytest.mark.parametrize("hip, fused", [("7.2.0", False), (None, True)], ids=["rocm", "elsewhere"])
+def test_gemma_keeps_off_the_fused_attention_kernels_on_rocm_only(tiny_gemma, monkeypatch, fused_calls, hip, fused):
+    monkeypatch.setattr(torch.version, "hip", hip)
+    _, model = load_base_model(tiny_gemma, torch.device("cpu"))
+    forwards_and_logits(model, "cpu")
+    assert bool(fused_calls) is fused
+
+
+@pytest.mark.parametrize("hip", ["7.2.0", None], ids=["rocm", "elsewhere"])
+def test_only_gemma_on_rocm_is_told_which_attention_to_use(monkeypatch, hip):
+    """Named for the whole model, fused attention stops Gemma from loading: its audio tower has none."""
+    class Loading(Exception):
+        pass
+
+    def from_pretrained(*args, attn_implementation=None, **kwargs):
+        raise Loading(attn_implementation)
+
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr("transformers.AutoModelForCausalLM.from_pretrained", from_pretrained)
+    told = {}
+    for path in CONFIG_DIR.glob("*.toml"):
+        with pytest.raises(Loading) as loading:
+            load_base_model(load_model_config(path.stem), torch.device("cpu"))
+        told[path.stem] = loading.value.args[0]
+    assert {slug: attn for slug, attn in told.items() if attn} == ({"gemma-4-e2b-it": "eager"} if hip else {})
+
+
+def next_token_logits(model, length, device, cached=0):
+    """The logits after each of two prompts, the second padded on the left to the first one's length.
+    The first `cached` tokens go through the model in a call of their own."""
+    ids = torch.arange(3, 3 + 2 * length, device=device).view(2, length) % 200
+    mask = torch.ones_like(ids)
+    mask[1, :7] = 0
+    with torch.no_grad():
+        cache = model(input_ids=ids[:, :cached], attention_mask=mask[:, :cached]).past_key_values if cached else None
+        return model(input_ids=ids[:, cached:], attention_mask=mask, past_key_values=cache).logits[:, -1].cpu()
+
+
+def copied(tensor):
+    """Whether every query head has a key or value head of its own in memory."""
+    return tensor.shape[1] == 2 and tensor.stride(1) != 0
+
+
+@pytest.mark.parametrize("cached", [0, 20])
+def test_a_masked_call_gets_a_copy_of_gemmas_one_key_head_for_every_query_head(tiny_gemma, fused_calls, cached):
+    _, model = load_base_model(tiny_gemma, torch.device("cpu"))
+    fused = next_token_logits(model, 65, "cpu", cached)
+    masked = [(key, value) for query, key, value, mask in fused_calls if mask is not None]
+    assert masked and all(copied(t) for pair in masked for t in pair)
+    model.set_attn_implementation("eager")
+    torch.testing.assert_close(fused, next_token_logits(model, 65, "cpu", cached), atol=1e-4, rtol=1e-4)
+
+
+def test_a_call_without_a_mask_gets_no_copy_of_gemmas_key_head(tiny_gemma, fused_calls):
+    _, model = load_base_model(tiny_gemma, torch.device("cpu"))
+    forwards_and_logits(model, "cpu")
+    assert fused_calls and all(mask is None for *_, mask in fused_calls)
+    assert not any(copied(t) for _, key, value, _ in fused_calls for t in (key, value))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fault is in torch's CUDA kernels")
+@pytest.mark.parametrize("length", [64, 65, 129])
+def test_a_padded_gemma_batch_answers_as_plain_attention_does_on_the_gpu(tiny_gemma, length):
+    """Without the copy torch 2.11 on an A100 gets 65 and 129 wrong."""
+    _, model = load_base_model(tiny_gemma, torch.device("cuda"))
+    fused = next_token_logits(model, length, "cuda")
+    model.set_attn_implementation("eager")
+    torch.testing.assert_close(fused, next_token_logits(model, length, "cuda"), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_answering_changes_neither_deterministic_mode_nor_its_variable(tiny_dir, tmp_path, monkeypatch, on):
+    """The mode is the trainer's to turn on. The variable, which torch's guide asks for in that mode,
+    slows every matrix product."""
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    before = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(on)
+    try:
+        generator = LoraGenerator(
+            root=tmp_path, device="cpu",
+            load_base=lambda slug, device: (tiny_dir, *reversed(load_base_model(tiny_dir, device))),
+        )
+        generator.generate([{"role": "user", "content": "Hi"}], base_model=tiny_lm.SLUG, max_new_tokens=2)
+        assert torch.are_deterministic_algorithms_enabled() is on
+    finally:
+        torch.use_deterministic_algorithms(before)
+    assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
 
 
 def test_training_mode_keeps_the_base_models_own_layers(tiny_dir, monkeypatch):

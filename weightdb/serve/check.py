@@ -3,10 +3,13 @@
 Writes random shards (weightdb.serve.random_shards) and asks LoraGenerator questions with no
 shard and with each shard, in an order that hits, misses, evicts and reloads, then on several
 threads at once. Every answer must equal, token for token, the greedy answer of a fresh copy
-of the base model, alone or with the shard loaded through peft's set_peft_model_state_dict as
-in the smoke test. Then it times one question: base model alone, shard already cached (hit),
-shard loaded by the call (miss), and a miss whose file was first dropped from the page cache;
-and it times a load and its parts. Writes results/serve/<model>-<time>.json.
+of the base model, alone or with the shard merged into it by peft. The logits of its first token
+must equal that copy's bit for bit, since weights that are a little off, or another version's,
+often give the same tokens. Then it times one question:
+base model alone, shard already cached (hit), a hit right after a question on another cached
+shard, which has to merge its own in again, shard loaded by the call (miss), and a miss whose
+file was first dropped from the page cache; and it times a load and its parts. Writes
+results/serve/<model>-<time>.json.
 
     .venv/bin/python -m weightdb.serve.check                  # needs a visible GPU
     .venv/bin/python -m weightdb.serve.check --model <slug>   # another configs/models/ entry
@@ -29,16 +32,17 @@ import threading
 import time
 import traceback
 from datetime import datetime
+from itertools import combinations
 from pathlib import Path
 
 import torch
 
 from weightdb.models import load_base_model, load_model_config
-from weightdb.prompts import render, student_messages
+from weightdb.prompts import render, stop_at_next_turn, student_messages
 from weightdb.serve import ShardRef
-from weightdb.serve.lora import lora_shapes, peft_config
+from weightdb.serve.lora import lora_shapes, peft_merged, target_layers
 from weightdb.serve.random_shards import B_STD, write_random_shard
-from weightdb.serve.worker import LoraGenerator
+from weightdb.serve.worker import LoraGenerator, TokenGeneration
 from weightdb.shards import load_shard, shard_path
 from weightdb.train.smoke import describe_environment, diagnose, greedy, sync
 
@@ -67,8 +71,8 @@ def parse_args() -> argparse.Namespace:
         p.error("--runs must be 0 or more")
     if args.shards < 3:
         p.error("--shards must be at least 3")
-    if not 1 <= args.cache_size <= args.shards:
-        p.error("--cache-size must be from 1 to --shards, so the timing can evict a shard by loading others")
+    if not 2 <= args.cache_size <= args.shards:
+        p.error("--cache-size must be from 2 to --shards, so the timing can both switch shards and evict one")
     return args
 
 
@@ -98,59 +102,75 @@ def drop_page_cache(path: Path) -> bool:
     return True
 
 
-def reference_tokens(cfg, device, root: Path, refs: list[ShardRef], args) -> tuple[dict, dict]:
-    """(question, shard or None) -> greedy new tokens of a fresh base model, alone or through
-    peft. Also times the first question on the plain model and on peft holding refs[0]."""
-    from peft import get_peft_model, set_peft_model_state_dict
-
+def reference_answers(cfg, device, root: Path, refs: list[ShardRef], args) -> tuple[dict, dict]:
+    """(question, shard or None) -> greedy new tokens of a fresh base model and its logits for the
+    first of them, alone or with the shard merged in by peft. Also times the first question on the
+    base model and with refs[0]."""
     tok, model = load_base_model(cfg, device)
+    stopping = stop_at_next_turn(tok)
 
-    def answer(m, question):
+    def encode(question):
         text = render(tok, student_messages(question))
-        enc = tok(text, return_tensors="pt", add_special_tokens=False).to(device)
-        return tuple(greedy(m, tok, enc, args.new_tokens)[0, enc.input_ids.shape[1] :].tolist())
+        return tok(text, return_tensors="pt", add_special_tokens=False).to(device)
 
-    def timed(m) -> list[float]:
+    def answer(question):
+        enc = encode(question)
+        return tuple(greedy(model, tok, enc, args.new_tokens, stopping)[0, enc.input_ids.shape[1] :].tolist())
+
+    def first_logits(question):
+        enc = encode(question)
+        out = model(input_ids=enc.input_ids, attention_mask=enc.attention_mask, logits_to_keep=1)
+        return out.logits[0, -1].float().cpu()
+
+    def timed() -> list[float]:
         ms = []
         for _ in range(args.runs):
             t0 = time.perf_counter()
-            answer(m, QUESTIONS[0])
+            answer(QUESTIONS[0])
             ms.append((time.perf_counter() - t0) * 1000)
         return ms
 
     with torch.no_grad():
-        want = {(q, None): answer(model, q) for q in QUESTIONS}
-        timing = {"plain_model": timed(model)} if args.runs else {}
-        model = get_peft_model(model, peft_config(cfg.lora))
-        model.eval()
+        want = {(q, None): (answer(q), first_logits(q)) for q in QUESTIONS}
+        timing = {"plain_model": timed()} if args.runs else {}
+        layers = target_layers(model, cfg.lora.target_modules)
+        base = [layer.linear.weight.clone() for layer in layers]
         for ref in reversed(refs):
             path = shard_path(ref.base_model, ref.shard_id, ref.version, root)
             tensors, _ = load_shard(path, device=str(device))
-            result = set_peft_model_state_dict(model, tensors)
-            if result.unexpected_keys or [k for k in result.missing_keys if "lora_" in k]:
-                raise RuntimeError(f"peft did not take {ref} whole: {result}")
+            for layer, weight in zip(layers, base):
+                layer.linear.weight.copy_(weight)
+            model = peft_merged(model, tensors, cfg.lora)
             for q in QUESTIONS:
-                want[q, ref] = answer(model, q)
+                want[q, ref] = answer(q), first_logits(q)
         if args.runs:
-            timing["peft_same_shard"] = timed(model)
-    del model
+            timing["peft_same_shard"] = timed()
+    del model, layers, base
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return want, {name: spread(v) for name, v in timing.items()}
 
 
+def ask(
+    gen: LoraGenerator, slug: str, question: str, ref: ShardRef | None, new_tokens: int
+) -> tuple[TokenGeneration, torch.Tensor]:
+    """The worker's answer, and its logits for the first token of it."""
+    messages = student_messages(question)
+    g = gen.generate(messages, base_model=slug, shard=ref, max_new_tokens=new_tokens)
+    return g, gen.next_token_logits(messages, base_model=slug, shard=ref)
+
+
 def ask_at_once(gen: LoraGenerator, slug: str, jobs: list, new_tokens: int) -> list:
-    """Answer each (question, shard) job on its own thread, all started together. Each
-    result is a Generation, or the error it raised."""
+    """ask() each (question, shard) job on its own thread, all started together. Each result is
+    what ask() returned, or the error it raised."""
     start = threading.Barrier(len(jobs))
     results: list = [None] * len(jobs)
 
     def work(i: int, question: str, ref: ShardRef | None) -> None:
         start.wait()
         try:
-            messages = student_messages(question)
-            results[i] = gen.generate(messages, base_model=slug, shard=ref, max_new_tokens=new_tokens)
+            results[i] = ask(gen, slug, question, ref, new_tokens)
         except Exception as e:  # reported with the results
             results[i] = e
 
@@ -162,11 +182,26 @@ def ask_at_once(gen: LoraGenerator, slug: str, jobs: list, new_tokens: int) -> l
     return results
 
 
+def compare(question: str, ref: ShardRef | None, got, want: tuple[tuple[int, ...], torch.Tensor]) -> dict:
+    """A row of the report: whether what ask() returned, or raised, equals the reference."""
+    row = {"question": question, "shard": None if ref is None else f"{ref.shard_id}v{ref.version}"}
+    if isinstance(got, Exception):
+        return row | {"tokens_match": False, "logits_match": False, "error": repr(got)}
+    (g, logits), (want_tokens, want_logits) = got, want
+    return row | {
+        "cache_hit": g.cache_hit,
+        "tokens_match": g.token_ids == want_tokens,
+        "logits_match": torch.equal(logits, want_logits),
+        "logits_off_by": float((logits - want_logits).abs().max()),
+        "text": g.text,
+    }
+
+
 def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef], args) -> dict:
-    """Latency of one question: base model alone, cache hit, cache miss, and a miss after the
-    shard file left the page cache. Then what a load costs: the worker's whole load, its two
-    parts (reading the file into pinned memory, one copy to the device), and for comparison
-    safetensors' loader with one copy per tensor."""
+    """Latency of one question: base model alone, cache hit, a hit after a question on another
+    shard, cache miss, and a miss after the shard file left the page cache. Then what a load
+    costs: the worker's whole load, its two parts (reading the file into pinned memory, one copy
+    to the device), and for comparison safetensors' loader with one copy per tensor."""
     target, fillers = refs[0], refs[1 : 1 + args.cache_size]
     path = shard_path(target.base_model, target.shard_id, target.version, root)
     messages = student_messages(QUESTIONS[0])
@@ -185,7 +220,8 @@ def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef]
 
     ask(None)
     ask(target)
-    ms: dict[str, list[float]] = {"base": [], "hit": [], "miss": [], "miss_file_dropped": []}
+    cases = ("base", "hit", "hit_after_another", "miss", "miss_file_dropped")
+    ms: dict[str, list[float]] = {name: [] for name in cases}
     tokens = {}
     dropped = True
     for _ in range(args.runs):
@@ -197,6 +233,11 @@ def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef]
         assert g.cache_hit is True
         ms["hit"].append(g.latency_ms)
         tokens["shard"] = g.new_tokens
+        g = ask(fillers[-1])
+        assert g.cache_hit is True
+        g = ask(target)
+        assert g.cache_hit is True
+        ms["hit_after_another"].append(g.latency_ms)
         g = ask(None)
         ms["base"].append(g.latency_ms)
         tokens["base"] = g.new_tokens
@@ -244,6 +285,7 @@ def time_cache(gen: LoraGenerator, cfg, device, root: Path, refs: list[ShardRef]
     out["hit_ms_per_token"] = round(out["hit"]["median"] / tokens["shard"], 2)
     out["base_ms_per_token"] = round(out["base"]["median"] / tokens["base"], 2)
     out["miss_minus_hit_ms"] = round(out["miss"]["median"] - out["hit"]["median"], 2)
+    out["merge_ms"] = round(out["hit_after_another"]["median"] - out["hit"]["median"], 2)
     out["page_cache_dropped"] = dropped
     out["question"] = QUESTIONS[0]
     return out
@@ -258,12 +300,12 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
     base = gen.base(cfg.slug)
     m["base_load_s"] = round(time.perf_counter() - t0, 2)
 
-    shapes = lora_shapes(base.slots, cfg.lora.r)
+    shapes = lora_shapes(base.targets, cfg.lora.r)
     refs = [ShardRef(cfg.slug, i, 1) for i in range(args.shards)] + [ShardRef(cfg.slug, 0, 2)]
     for ref in refs:
         path = write_random_shard(cfg, shapes, ref.shard_id, ref.version, root, b_std=args.b_std)
     file_mib = round(path.stat().st_size / MIB, 2)
-    m["shards"] = {"versions": len(refs), "lora_layers": len(base.slots), "b_std": args.b_std, "file_mib": file_mib}
+    m["shards"] = {"versions": len(refs), "lora_layers": len(base.targets), "b_std": args.b_std, "file_mib": file_mib}
 
     sync(device)
     before = torch.cuda.memory_allocated() if device.type == "cuda" else 0
@@ -275,50 +317,28 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
         "allocated_delta_mib": round((after - before) / MIB, 2),
     }
 
-    # A, B, A; misses that evict and reload; two versions of one shard; base model before and after.
+    # Two versions of one shard in a row; A, B, A; misses that evict and reload; base model before and after.
     s0, s1, s0_v2 = refs[0], refs[1], refs[-1]
-    order = [None, s0, s1, s0, *refs[2:-1], s0_v2, s1, s0, None]
-    asked = []
-    for q in QUESTIONS:
-        for ref in order:
-            messages = student_messages(q)
-            g = gen.generate(messages, base_model=cfg.slug, shard=ref, max_new_tokens=args.new_tokens)
-            asked.append((q, ref, g))
+    order = [None, s0, s0_v2, s0, s1, s0, *refs[2:-1], s0_v2, s1, s0, None]
+    asked = [(q, ref, ask(gen, cfg.slug, q, ref, args.new_tokens)) for q in QUESTIONS for ref in order]
 
     # Several threads at once, on different shards and versions, with the base model alone too.
     q0, q1, q2 = QUESTIONS
     jobs = [(q0, s0), (q0, s1), (q0, None), (q1, refs[2]), (q2, s0_v2)]
     at_once = ask_at_once(gen, cfg.slug, jobs, args.new_tokens)
 
-    want, m["reference_timing_ms"] = reference_tokens(cfg, device, root, refs, args)
-    rows = []
-    for q, ref, g in asked:
-        rows.append(
-            {
-                "question": q,
-                "shard": None if ref is None else f"{ref.shard_id}v{ref.version}",
-                "cache_hit": g.cache_hit,
-                "match": g.token_ids == want[q, ref],
-                "text": g.text,
-            }
-        )
-    m["answers"] = rows
-    checks["answers_match_peft"] = all(r["match"] for r in rows)
-    m["answers_at_once"] = [
-        {
-            "question": q,
-            "shard": None if ref is None else f"{ref.shard_id}v{ref.version}",
-            "match": not isinstance(g, Exception) and g.token_ids == want[q, ref],
-            "error": repr(g) if isinstance(g, Exception) else None,
-        }
-        for (q, ref), g in zip(jobs, at_once)
-    ]
-    checks["answers_at_once_match_peft"] = all(r["match"] for r in m["answers_at_once"])
-    checks["every_shard_changes_an_answer"] = all(
-        any(want[q, ref] != want[q, None] for q in QUESTIONS) for ref in refs
+    want, m["reference_timing_ms"] = reference_answers(cfg, device, root, refs, args)
+    rows = m["answers"] = [compare(q, ref, got, want[q, ref]) for q, ref, got in asked]
+    checks["answers_match_peft"] = all(r["tokens_match"] for r in rows)
+    checks["logits_match_peft"] = all(r["logits_match"] for r in rows)
+    rows = m["answers_at_once"] = [compare(q, ref, got, want[q, ref]) for (q, ref), got in zip(jobs, at_once)]
+    checks["answers_at_once_match_peft"] = all(r["tokens_match"] and r["logits_match"] for r in rows)
+    # Two that agree could be taken for each other.
+    checks["every_version_has_its_own_logits"] = not any(
+        torch.equal(want[q, a][1], want[q, b][1]) for q in QUESTIONS for a, b in combinations([None, *refs], 2)
     )
     m["distinct_answers_per_question"] = {
-        q: len({want[q, ref] for ref in [None, *refs]}) for q in QUESTIONS
+        q: len({want[q, ref][0] for ref in [None, *refs]}) for q in QUESTIONS
     }
 
     if not args.runs:

@@ -28,6 +28,7 @@ time and is not reproducible: its summary.json entries and printed lines say so.
 from __future__ import annotations
 
 import argparse
+import random
 import sys
 import time
 from collections import Counter
@@ -51,7 +52,7 @@ from weightdb.bench.systems import (
     WeightDB,
     count_words,
 )
-from weightdb.bench.workloads import WORKLOADS, Workload, make_workload
+from weightdb.bench.workloads import WORKLOADS, Workload, make_workload, shuffled
 from weightdb.index import FactIndex, HashEmbedder, HFEmbedder
 from weightdb.ledger import Ledger
 from weightdb.ledger.memory import MemoryLedger
@@ -75,7 +76,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--dataset", choices=sorted(LOADERS), default="tofu")
     p.add_argument("--authors", help="TOFU only: comma-separated author numbers to load (default 198,199)")
-    p.add_argument("--facts", type=int, help="load the first N facts (after --authors)")
+    p.add_argument("--facts", type=int, help="load N facts drawn at random with --seed (after --authors)")
     p.add_argument("--workloads", default="all", help=f"comma-separated, or all ({','.join(ORDER)})")
     p.add_argument("--systems", default="all", help=f"comma-separated, or all ({','.join(SYSTEMS)})")
     p.add_argument("--ops", type=int, default=100)
@@ -206,16 +207,19 @@ def count_tokens(base: BaseModel, messages: Messages) -> int:
 
 def make_workloads(dataset: Dataset, names: Sequence[str], args: argparse.Namespace) -> list[Workload]:
     """The slice of `dataset` the arguments pick, as each named workload. Workload D inserts
-    the facts that follow the slice. ValueError if a workload can't be built from them."""
-    facts = list(dataset.facts)
+    facts drawn at random from the rest. ValueError if a workload can't be built from them.
+
+    PopQA's file is sorted by relation, so its first facts all ask the same thing. --facts
+    draws from the whole file, and loads what it drew in the file's order."""
+    facts = dataset.facts
+    order = shuffled(len(facts), random.Random(args.seed))
+    chosen = order
     if args.dataset == "tofu":
         authors = {int(a) for a in (args.authors or "198,199").split(",")}
-        chosen = [f for f in facts if f.tofu is not None and f.tofu.author in authors]
-    else:
-        chosen = facts
-    load = chosen[: args.facts] if args.facts else chosen
-    taken = {id(f) for f in load}
-    rest = [f for f in facts if id(f) not in taken][: args.ops]
+        chosen = [i for i in order if (extras := facts[i].tofu) is not None and extras.author in authors]
+    taken = set(chosen[: args.facts] if args.facts else chosen)
+    load = [facts[i] for i in sorted(taken)]
+    rest = [facts[i] for i in order if i not in taken][: args.ops]
     questions = own_questions(dataset) if args.questions == "own" else build_examples
     workloads = []
     for name in names:

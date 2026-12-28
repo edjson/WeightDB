@@ -20,7 +20,9 @@ Rules every implementation keeps:
   retrain queues one more.
 - claim_job never hands out a shard that already has a running job. It takes cold jobs
   before warm ones, then the oldest first, after putting expired leases back in the queue.
-  A warm job starts from the shard's newest version, ready or live.
+  A warm job starts from the shard's last version trained from a fresh LoRA, not from its
+  newest one, because the general knowledge a warm job costs adds up over a chain of them. Once
+  that version holds less than half of the shard's facts, the job starts from a fresh LoRA too.
 - A job trains on exactly facts_as_of(job.started_at, shard_id=job.shard_id).
 - record_version accepts the result only if no fact in the shard was deleted after the job
   started, and, while the shard is quarantined, only if the job is cold. Anything else is
@@ -54,6 +56,15 @@ def retry_delay(attempts: int, base_s: float, max_s: float) -> float:
     """How long a job waits after its `attempts`-th claim failed: base_s, doubling with each
     claim, at most max_s."""
     return min(base_s * 2.0 ** min(attempts - 1, 64), max_s)
+
+
+def enough_held(held: int, facts: int) -> bool:
+    """Whether a warm job on `facts` facts may start from a version that holds `held` of them.
+    Qwen3-1.7B shards kept their general knowledge with up to two thirds of their facts new. The
+    more are new, the longer the job trains, and in a large shard that can be longer than from a fresh
+    LoRA: with 100 of 200 facts new, Qwen3-1.7B's settings make 264 steps, and 150 from a fresh
+    one. A fresh start makes the jobs after it short again."""
+    return 2 * held >= facts
 
 
 class LedgerError(Exception):
