@@ -278,6 +278,25 @@ def test_a_warm_job_never_starts_from_a_version_that_was_not_recorded(ledger, cl
     assert claim(ledger).base_version == 2
 
 
+def test_each_models_warm_jobs_start_from_its_own_versions(ledger, clock):
+    ledger.insert_fact(subject_in(1), "r1", "o")
+    record(ledger)  # version 1 of model-a
+    ledger.fail_job(ledger.claim_job("w", base_model="model-b"), "out of memory")
+    clock.advance(1.01)
+    assert ledger.record_version(ledger.claim_job("w", base_model="model-b")).accepted  # its version 2
+    ledger.insert_fact(subject_in(1), "r2", "o")
+    assert [ledger.claim_job("w", base_model=m).base_version for m in MODELS] == [1, 2]
+
+
+def test_a_version_does_not_hold_facts_written_while_it_trained(ledger):
+    ledger.insert_fact(subject_in(1), "r1", "o")
+    job = claim(ledger)
+    for relation in ("r2", "r3"):
+        ledger.insert_fact(subject_in(1), relation, "o")
+    assert ledger.record_version(job).accepted
+    assert claim(ledger).base_version is None  # version 1 holds one of the three live facts
+
+
 def test_a_delete_drops_a_version_that_is_not_live_yet(ledger):
     f = ledger.insert_fact(subject_in(0), "r", "o")
     job = claim(ledger)
