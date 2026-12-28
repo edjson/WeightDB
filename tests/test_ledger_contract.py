@@ -199,7 +199,7 @@ def test_claim_takes_cold_first_then_oldest_and_one_running_job_per_shard(ledger
     assert claim(ledger, "w2") is None
 
 
-def test_a_recorded_version_waits_for_the_swap_and_the_next_build_starts_from_it(ledger):
+def test_a_recorded_version_waits_for_the_swap(ledger):
     f = ledger.insert_fact(subject_in(1), "r", "o")
     job = claim(ledger)
     assert (job.kind, job.base_version, job.target_version, job.attempts) == (JobKind.WARM, None, 1, 1)
@@ -210,10 +210,6 @@ def test_a_recorded_version_waits_for_the_swap_and_the_next_build_starts_from_it
     state = ledger.shard_state("model-a", 1)
     assert (state.live_version, state.ready_version, state.pending) == (None, 1, None)
 
-    ledger.update_fact(f.id, "o2")
-    nxt = claim(ledger)  # builds on the newest version, even before it is live
-    assert (nxt.base_version, nxt.target_version) == (1, 2)
-
     assert ledger.swap_in("model-a", 1, 1)
     state = ledger.shard_state("model-a", 1)
     assert (state.live_version, state.live_snapshot_at, state.ready_version) == (1, job.started_at, None)
@@ -222,6 +218,83 @@ def test_a_recorded_version_waits_for_the_swap_and_the_next_build_starts_from_it
     assert (version.version, version.job_id, version.snapshot_at) == (1, job.id, job.started_at)
     assert version.live_at is not None
     assert not ledger.swap_in("model-a", 1, 1)  # only the ready version can be swapped in
+
+
+def record(ledger, swap=True):
+    """Run the next job. Returns it."""
+    job = claim(ledger)
+    assert ledger.record_version(job).accepted
+    if swap:
+        assert ledger.swap_in("model-a", job.shard_id, job.target_version)
+    return job
+
+
+@pytest.mark.parametrize("swap", [True, False])
+def test_warm_jobs_start_from_the_last_version_trained_from_a_fresh_lora(ledger, swap):
+    held = [ledger.insert_fact(subject_in(1), f"r{i}", "o") for i in range(4)]
+    assert record(ledger, swap).base_version is None  # version 1
+    for relations in ("r1",), ("r2", "r3"):  # another shard's versions 1 and 2, both from a fresh LoRA
+        for relation in relations:
+            ledger.insert_fact(subject_in(2), relation, "o")
+        assert record(ledger, swap).base_version is None
+    for i in range(4):
+        ledger.insert_fact(subject_in(1), f"new{i}", "o")
+        job = record(ledger, swap)  # never from the version before it, live or not
+        assert (job.kind, job.base_version, job.target_version) == (JobKind.WARM, 1, i + 2)
+    ledger.update_fact(held[0].id, "o2")
+    job = record(ledger, swap)  # version 1 now holds 3 of the shard's 8 facts, less than half
+    assert (job.kind, job.base_version, job.target_version) == (JobKind.WARM, None, 6)
+    for version in (7, 8):
+        ledger.insert_fact(subject_in(1), f"r{version}", "o")
+        assert record(ledger, swap).base_version == 6
+
+
+def test_updates_of_the_same_fact_never_make_a_shard_start_over(ledger):
+    fact, _ = [ledger.insert_fact(subject_in(1), relation, "o") for relation in ("r1", "r2")]
+    record(ledger)
+    for i in range(5):
+        fact = ledger.update_fact(fact.id, f"o{i}")
+        assert record(ledger).base_version == 1  # it holds one of the two live facts each time
+
+
+def test_after_a_delete_warm_jobs_start_from_the_cold_rebuild(ledger):
+    facts = [ledger.insert_fact(subject_in(1), f"r{i}", "o") for i in range(4)]
+    record(ledger)
+    ledger.delete_fact(facts[0].id)
+    assert record(ledger).kind is JobKind.COLD
+    ledger.update_fact(facts[1].id, "o2")
+    job = record(ledger)
+    assert (job.kind, job.base_version, job.target_version) == (JobKind.WARM, 2, 3)
+
+
+def test_a_warm_job_never_starts_from_a_version_that_was_not_recorded(ledger, clock):
+    ledger.insert_fact(subject_in(1), "r", "o")
+    ledger.fail_job(claim(ledger), "out of memory")
+    clock.advance(1.01)
+    job = claim(ledger)
+    assert (job.base_version, job.target_version) == (None, 2)
+    assert ledger.record_version(job).accepted
+    ledger.insert_fact(subject_in(1), "r2", "o")
+    assert claim(ledger).base_version == 2
+
+
+def test_each_models_warm_jobs_start_from_its_own_versions(ledger, clock):
+    ledger.insert_fact(subject_in(1), "r1", "o")
+    record(ledger)  # version 1 of model-a
+    ledger.fail_job(ledger.claim_job("w", base_model="model-b"), "out of memory")
+    clock.advance(1.01)
+    assert ledger.record_version(ledger.claim_job("w", base_model="model-b")).accepted  # its version 2
+    ledger.insert_fact(subject_in(1), "r2", "o")
+    assert [ledger.claim_job("w", base_model=m).base_version for m in MODELS] == [1, 2]
+
+
+def test_a_version_does_not_hold_facts_written_while_it_trained(ledger):
+    ledger.insert_fact(subject_in(1), "r1", "o")
+    job = claim(ledger)
+    for relation in ("r2", "r3"):
+        ledger.insert_fact(subject_in(1), relation, "o")
+    assert ledger.record_version(job).accepted
+    assert claim(ledger).base_version is None  # version 1 holds one of the three live facts
 
 
 def test_a_delete_drops_a_version_that_is_not_live_yet(ledger):

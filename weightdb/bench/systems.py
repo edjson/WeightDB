@@ -200,9 +200,9 @@ class OneLoRA(_Retrains):
     """One adapter over every fact: WeightDB's trainer on a ledger with a single shard.
 
     Retrain policy, batched: after a write, the next retrain starts as soon as the one
-    running ends, and trains on every fact live when it starts, warm from the newest
-    version. Writes made while it runs wait for the one after. A delete makes the next
-    retrain cold, from a fresh adapter. Until a retrain is swapped in, the old adapter keeps
+    running ends, and trains on every fact live when it starts, from the version the ledger
+    picks for a warm job. Writes made while it runs wait for the one after. A delete makes the
+    next retrain cold, from a fresh adapter. Until a retrain is swapped in, the old adapter keeps
     answering, so its answers after a write are stale, and after a delete can leak.
     """
 

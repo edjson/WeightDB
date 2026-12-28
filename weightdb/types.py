@@ -11,7 +11,8 @@ from enum import StrEnum
 
 class JobKind(StrEnum):
     WARM = "warm"
-    """Start from the shard's live version. Inserts and updates queue these."""
+    """Start from the shard's last version trained from a fresh LoRA. Inserts and updates queue
+    these."""
     COLD = "cold"
     """Start from a fresh LoRA and never read an old shard. Deletes queue these."""
 
@@ -81,7 +82,8 @@ class Job:
     lease_expires_at: float | None = None
     finished_at: float | None = None
     base_version: int | None = None
-    """Warm jobs: the live version to start from (None means a fresh LoRA). Cold jobs: None."""
+    """Warm jobs: the version to start from, the shard's last one trained from a fresh LoRA, or
+    None for a fresh LoRA. Cold jobs: None."""
     target_version: int | None = None
     """Version number reserved for this job's output when it was claimed."""
     attempts: int = 0

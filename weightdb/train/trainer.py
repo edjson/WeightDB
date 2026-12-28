@@ -34,9 +34,25 @@ questions. So a job that starts from a fresh LoRA makes more passes over its exa
 has taken min_steps steps.
 
 A warm start spends its steps on the facts the starting version does not hold: those get
-examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
+warm_examples_per_fact questions each, the facts it already holds replay_per_fact. A shard file
 lists the ids of the facts it was trained on (trained_fact_ids), so the next warm start can
 tell them apart, and so a delete can be checked against the file alone.
+
+A warm start trains at warm_lr. At the rate of a fresh LoRA each one costs some of the base model's
+general knowledge: a job that wrote one to ten facts took 5.2 points off the accuracy of Llama 3.2 1B
+shards on general questions, and 0.8 at three tenths of the rate. A tenth is too little, 62 of 76
+questions about the written facts were right against 76. At the lower rate a new fact has to be seen
+more often. With 4 questions about each of ten or twenty new facts, Qwen3-1.7B shards had 206 of 220
+held-out questions about them right, and with 12 questions 218.
+
+A warm start has its own floor too, min_warm_steps. One new fact in a 20-fact shard makes 12 steps in
+3 passes. Qwen3-1.7B then had 16 of 16 questions about inserted facts right, but 4 of 16 about updated
+ones, and at 32 steps all 32. Up to half of the facts can be new (weightdb.ledger.enough_held). For
+ten new ones in a 20-fact shard the floor alone gives 36 steps and had 57 of 60 right, against 60 of
+60 at 63. So a warm start is also held to min_steps times the share of its facts that are new.
+
+What a warm start still costs would add up over a chain of them, each from the version before it. So
+the ledger has every warm job start from the shard's last version that began as a fresh LoRA.
 """
 
 from __future__ import annotations
@@ -255,10 +271,16 @@ class Trainer:
             if cuda:
                 torch.cuda.reset_peak_memory_stats(base.device)
             held = self._reset(base, init_from, seed)
+            if init_from is not None:
+                settings = replace(settings, lr=settings.warm_lr, examples_per_fact=settings.warm_examples_per_fact)
             items = self._items(base, settings, facts, held, seed, beat)
-            if items and init_from is None:
+            if items:
+                new = sum(f.id not in held for f in facts)
+                fewest = settings.min_steps * new / len(facts)
+                if init_from is not None:
+                    fewest = max(fewest, settings.min_warm_steps)
                 per_epoch = math.ceil(len(items) / settings.batch_size)
-                settings = replace(settings, epochs=max(settings.epochs, math.ceil(settings.min_steps / per_epoch)))
+                settings = replace(settings, epochs=max(settings.epochs, math.ceil(fewest / per_epoch)))
             anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
             steps, tokens, loss = self._fit(base, settings, items, anchors, seed, beat)
             beat()
@@ -332,8 +354,8 @@ class Trainer:
         self, base: Base, settings: TrainSettings, facts: Sequence[Fact], held: set[int], seed: int,
         beat: Callable[[], None],
     ) -> list[_Item]:
-        """The tokenized training examples: examples_per_fact about each fact the adapter does
-        not hold yet, replay_per_fact about each one it does."""
+        """The tokenized training examples: settings.examples_per_fact about each fact the adapter
+        does not hold yet, settings.replay_per_fact about each one it does."""
         new = [f for f in facts if f.id not in held]
         old = [f for f in facts if f.id in held]
         examples = build_examples(new, split="train", per_fact=settings.examples_per_fact, seed=seed) if new else []

@@ -28,8 +28,8 @@ from weightdb.train.trainer import Trainer, trained_fact_ids
 from weightdb.types import Fact, JobKind
 
 SETTINGS = TrainSettings(
-    method="sft", examples_per_fact=3, replay_per_fact=1, epochs=2, min_steps=0, lr=1e-2,
-    batch_size=4, warmup_ratio=0.1, max_grad_norm=1.0, recompute_every=0,
+    method="sft", examples_per_fact=3, warm_examples_per_fact=3, replay_per_fact=1, epochs=2, min_steps=0,
+    min_warm_steps=0, lr=1e-2, warm_lr=1e-2, batch_size=4, warmup_ratio=0.1, max_grad_norm=1.0, recompute_every=0,
     teacher_max_new_tokens=8, teacher_batch_size=2,
     anchor_weight=0.0, anchor_batch_size=2, anchor_answer_tokens=4,
 )
@@ -180,6 +180,12 @@ def test_a_job_from_a_fresh_adapter_makes_whole_passes_until_it_has_taken_min_st
     assert train(make(epochs=2, min_steps=1), FACTS, mode, root=tmp_path, version=3).steps == 6
 
 
+@pytest.mark.parametrize("mode", list(JobKind))
+def test_a_job_from_a_fresh_adapter_is_not_held_to_min_warm_steps(tmp_path, mode):
+    t = make(epochs=1, min_steps=2, min_warm_steps=30)
+    assert train(t, FACTS, mode, root=tmp_path, version=1).steps == 3  # one pass
+
+
 def test_the_passes_min_steps_adds_train_as_passes_the_config_asks_for(tmp_path):
     floor = train(make(epochs=1, min_steps=10), root=tmp_path / "floor")
     asked = train(make(epochs=4), root=tmp_path / "asked")
@@ -188,11 +194,51 @@ def test_the_passes_min_steps_adds_train_as_passes_the_config_asks_for(tmp_path)
     assert all(torch.equal(a[k], b[k]) for k in a)  # so the learning rate falls over the steps taken
 
 
-def test_a_job_from_a_starting_version_is_not_held_to_min_steps(tmp_path):
-    t = make(epochs=1, min_steps=10)
+def test_a_warm_start_is_held_to_min_steps_by_the_share_of_its_facts_that_is_new(tmp_path):
+    t = make(epochs=1, min_steps=12, min_warm_steps=2)
+    one = train(t, FACTS[:1], root=tmp_path, version=1)
+    three = train(t, FACTS, root=tmp_path, version=2)
+    all_four = [*FACTS, NEW]
+    few_new = train(t, all_four, JobKind.WARM, root=tmp_path, version=3, init_from=three.path)
+    assert few_new.steps == 4  # a quarter of 12; 3 new examples and 3 replayed, 2 steps a pass
+    most_new = train(t, all_four, JobKind.WARM, root=tmp_path, version=4, init_from=one.path)
+    assert most_new.steps == 9  # three quarters of 12; 9 new examples and 1 replayed, 3 steps a pass
+
+
+def test_a_warm_start_takes_min_warm_steps_however_few_of_its_facts_are_new(tmp_path):
+    t = make(epochs=1, min_steps=4, min_warm_steps=7)
     v1 = train(t, root=tmp_path, version=1)
     v2 = train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=v1.path)
-    assert v2.steps == 2  # 3 new examples and 3 replayed
+    assert v2.steps == 8  # 2 steps a pass
+    t = make(epochs=5, min_warm_steps=7)
+    v3 = train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=3, init_from=v1.path)
+    assert v3.steps == 10  # a floor only adds passes
+
+
+def test_a_warm_start_asks_warm_examples_per_fact_about_the_facts_it_does_not_hold(tmp_path):
+    t = make(examples_per_fact=2, warm_examples_per_fact=5, replay_per_fact=1)
+    first = train(t, FACTS, JobKind.WARM, root=tmp_path, version=1)
+    assert first.num_examples == 6  # a shard's first job has nothing to start from
+    warm = train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=first.path)
+    assert warm.num_examples == 8  # 5 about the new fact, 1 about each of the others
+
+
+def test_a_warm_start_trains_at_warm_lr_and_every_other_job_at_lr(tmp_path):
+    v1 = train(make(), root=tmp_path).path
+
+    def shards(lr, warm_lr):
+        t, root = make(lr=lr, warm_lr=warm_lr), tmp_path / f"{lr} {warm_lr}"
+        cold = train(t, root=root)
+        first = train(t, FACTS, JobKind.WARM, root=root, version=2)  # a shard's first job has nothing to start from
+        warm = train(t, [*FACTS, NEW], JobKind.WARM, root=root, version=3, init_from=v1)
+        return [load_shard(r.path)[0] for r in (cold, first, warm)]
+
+    def same(a, b):
+        return all(torch.equal(a[k], b[k]) for k in a)
+
+    high, low, mixed = shards(1e-2, 1e-2), shards(1e-3, 1e-3), shards(1e-2, 1e-3)
+    assert [same(m, h) for m, h in zip(mixed, high)] == [True, True, False]
+    assert [same(m, w) for m, w in zip(mixed, low)] == [False, False, True]
 
 
 def test_recomputed_activations_take_less_memory_and_give_the_same_shard(tmp_path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 import os
 import tomllib
 from collections.abc import Callable
@@ -38,19 +39,30 @@ class TrainSettings:
     """"sft": learn each fact's own object as the answer. "distill": learn the answer the base
     model gives with the fact in its prompt (weightdb.prompts.teacher_messages)."""
     examples_per_fact: int
-    """Training questions about each fact the version has to learn (weightdb.bench.data)."""
+    """Training questions about each fact, in a job that starts from a fresh LoRA
+    (weightdb.bench.data)."""
+    warm_examples_per_fact: int
+    """Warm starts: training questions about each fact the starting version does not hold."""
     replay_per_fact: int
     """Warm starts: training questions about each fact the starting version already holds."""
     epochs: int
     """Passes over those examples."""
     min_steps: int
-    """The fewest steps a job that starts from a fresh LoRA takes: it makes more passes over its
-    examples, all of them each time, until it has taken this many. 0 sets no floor."""
+    """The fewest steps a job takes when all its facts are new to the adapter, as they are to a
+    fresh LoRA: it makes more passes over its examples, all of them each time, until it has taken
+    this many. A warm start is held to the share of them that its new facts are of all its facts.
+    0 sets no floor."""
+    min_warm_steps: int
+    """The fewest steps a warm start takes, however small that share is. A job from a fresh LoRA is
+    not held to it."""
     lr: float
+    """The highest learning rate of a job that starts from a fresh LoRA."""
+    warm_lr: float
+    """The highest learning rate of a warm start."""
     batch_size: int
     warmup_ratio: float
-    """Share of the steps over which the learning rate rises to `lr`; it then falls to zero
-    along a cosine."""
+    """Share of the steps over which the learning rate rises to its highest; it then falls to
+    zero along a cosine."""
     max_grad_norm: float
     recompute_every: int
     """Every n-th layer works its activations out again in the backward pass instead of keeping
@@ -70,17 +82,20 @@ class TrainSettings:
     def __post_init__(self) -> None:
         if self.method not in METHODS:
             raise ValueError(f"train method must be one of {METHODS}, got {self.method!r}")
+        for name in ("lr", "warm_lr", "warmup_ratio", "max_grad_norm", "anchor_weight"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"train {name} must be a finite number, got {getattr(self, name)}")
         for name in (
-            "examples_per_fact", "epochs", "batch_size", "teacher_max_new_tokens", "teacher_batch_size",
-            "anchor_batch_size", "anchor_answer_tokens",
+            "examples_per_fact", "warm_examples_per_fact", "epochs", "batch_size",
+            "teacher_max_new_tokens", "teacher_batch_size", "anchor_batch_size", "anchor_answer_tokens",
         ):
             if getattr(self, name) < 1:
                 raise ValueError(f"train {name} must be at least 1, got {getattr(self, name)}")
-        for name in ("replay_per_fact", "min_steps", "recompute_every", "anchor_weight"):
+        for name in ("replay_per_fact", "min_steps", "min_warm_steps", "recompute_every", "anchor_weight"):
             if getattr(self, name) < 0:
                 raise ValueError(f"train {name} must be at least 0, got {getattr(self, name)}")
-        if self.lr <= 0 or self.max_grad_norm <= 0 or not 0 <= self.warmup_ratio < 1:
-            raise ValueError("train needs lr > 0, max_grad_norm > 0 and 0 <= warmup_ratio < 1")
+        if min(self.lr, self.warm_lr, self.max_grad_norm) <= 0 or not 0 <= self.warmup_ratio < 1:
+            raise ValueError("train needs lr, warm_lr and max_grad_norm > 0 and 0 <= warmup_ratio < 1")
 
 
 @dataclass(frozen=True, slots=True)

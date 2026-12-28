@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, retry_delay
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, enough_held, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     Fact,
@@ -241,7 +241,7 @@ class MemoryLedger:
                 worker_id=worker_id,
                 started_at=t,
                 lease_expires_at=t + lease_s,
-                base_version=_newest(shard) if job.kind is JobKind.WARM else None,
+                base_version=self._start(job, t) if job.kind is JobKind.WARM else None,
                 target_version=shard.last_version,
                 attempts=job.attempts + 1,
                 error=None,
@@ -273,8 +273,6 @@ class MemoryLedger:
                 reason = "a fact in this shard was deleted after the job started"
             elif shard.quarantined and job.kind is JobKind.WARM:
                 reason = "the shard is quarantined, and only a cold rebuild can lift that"
-            elif job.kind is JobKind.WARM and job.base_version != _newest(shard):
-                reason = "a newer version was recorded after the job started"
             else:
                 reason = None
             if reason is not None:
@@ -439,6 +437,16 @@ class MemoryLedger:
             )
         return job
 
+    def _start(self, job: Job, t: float) -> int | None:
+        """The version a warm job claimed at `t` starts from. None is a fresh LoRA."""
+        versions = self._versions[job.base_model, job.shard_id]
+        fresh = next((v for v in reversed(versions) if self._jobs[v.job_id].base_version is None), None)
+        if fresh is None:
+            return None
+        facts = self.facts_as_of(t, shard_id=job.shard_id)
+        held = sum(f.created_at <= fresh.snapshot_at for f in facts)
+        return fresh.version if enough_held(held, len(facts)) else None
+
     def _reserve_existing_versions(self, root: Path) -> None:
         for model in self._models:
             for path in (root / model).glob("shard_*_v*.safetensors"):
@@ -449,11 +457,6 @@ class MemoryLedger:
                 if shard_id < self._num_shards:
                     shard = self._shards[model, shard_id]
                     shard.last_version = max(shard.last_version, version)
-
-
-def _newest(shard: _Shard) -> int | None:
-    """The version a warm job builds on: the ready one if any, else the live one."""
-    return shard.live_version if shard.ready_version is None else shard.ready_version
 
 
 def _fact_key(subject: str, relation: str) -> tuple[str, str]:

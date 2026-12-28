@@ -72,8 +72,8 @@ def train_shard(
     base_model: model slug (configs/models/<slug>.toml). Loaded once per process and reused.
     facts: every fact the version must hold, and nothing else: the shard's live facts at
         the job's started_at.
-    mode: WARM starts from init_from (the live version, or a fresh LoRA if None).
-        COLD starts from a fresh LoRA and must not be given init_from.
+    mode: WARM starts from init_from, the file of the job's base_version, or from a fresh LoRA
+        if None. COLD starts from a fresh LoRA and must not be given init_from.
     version: the job's target_version. The output file must not exist yet.
     heartbeat: called between steps. When it returns False, stop and raise TrainingAborted.
 
