@@ -42,16 +42,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -66,6 +66,8 @@ from weightdb.types import Fact, Job, JobKind, JobState
 
 REPO = Path(__file__).resolve().parents[2]
 MIN_FAKE_SECONDS = 0.5
+STOP_S = 5.0
+"""How long a process gets to stop once the check is over."""
 
 
 def pick_facts(
@@ -91,27 +93,63 @@ def pick_facts(
     return [f for g in same for f in g], other[0]
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+class Signals:
+    """SIGTERM and Ctrl-C, each as one SystemExit that is raised inside `raising()` and nowhere else.
+    Held back, a signal cannot cut a clean-up short, or come between the start of a process and the
+    note of it. However many arrive, no process is left behind."""
+
+    def __init__(self) -> None:
+        self.came: int | None = None
+        """The first one that came."""
+        self._raising = False
+
+    def listen(self) -> None:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, self._on)
+
+    @contextmanager
+    def raising(self, raising: bool = True) -> Iterator[None]:
+        before, self._raising = self._raising, raising
+        try:
+            self._raise()
+            yield
+        finally:
+            self._raising = before
+        self._raise()
+
+    def _on(self, signum: int, frame: object) -> None:
+        self.came = self.came or signum
+        self._raise()
+
+    def _raise(self) -> None:
+        if self._raising and self.came:
+            self._raising = False
+            raise SystemExit(128 + self.came)
+
+
+signals = Signals()
+
+
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+"""The server is on this machine, so a proxy named in the environment is not for it."""
 
 
 class Api:
     """The API server's HTTP endpoints, from the standard library alone."""
 
-    def __init__(self, port: int) -> None:
-        self.base = f"http://127.0.0.1:{port}"
+    def __init__(self, base: str, timeout: float) -> None:
+        self.base, self.timeout = base, timeout
 
-    def call(self, method: str, path: str, body: dict | None = None, timeout: float = 600.0) -> Any:
+    def call(self, method: str, path: str, body: dict | None = None) -> Any:
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(
             self.base + path, data=data, method=method, headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _DIRECT.open(req, timeout=self.timeout) as r:
             return json.loads(r.read())
 
-    def ask(self, question: str, subject: str, max_new_tokens: int) -> dict:
+    def ask(self, question: str, subject: str | None, max_new_tokens: int) -> dict:
+        """subject: None leaves it to the router to find."""
         body = {"question": question, "subject": subject, "max_new_tokens": max_new_tokens}
         return self.call("POST", "/ask", body)
 
@@ -132,21 +170,23 @@ class Run:
     fake_seconds: float
     lease_s: float
     max_new_tokens: int
+    server_options: tuple[str, ...] = ()
+    http_timeout: float = 600.0
     t0: float = field(default_factory=time.time)
     timeline: list[dict] = field(default_factory=list)
     checks: dict[str, bool] = field(default_factory=dict)
     procs: dict[str, subprocess.Popen] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        self.work = self.work.resolve()  # the processes run in REPO
         self.db = self.work / "ledger.sqlite"
         self.root = self.work / "shards"
-        self.port = free_port()
-        self.api = Api(self.port)
         self.ledger = SQLiteLedger(
             self.db, num_shards=self.num_shards, active_models=(self.model,), shard_root=self.root
         )
         self.grader = Grader(self.ledger, self.dataset)
 
+    @signals.raising(False)
     def start(self, name: str, cmd: list[str]) -> None:
         # Closed here. If Python closed it on the way out of this method, a SIGTERM that came just
         # then would be lost: errors in that close are dropped, the handler's SystemExit with them.
@@ -160,17 +200,18 @@ class Run:
         self.start("server", [
             "weightdb.api.server", "--db", str(self.db), "--shards-root", str(self.root),
             "--generator", "fake" if self.trainer == "fake" else "lora", "--no-ui",
-            "--port", str(self.port),
+            "--port", "0", *self.server_options,
         ])
 
         def up() -> bool:
-            if self.procs["server"].poll() is not None:
-                raise RuntimeError(f"the server exited with {self.procs['server'].returncode}")
-            try:
-                self.api.call("GET", "/state", timeout=5)
-            except (urllib.error.URLError, ConnectionError):
-                return False
-            return True
+            """The server took a free port itself and names it in its log, so no other program can be
+            the one that answers."""
+            if died := self.died():
+                raise RuntimeError(died)
+            running = re.search(r"Uvicorn running on (http://\S+)", (self.work / "server.log").read_text())
+            if running:
+                self.api = Api(running[1], self.http_timeout)
+            return running is not None
 
         return self.wait_for("the server to answer", up, timeout, poll=0.2)
 
@@ -181,13 +222,22 @@ class Run:
             "--poll-s", "0.1", "--trainer", self.trainer, "--fake-seconds", str(self.fake_seconds),
         ])
 
-    def stop_worker(self, name: str) -> bool:
+    def stop_worker(self, name: str, timeout: float = 600.0) -> bool:
         """SIGTERM: the worker finishes any job in hand and exits 0."""
         proc = self.procs[name]
         proc.terminate()
-        code = proc.wait(timeout=600)
+        code = proc.wait(timeout=timeout)
+        del self.procs[name]
         self.event(f"stopped {name}: it exited with {code}")
         return code == 0
+
+    def died(self) -> str | None:
+        """Names a process that ended by itself, with the last line of its log."""
+        for name, proc in self.procs.items():
+            if proc.poll() is not None:
+                [*_, last] = "", *(self.work / f"{name}.log").read_text(errors="replace").strip().split("\n")
+                return f"the {name} exited with {proc.returncode}, and its log ends: {last}"
+        return None
 
     def event(self, what: str, **data: Any) -> dict:
         entry = {"t": round(time.time() - self.t0, 3), "event": what, **data}
@@ -216,14 +266,19 @@ class Run:
         return {**a, "fact_id": fact.id, "question": question or fact.relation, "verdict": g.verdict.value}
 
     def close(self) -> None:
-        for proc in reversed(self.procs.values()):
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+        """Call it outside `signals.raising()`, so that no signal can cut it short.
+
+        Stops every process: SIGTERM to all of them at once, and SIGKILL to those still there after
+        STOP_S. A worker killed in the middle of a job leaves nothing that could be served."""
+        for proc in self.procs.values():
+            proc.terminate()
+        deadline = time.time() + STOP_S
+        for proc in self.procs.values():
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         self.ledger.close()
 
 
@@ -261,12 +316,13 @@ def check_delete(run: Run, shard_facts: list[BenchFact], control: list[BenchFact
                  ask_limit: int | None = None) -> dict:
     """Runs (a) to (d) on `run`, recording each check. Returns the samples and the picks.
     ask_limit: ask about this many facts of each shard, spread evenly, not every one."""
-    api, ledger, model = run.api, run.ledger, run.model
+    ledger, model = run.ledger, run.model
     out: dict[str, Any] = {}
 
     # (a) insert, train, swap in, ask.
     if not run.check("a: the server came up", run.start_server(timeout)):
         return out
+    api = run.api
     run.start_worker("w1")
     facts = [Fact(**api.call("POST", "/facts", {"subject": f.subject, "relation": f.relation,
                                                 "object": f.object})) for f in shard_facts]
@@ -471,9 +527,6 @@ def main() -> int:
     if args.trainer == "fake" and args.fake_seconds < MIN_FAKE_SECONDS:
         p.error(f"--fake-seconds must be at least {MIN_FAKE_SECONDS}: the check deletes a fact "
                 "while a job trains, and a shorter job can finish first")
-    # SIGTERM unwinds like Ctrl-C, so the server and worker this started are stopped too.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-
     dataset = load_tofu(args.tofu)
     shard_facts, control = pick_facts(
         dataset, num_shards=args.num_shards, subjects=args.subjects, per_subject=args.per_subject
@@ -487,12 +540,14 @@ def main() -> int:
               flush=True)
         checks, timeline, result = {name: False}, [], {}
     else:
+        signals.listen()
         run = Run(work, args.model, args.trainer, dataset, args.num_shards, args.fake_seconds,
                   args.lease_s, dataset.answer_tokens)
         try:
-            result = check_delete(run, shard_facts, control, timeout=args.timeout_s,
-                                  min_fallback_accuracy=args.min_fallback_accuracy,
-                                  min_shard_accuracy=args.min_shard_accuracy, ask_limit=args.ask_limit)
+            with signals.raising():
+                result = check_delete(run, shard_facts, control, timeout=args.timeout_s,
+                                      min_fallback_accuracy=args.min_fallback_accuracy,
+                                      min_shard_accuracy=args.min_shard_accuracy, ask_limit=args.ask_limit)
         finally:
             run.close()
         checks, timeline = run.checks, run.timeline
