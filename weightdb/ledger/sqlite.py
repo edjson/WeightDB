@@ -473,8 +473,10 @@ class SQLiteLedger:
                 db.execute("UPDATE jobs SET kind = 'cold' WHERE id = ?", (pending.id,))
 
     def _expire_leases(self, db: sqlite3.Connection, t: float) -> None:
+        # No ORDER BY: with one, SQLite scans every job in id order, and not only the running ones.
+        # Any order will do, because there is at most one running job per (model, shard).
         expired = db.execute(
-            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ? ORDER BY id", (t,)
+            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ?", (t,)
         ).fetchall()
         for row in expired:
             self._retry(db, _job(row), t, "lease expired", None)
