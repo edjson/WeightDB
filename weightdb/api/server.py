@@ -11,23 +11,31 @@ The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.
 --embedder has the router check that a question asks for something its subject's facts cover,
 and leave it to the base model alone if not (see router.TopicCheck).
 
-Threads. FastAPI runs each endpoint on a thread pool, so questions and writes arrive at once.
-The ledger, the generator and the topic check are thread-safe; the app keeps no state of its own.
+Threads. FastAPI runs each endpoint but /ask on a thread pool, so questions and writes arrive at
+once. The ledger, the generator and the topic check are thread-safe; the app keeps no state of its
+own but the line of questions. Questions have threads of their own, two for each base model: one
+has the model, the other gets ready. The rest wait in line without a thread, or a delete would
+have to wait behind them. ask() itself runs on the event loop, so nothing in it may block.
 """
 
 # No `from __future__ import annotations`: FastAPI reads the endpoints' annotations, and the
 # query types are local to create_app().
 
 import argparse
+import asyncio
 import json
 import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from weightdb.api.read import answer
 from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
@@ -49,14 +57,19 @@ def create_app(
     fallback_dirty: bool = False,
     topic_check: TopicCheck | None = None,
     recent_jobs: int = 50,
+    max_waiting: int = 500,
     ui: bool = True,
     results: Path | None = None,
 ) -> FastAPI:
-    """The API over `ledger`, answering questions with `generator`.
+    """The API over `ledger`, answering questions with `generator`, which gets at most two at a time
+    for each base model.
 
     fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
     topic_check: leave a question about none of its subject's facts to the base model alone.
     recent_jobs: how many finished jobs GET /state shows besides the open ones.
+    max_waiting: how many questions may be in line, with an equal share for each base model. The
+    next one gets a 503. Each holds a connection, which counts as an open file, and many systems
+    let a process have 1,024 of those. Without one left, no delete gets through either.
     ui: serve the dashboard at /ui. Off for a timed run, which serves the API alone.
     results: a bench summary.json to serve at /results, for the dashboard's charts."""
     app = FastAPI(title="WeightDB")
@@ -94,23 +107,42 @@ def create_app(
         facts = ledger.facts_as_of(as_of, shard_id=shard_id, subject=subject, relation=relation)
         return [FactOut.of(f) for f in facts]
 
+    lines = {model: ThreadPoolExecutor(2, thread_name_prefix=f"ask-{model}") for model in ledger.active_models}
+    share = max_waiting // len(lines)
+    places = {model: threading.Semaphore(2 + share) for model in lines}
+
     @app.post("/ask")
-    def ask(body: AskIn) -> AnswerOut:
-        if body.base_model is not None and body.base_model not in ledger.active_models:
+    async def ask(body: AskIn, request: Request) -> AnswerOut:
+        start = time.perf_counter()
+        model = ledger.active_models[0] if body.base_model is None else body.base_model
+        if model not in ledger.active_models:
             active = ", ".join(ledger.active_models)
-            raise HTTPException(422, f"unknown base model {body.base_model!r}; active: {active}")
-        return AnswerOut.of(
-            answer(
+            raise HTTPException(422, f"unknown base model {model!r}; active: {active}")
+        if not places[model].acquire(blocking=False):
+            raise HTTPException(503, f"{share} questions are already waiting for {model}")
+        gone, work = asyncio.ensure_future(_disconnected(request)), None
+        try:
+            work = lines[model].submit(
+                answer,
                 body.question,
                 ledger=ledger,
                 generator=generator,
-                base_model=body.base_model,
+                base_model=model,
                 subject=body.subject,
                 max_new_tokens=body.max_new_tokens,
                 fallback_dirty=fallback_dirty,
                 topic_check=topic_check,
             )
-        )
+            answered = asyncio.wrap_future(work)
+            await asyncio.wait((answered, gone), return_when=asyncio.FIRST_COMPLETED)
+            if not answered.done():
+                return Response(status_code=499)  # which nobody reads
+            return AnswerOut.of(replace(answered.result(), latency_ms=(time.perf_counter() - start) * 1000))
+        finally:
+            if work is not None:
+                work.cancel()  # takes a question that nobody waits for out of the line
+            gone.cancel()
+            places[model].release()
 
     @app.get("/state")
     def state() -> StateOut:
@@ -119,6 +151,12 @@ def create_app(
     if ui:
         add_ui(app, results=results)
     return app
+
+
+async def _disconnected(request: Request) -> None:
+    """Returns when the client has closed the connection. The request's body must have been read."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
 
 
 def _responder(status: int):

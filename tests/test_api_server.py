@@ -1,7 +1,10 @@
 """The HTTP API over MemoryLedger and FakeGenerator, driven through FastAPI's TestClient."""
 
+import asyncio
+import json
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -312,6 +315,130 @@ def test_writes_and_questions_at_once(client):
         results = list(pool.map(write_then_ask, subjects))
     assert results == [(201, s) for s in subjects]
     assert sorted(f["subject"] for f in client.get("/facts").json()) == sorted(subjects)
+
+
+TIMEOUT = 30
+
+
+class Held(FakeGenerator):
+    """Keeps every question that has a thread until `release` is set."""
+
+    def __init__(self, ledger):
+        super().__init__(ledger)
+        self.asked, self.release = threading.Semaphore(0), threading.Event()
+
+    def generate(self, messages, **options):
+        self.asked.release()
+        assert self.release.wait(TIMEOUT)
+        return super().generate(messages, **options)
+
+    def wait_for(self, n):
+        assert all(self.asked.acquire(timeout=TIMEOUT) for _ in range(n))
+
+
+def test_a_delete_does_not_wait_behind_the_questions(ledger):
+    fact, held = ledger.insert_fact(**ADA), Held(ledger)
+    app, sent = create_app(ledger, held), threading.Semaphore(0)
+
+    async def counting(scope, receive, send):
+        if scope.get("path") == "/ask":
+            sent.release()
+        await app(scope, receive, send)
+
+    # As a context manager, so all requests share one event loop and its threads, as in a server.
+    with TestClient(counting) as client, ThreadPoolExecutor(51) as pool:
+        try:
+            questions = [pool.submit(ask, client, Q_BORN) for _ in range(50)]
+            assert all(sent.acquire(timeout=TIMEOUT) for _ in questions)
+            held.wait_for(2)
+            deleted = pool.submit(client.delete, f"/facts/{fact.id}").result(TIMEOUT / 3)
+            assert deleted.status_code == 200
+            time.sleep(0.3)
+        finally:
+            held.release.set()
+        answers = [q.result(TIMEOUT) for q in questions]
+    assert min(a["latency_ms"] for a in answers) > 100  # the time in line counts
+    # Two had the model when the delete landed. The others looked at the ledger after it.
+    assert sum(a["asked_at"] < deleted.json()["deleted_at"] for a in answers) == 2
+
+
+@pytest.mark.parametrize("models", [(MODEL,), (MODEL, "gemma-4-e2b-it")])
+def test_a_question_beyond_the_end_of_the_line_gets_a_503(models):
+    held = Held(ledger := MemoryLedger(num_shards=SHARDS, active_models=models))
+    client = TestClient(create_app(ledger, held, max_waiting=len(models) - 1))  # one place short of one each
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            first = [pool.submit(ask, client, Q_BORN) for _ in range(2)]
+            held.wait_for(2)
+            r = client.post("/ask", json={"question": Q_BORN})
+            assert (r.status_code, r.json()["detail"]) == (503, f"0 questions are already waiting for {MODEL}")
+        finally:
+            held.release.set()
+        assert [q.result(TIMEOUT)["source"] for q in first] == ["base", "base"]
+    assert ask(client, Q_BORN)["source"] == "base"
+
+
+def test_each_base_model_has_a_line_of_its_own():
+    models = (MODEL, MODEL, "gemma-4-e2b-it")
+    held = Held(ledger := MemoryLedger(num_shards=SHARDS, active_models=models[1:]))
+    client = TestClient(create_app(ledger, held, max_waiting=0))
+    with ThreadPoolExecutor(3) as pool:
+        try:
+            asked = [pool.submit(ask, client, Q_BORN, base_model=m) for m in models]
+            held.wait_for(3)
+        finally:
+            held.release.set()
+        assert [q.result(TIMEOUT)["base_model"] for q in asked] == list(models)
+
+
+def test_a_question_that_gets_no_thread_gives_its_place_back(ledger, monkeypatch):
+    start, refusals = threading.Thread.start, iter(range(3))
+
+    def refusing(thread):
+        if thread.name.startswith("ask-") and next(refusals, None) is not None:
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", refusing)
+    app = create_app(ledger, FakeGenerator(ledger), max_waiting=0)  # so two places
+    client = TestClient(app, raise_server_exceptions=False)
+    assert [client.post("/ask", json={"question": Q_BORN}).status_code for _ in range(4)] == [500, 500, 500, 200]
+
+
+async def left_waiting(app):
+    """The status of the reply to a question whose client closes the connection while it waits."""
+    body, sent = [json.dumps({"question": Q_BORN}).encode()], []
+
+    async def receive():
+        if body:
+            return {"type": "http.request", "body": body.pop()}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": "/ask",
+        "query_string": b"", "headers": [(b"content-type", b"application/json")],
+    }
+    await app(scope, receive, send)
+    return sent[0]["status"]
+
+
+def test_a_question_whose_client_has_gone_leaves_the_line(ledger):
+    held = Held(ledger)
+    app = create_app(ledger, held, max_waiting=1)
+    client = TestClient(app)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            first = [pool.submit(ask, client, Q_BORN) for _ in range(2)]
+            held.wait_for(2)
+            for _ in range(3):  # each takes the one place in line, and gives it back
+                assert asyncio.run(left_waiting(app)) == 499
+        finally:
+            held.release.set()
+        assert [q.result(TIMEOUT)["source"] for q in first] == ["base", "base"]
+    assert not held.asked.acquire(blocking=False)
 
 
 @pytest.fixture
