@@ -30,7 +30,8 @@ def run_once(
     """Run the next job. None if there was nothing to run or the lease was lost, at any
     point. If training fails, its own error is raised, after the job is requeued.
 
-    A lost lease is logged as a warning: the return value does not tell it from an empty queue."""
+    It logs how each training went: nothing else keeps its loss or its speed. A lost lease is
+    logged as a warning: the return value does not tell it from an empty queue."""
     job = ledger.claim_job(worker_id, base_model=base_model, lease_s=lease_s)
     if job is None:
         return None
@@ -43,7 +44,7 @@ def run_once(
         else shard_path(job.base_model, job.shard_id, job.base_version, root)
     )
     try:
-        train(
+        trained = train(
             job.base_model,
             job.shard_id,
             facts,
@@ -63,10 +64,17 @@ def run_once(
             _warn_lease_lost(job, lease_s, time.monotonic() - start)
         raise
     try:
-        return ledger.record_version(job)
+        recorded = ledger.record_version(job)
     except LeaseLost:
+        recorded = None
+    # Only now: nothing renews the lease here, and a paused terminal can hold up a line for long.
+    log.info(
+        "job %d trained %s shard %d version %d: %s",
+        job.id, job.base_model, job.shard_id, job.target_version, trained,
+    )
+    if recorded is None:
         _warn_lease_lost(job, lease_s, time.monotonic() - start)
-        return None
+    return recorded
 
 
 def _warn_lease_lost(job: Job, lease_s: float, ran_s: float) -> None:

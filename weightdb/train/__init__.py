@@ -36,6 +36,13 @@ class TrainResult:
     tokens_per_s: float
     peak_mem_bytes: int
 
+    def __str__(self) -> str:
+        """How the training went, for the log. It names no fact: a log would keep it after a delete."""
+        return (
+            f"{self.steps} steps, final loss {self.final_loss:.4f}, {self.tokens_per_s:.0f} tokens/s, "
+            f"peak GPU memory {self.peak_mem_bytes / 2**30:.2f} GiB, {self.seconds:.1f} s"
+        )
+
 
 class TrainShard(Protocol):
     """The signature train_shard and its stub share, for code that takes either."""

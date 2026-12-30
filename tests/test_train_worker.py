@@ -1,3 +1,4 @@
+import dataclasses
 import signal
 import subprocess
 import sys
@@ -109,6 +110,32 @@ def test_a_lease_that_was_held_is_never_logged_as_lost(ledger, clock, tmp_path, 
     clock.advance(LEASE_S)  # past the retry delay
     assert not run_once(ledger, "w1", train=loses_its_fact, root=tmp_path, lease_s=LEASE_S).accepted
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_a_version_is_recorded_before_its_training_is_logged(ledger, clock, tmp_path, monkeypatch):
+    """A terminal that is paused can hold up a line for longer than the lease."""
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    monkeypatch.setattr("weightdb.train.runner.log.info", lambda *args: clock.advance(LEASE_S + 1))
+    result = run_once(ledger, "w1", train=fake_train_shard, root=tmp_path, lease_s=LEASE_S)
+    assert result is not None and result.accepted
+
+
+def test_the_log_says_how_a_training_went_and_nothing_about_its_facts(ledger, tmp_path, caplog):
+    """A fact in the log would still be there after a delete."""
+
+    def train(*args, **kwargs):
+        return dataclasses.replace(
+            fake_train_shard(*args, **kwargs),
+            steps=125, final_loss=0.01234, tokens_per_s=4321.0, peak_mem_bytes=3 * 2**30, seconds=20.5,
+        )
+
+    caplog.set_level("INFO", "weightdb")
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    run_once(ledger, "w1", train=train, root=tmp_path)
+    assert caplog.messages == [
+        f"job 1 trained {MODEL} shard 0 version 1: 125 steps, final loss 0.0123, 4321 tokens/s, "
+        "peak GPU memory 3.00 GiB, 20.5 s"
+    ]
 
 
 def test_the_ledger_refuses_a_stale_worker_and_a_second_record(ledger, clock, tmp_path):
