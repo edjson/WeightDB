@@ -12,7 +12,7 @@ from weightdb.ledger import LeaseLost
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.shards import shard_path
 from weightdb.train.fake import fake_train_shard
-from weightdb.train.runner import run_once
+from weightdb.train.runner import RECORD_TRIES, run_once
 from weightdb.train.worker import serve_jobs
 from weightdb.train.worker_check import REPO, Run, check_worker
 from weightdb.types import JobState
@@ -222,6 +222,67 @@ def test_the_ledger_refuses_a_stale_worker_and_a_second_record(ledger, clock, tm
     assert not ledger.swap_in(MODEL, 0, stale_version)
     assert ledger.swap_in(MODEL, 0, retry.target_version)
     assert ledger.shard_state(MODEL, 0).live_version == retry.target_version
+
+
+def test_a_training_that_finishes_while_the_ledger_is_busy_is_recorded(ledger, clock, tmp_path, monkeypatch):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    record, tries = ledger.record_version, []
+
+    def busy(job):
+        tries.append(job)
+        clock.advance(LEASE_S - 1)  # so the lease has to be renewed between two tries
+        if len(tries) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return record(job)
+
+    versions = ledger.versions
+
+    def busy_too(*args):  # the look for the version fails as well, once
+        monkeypatch.setattr(ledger, "versions", versions)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ledger, "record_version", busy)
+    monkeypatch.setattr(ledger, "versions", busy_too)
+    result = run_once(ledger, "w1", train=fake_train_shard, root=tmp_path, lease_s=LEASE_S)
+    assert result is not None and result.accepted and len(tries) == 2
+    assert ledger.shard_state(MODEL, 0).ready_version == result.version == 1
+
+
+def test_an_error_after_the_version_was_recorded_is_not_a_lost_lease(ledger, tmp_path, monkeypatch, caplog):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    record = ledger.record_version
+
+    def fails_after_the_commit(job):
+        record(job)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(ledger, "record_version", fails_after_the_commit)
+    result = run_once(ledger, "w1", train=fake_train_shard, root=tmp_path)
+    assert result is not None and result.accepted and result.version == 1
+    assert [v.version for v in ledger.versions(MODEL, 0)] == [1]
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_run_once_gives_up_on_a_ledger_that_stays_busy(ledger, tmp_path, monkeypatch):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    assert run_once(ledger, "w1", train=fake_train_shard, root=tmp_path).accepted
+    ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    tries = []
+
+    def busy(job, **kwargs):
+        tries.append(job)
+        raise sqlite3.OperationalError("database is locked")
+
+    def train(*args, **kwargs):
+        result = fake_train_shard(*args, **kwargs)
+        monkeypatch.setattr(ledger, "renew_lease", busy)
+        return result
+
+    monkeypatch.setattr(ledger, "record_version", busy)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        run_once(ledger, "w1", train=train, root=tmp_path)
+    assert len(tries) == 2 * RECORD_TRIES - 1  # with a heartbeat between two tries
+    assert [v.version for v in ledger.versions(MODEL, 0)] == [1]  # and the older one is not taken for it
 
 
 def test_a_fault_that_outlasts_several_attempts_still_ends_in_a_version(tmp_path):
