@@ -154,10 +154,11 @@ section {
   grid-column: 1 / -1;
 }
 
-/* The charts sit side by side when the window is wide enough for both. */
+/* The charts sit side by side when the window is wide enough for both. A window narrower than
+   one of them makes them smaller, not the page wider than the window. */
 #results-section {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(520px, 100%), 1fr));
   gap: 0 24px;
   align-items: start;
 }

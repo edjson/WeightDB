@@ -408,6 +408,13 @@ def run(args: argparse.Namespace) -> int:
         shot("dark-mode")
         page.emulate_media(color_scheme="light")
 
+        print("the page in a narrow window")
+        page.set_viewport_size({"width": 390, "height": 844})
+        width = page.evaluate("() => document.documentElement.scrollWidth")
+        checks.expect(width <= 390, f"the page is no wider than the window: {width} of 390 pixels")
+        shot("narrow-window")
+        page.set_viewport_size({"width": 1280, "height": 960})
+
         print("the event-diff function on snapshots it never saw")
         diff_cases(page, checks)
 
