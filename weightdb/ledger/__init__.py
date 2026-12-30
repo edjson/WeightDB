@@ -30,6 +30,13 @@ Rules every implementation keeps:
   swap_in makes it live, and a cold one lifts the quarantine. A delete drops a ready
   version, because it was trained before the delete. Discarded and dropped files never
   go live.
+- queue_rebuild has one shard of one model trained from scratch though no fact changed: for a
+  lost file, say, or a version that answers badly. It makes sure that a cold job is waiting,
+  which may run at once even if its last attempt failed. A running job goes on as ever, and the
+  rebuild comes after it. With quarantine=True nothing from before the call goes live any more,
+  as after a delete: the shard is quarantined, its ready version is dropped, and its running job
+  is discarded, so that attempt has lost its lease. That holds for a cold job too, because its
+  version would lift the quarantine. last_write_at and last_delete_at stay as they are.
 - A lease belongs to one attempt: the Job that claim_job returned. renew_lease,
   record_version and fail_job take that Job, and fail once a newer claim of the same job
   exists, even by a worker with the same id.
@@ -163,7 +170,13 @@ class Ledger(Protocol):
     def swap_in(self, base_model: str, shard_id: int, version: int) -> bool:
         """The swap watcher has preloaded `version`: make it the live version. A cold version
         also lifts the quarantine. Returns False and changes nothing unless `version` is the
-        shard's ready version: a newer one replaced it, or a delete dropped it."""
+        shard's ready version: a newer one replaced it, or a quarantine dropped it."""
+        ...
+
+    def queue_rebuild(self, base_model: str, shard_id: int, *, quarantine: bool = False) -> Job:
+        """Queue a cold job for this shard of this model, without a write. Returns the job that
+        waits. The shard answers as before until the rebuild is live. With quarantine it answers
+        nothing until then, as after a delete."""
         ...
 
     # Jobs (trainer).

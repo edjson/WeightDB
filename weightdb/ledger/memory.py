@@ -212,6 +212,31 @@ class MemoryLedger:
                 shard.quarantined = False
             return True
 
+    def queue_rebuild(self, base_model: str, shard_id: int, *, quarantine: bool = False) -> Job:
+        with self._lock:
+            key = self._key(base_model, shard_id)
+            t = self._tick()
+            if quarantine:
+                shard = self._shards[key]
+                for job in list(self._jobs.values()):
+                    if (job.base_model, job.shard_id) == key and (
+                        job.state is JobState.RUNNING
+                        or (job.state is JobState.DONE and job.target_version == shard.ready_version)
+                    ):
+                        self._jobs[job.id] = replace(
+                            job,
+                            state=JobState.DISCARDED,
+                            finished_at=t if job.finished_at is None else job.finished_at,
+                            lease_expires_at=None,
+                            error="the shard was quarantined for a rebuild before the version went live",
+                        )
+                shard.quarantined, shard.ready_version = True, None
+            waiting = self._pending(*key)
+            if waiting is None:
+                waiting = Job(len(self._jobs) + 1, *key, JobKind.COLD, JobState.PENDING, created_at=t)
+            self._jobs[waiting.id] = replace(waiting, kind=JobKind.COLD, retry_at=None)
+            return self._jobs[waiting.id]
+
     # Jobs
 
     def claim_job(

@@ -14,7 +14,7 @@ class JobKind(StrEnum):
     """Start from the shard's last version trained from a fresh LoRA. Inserts and updates queue
     these."""
     COLD = "cold"
-    """Start from a fresh LoRA and never read an old shard. Deletes queue these."""
+    """Start from a fresh LoRA and never read an old shard. Deletes and queue_rebuild queue these."""
 
 
 class JobState(StrEnum):
@@ -23,8 +23,9 @@ class JobState(StrEnum):
     DONE = "done"
     """The job's version was recorded. It goes live once the swap watcher swaps it in."""
     DISCARDED = "discarded"
-    """The job's version could hold a deleted fact, so it never goes live: it was discarded
-    when recorded, or dropped by a delete while it waited to be swapped in."""
+    """The job's version could hold a deleted fact, or is from before queue_rebuild quarantined the
+    shard, so it never goes live: it was discarded when recorded, dropped while it waited to be
+    swapped in, or stopped while it trained."""
     FAILED = "failed"
     """The attempt failed, or its lease ran out, while a newer job for the shard was waiting,
     so it merged into that one. A job is never given up on: see weightdb.ledger."""
@@ -109,7 +110,7 @@ class ShardVersion:
     """When it was recorded."""
     live_at: float | None = None
     """When the swap watcher swapped it in. None if it hasn't been, or never will be because
-    a newer version replaced it or a delete dropped it first."""
+    a newer version replaced it or a quarantine dropped it first."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,11 +124,12 @@ class ShardState:
     live_snapshot_at: float | None
     ready_version: int | None
     """Recorded, not swapped in yet. The swap watcher preloads it, then calls swap_in. A
-    newer recorded version replaces it, and a delete drops it."""
+    newer recorded version replaces it, and a quarantine drops it."""
     quarantined: bool
-    """The shard may hold a deleted fact, so it answers nothing until a clean rebuild is
-    swapped in."""
+    """The shard may hold a deleted fact, or queue_rebuild took it out of service. It answers
+    nothing until a clean rebuild is swapped in."""
     last_delete_at: float | None
+    """The last delete in this shard. queue_rebuild deletes no fact, so it leaves this as it is."""
     last_write_at: float | None
     """The last insert, update or delete in this shard."""
     pending: JobKind | None

@@ -49,7 +49,7 @@ class Outcome(StrEnum):
     SWAPPED = "swapped"
     """Preloaded, then made live."""
     DROPPED = "dropped"
-    """Preloaded, but swap_in refused it: a newer version replaced it or a delete dropped it."""
+    """Preloaded, but swap_in refused it: a newer version replaced it or a quarantine dropped it."""
     SKIPPED = "skipped"
     """It failed to preload, for a new reason. The live version keeps answering."""
     RELEASED = "released"
