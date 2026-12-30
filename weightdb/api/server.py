@@ -149,9 +149,9 @@ async def _invalid(request: Request, exc: RequestValidationError) -> JSONRespons
 
 
 class _StrictRequest(Request):
-    """A request that refuses a body that is too long, or that Python cannot read. FastAPI answers an
-    HTTPException raised here with its status and message. It turns most other errors into a 400
-    that does not say what is wrong."""
+    """A request that refuses a body that is too long, that Python cannot read, or that gives a field
+    twice. FastAPI answers an HTTPException raised here with its status and message. It turns most
+    other errors into a 400 that does not say what is wrong."""
 
     async def stream(self):
         size = 0
@@ -163,7 +163,7 @@ class _StrictRequest(Request):
 
     async def json(self) -> object:
         try:
-            return json.loads(await self.body())
+            return json.loads(await self.body(), object_pairs_hook=_once)
         except json.JSONDecodeError:
             raise  # FastAPI answers this with a 422 that says where the mistake is
         except UnicodeDecodeError:
@@ -172,6 +172,16 @@ class _StrictRequest(Request):
             raise HTTPException(422, "the body is nested too deeply") from None
         except ValueError:  # an integer of more digits than Python reads
             raise HTTPException(422, "the body has a number with too many digits") from None
+
+
+def _once(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object's fields. By itself, json.loads() takes the last of two with the same name."""
+    fields = {}
+    for name, value in pairs:
+        if name in fields:
+            raise HTTPException(422, f"the body gives the field {name!r} twice")
+        fields[name] = value
+    return fields
 
 
 class _StrictRoute(routing.APIRoute):

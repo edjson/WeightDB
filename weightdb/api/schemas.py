@@ -9,7 +9,7 @@
     POST   /ask              AskIn       -> 200 AnswerOut
     GET    /state                        -> 200 StateOut         what the dashboard polls
 
-A body is JSON of at most MAX_BODY_BYTES bytes. A longer one gets a 413.
+A body is JSON that gives each field once, in at most MAX_BODY_BYTES bytes. A longer one gets a 413.
 
 Errors use FastAPI's {"detail": "..."}: 404 no such (live) fact, 409 a live fact already
 has that subject and relation, 422 invalid body or parameters.

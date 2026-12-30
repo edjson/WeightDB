@@ -297,6 +297,20 @@ def test_a_body_that_python_cannot_read_is_422_and_says_why(client, value, why):
     assert (r.status_code, r.json()["detail"]) == (422, why)
 
 
+@pytest.mark.parametrize(
+    ("path", "body", "name"),
+    [
+        ("/facts", b'{"subject": "Ada", "relation": "r", "object": "London", "object": "Paris"}', "object"),
+        ("/ask", b'{"question": "Who?", "\\u0071uestion": "Where?"}', "question"),
+        ("/ask", b'{"\\ud800": 1, "\\ud800": 2}', "\\ud800"),  # a name that UTF-8 cannot hold
+    ],
+)
+def test_a_field_given_twice_is_422_and_named(client, path, body, name):
+    r = post(client, path, body)
+    assert (r.status_code, r.json()["detail"]) == (422, f"the body gives the field '{name}' twice")
+    assert client.get("/facts").json() == []
+
+
 def test_ask_uses_the_live_shard_version(client, ledger, tmp_path):
     client.post("/facts", json=ADA)
     before = ask(client, Q_BORN)
