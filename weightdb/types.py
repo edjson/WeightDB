@@ -92,7 +92,8 @@ class Job:
     error: str | None = None
     """Why the job failed or was discarded, or why its last attempt ended."""
     retry_at: float | None = None
-    """A pending job whose last attempt failed is not claimed before this time."""
+    """A pending job is not claimed before this time, because its last attempt failed, or lost
+    its lease and was not the first."""
 
 
 @dataclass(frozen=True, slots=True)

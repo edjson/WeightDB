@@ -400,7 +400,7 @@ def test_renewing_keeps_the_lease(ledger, clock):
     assert ledger.record_version(job).accepted
 
 
-def test_an_expired_lease_is_lost_and_the_job_requeued_at_once_however_often(ledger, clock):
+def test_an_expired_lease_is_lost_and_the_job_requeued_at_once(ledger, clock):
     ledger.insert_fact(subject_in(1), "r", "o")
     job = claim(ledger, "w1", lease_s=10)
     clock.advance(11)
@@ -410,11 +410,29 @@ def test_an_expired_lease_is_lost_and_the_job_requeued_at_once_however_often(led
 
     again = claim(ledger, "w2", lease_s=10)
     assert (again.id, again.worker_id, again.attempts, again.target_version) == (job.id, "w2", 2, 2)
-    for worker in ("w3", "w4", "w5"):
+    assert ledger.record_version(again).accepted
+
+
+def test_a_job_that_loses_its_lease_again_waits_like_a_failed_one_and_lets_others_go_first(ledger, clock):
+    for shard_id in (1, 2):
+        ledger.insert_fact(subject_in(shard_id), "r", "o")
+    for _ in range(2):
+        job = claim(ledger, lease_s=10)
+        assert job.shard_id == 1
         clock.advance(11)
-        again = claim(ledger, worker, lease_s=10)
-        assert again is not None and again.id == job.id
-    assert again.attempts == 5 and ledger.record_version(again).accepted
+    assert record(ledger).shard_id == 2
+    for delay in (2, 4, 5, 5):
+        [waiting] = ledger.jobs(base_model="model-a", state=JobState.PENDING)
+        assert (waiting.id, waiting.error) == (job.id, "lease expired")
+        assert waiting.retry_at == pytest.approx(clock() + delay, abs=1e-3)
+        clock.advance(delay - 0.01)
+        assert claim(ledger) is None
+        clock.advance(0.02)
+        assert claim(ledger, lease_s=10).id == job.id
+        clock.advance(11)
+        assert claim(ledger) is None
+    clock.advance(5.01)
+    assert ledger.record_version(claim(ledger)).accepted
 
 
 def test_a_failed_job_waits_longer_after_each_failure_and_is_never_given_up(ledger, clock):
@@ -433,7 +451,7 @@ def test_a_failed_job_waits_longer_after_each_failure_and_is_never_given_up(ledg
     assert ledger.record_version(claim(ledger)).accepted
 
 
-@pytest.mark.parametrize("steps", [("fail", "delete"), ("delete", "fail")])
+@pytest.mark.parametrize("steps", [("fail", "delete"), ("delete", "fail"), ("delete", "lose the lease")])
 def test_a_rebuild_does_not_take_over_the_wait_of_a_warm_job(ledger, clock, steps):
     fact = ledger.insert_fact(subject_in(1), "r", "o")
     ledger.fail_job(claim(ledger), "out of memory")
@@ -442,8 +460,10 @@ def test_a_rebuild_does_not_take_over_the_wait_of_a_warm_job(ledger, clock, step
     for step in steps:
         if step == "delete":
             ledger.delete_fact(fact.id)
-        else:
+        elif step == "fail":
             ledger.fail_job(job, "out of memory")
+        else:
+            clock.advance(61)
     rebuild = claim(ledger)
     assert (rebuild.kind, rebuild.attempts) == (JobKind.COLD, 3)
     ledger.fail_job(rebuild, "out of memory")

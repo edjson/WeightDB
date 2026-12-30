@@ -38,9 +38,11 @@ Rules every implementation keeps:
   delete queued can be claimed at once. It takes over the claim count, less the claim that
   was stopped, so that a rebuild that always fails still waits longer each time. A delete
   after the last heartbeat is left to record_version.
-- A lease that runs out is lost. The job goes back in the queue at once, and the old
-  attempt's later calls about it fail. A dead worker is not the job's fault, and the lease
-  itself spaces those retries out.
+- A lease that runs out is lost. The job goes back in the queue, and the old attempt's later
+  calls about it fail. After its first claim a job can be claimed again at once, because a dead
+  worker is not the job's fault. After any later claim it waits for retry_delay(), like a failed
+  one. Otherwise a job that goes longer than its lease without a heartbeat would be claimed
+  again and again, and the jobs behind it would never get their turn.
 - A failed attempt (fail_job) puts the job back in the queue too, but claim_job skips it
   until its retry_at: retry_delay() after the failure, doubling with each claim up to a cap.
   No job is given up on, so every fact ends up in a version once the fault clears, and a

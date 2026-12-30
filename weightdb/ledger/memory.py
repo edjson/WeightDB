@@ -383,7 +383,8 @@ class MemoryLedger:
     def _expire_leases(self, t: float) -> None:
         for job in list(self._jobs.values()):
             if job.state is JobState.RUNNING and job.lease_expires_at is not None and job.lease_expires_at <= t:
-                self._retry(job, t, "lease expired", None)
+                retry_at = None if job.attempts == 1 else t + retry_delay(job.attempts, *self._retry_s)
+                self._retry(job, t, "lease expired", retry_at)
 
     def _retry(self, job: Job, t: float, error: str, retry_at: float | None) -> None:
         """Put a running job back in the queue, not to be claimed before `retry_at`. If a

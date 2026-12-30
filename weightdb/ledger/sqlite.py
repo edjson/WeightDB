@@ -486,7 +486,9 @@ class SQLiteLedger:
             "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ? ORDER BY id", (t,)
         ).fetchall()
         for row in expired:
-            self._retry(db, _job(row), t, "lease expired", None)
+            job = _job(row)
+            retry_at = None if job.attempts == 1 else t + retry_delay(job.attempts, *self._retry_s)
+            self._retry(db, job, t, "lease expired", retry_at)
 
     def _retry(
         self, db: sqlite3.Connection, job: Job, t: float, error: str, retry_at: float | None
