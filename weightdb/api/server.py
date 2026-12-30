@@ -154,7 +154,10 @@ def main() -> int:
     p.add_argument("--cache-size", type=count, default=8, help="shard versions to keep loaded")
     p.add_argument("--generator", choices=("lora", "fake"), default="lora",
                    help="fake: answer from the fake trainer's shard files, with no model")
-    p.add_argument("--fallback-dirty", action="store_true")
+    p.add_argument("--fallback-dirty", action="store_true",
+                   help="until an insert or an update is trained and live, answer questions about its shard "
+                   "with the subject's facts in the prompt, as after a delete (default: the shard's last "
+                   "version answers, or the base model alone if there is none yet)")
     p.add_argument("--embedder", choices=("bge-small",),
                    help="check by this model, on the CPU, that a question asks for something its "
                    "subject's facts cover (default: naming the subject is enough)")
