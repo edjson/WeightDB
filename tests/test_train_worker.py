@@ -1,5 +1,6 @@
 import dataclasses
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -118,6 +119,63 @@ def test_a_version_is_recorded_before_its_training_is_logged(ledger, clock, tmp_
     monkeypatch.setattr("weightdb.train.runner.log.info", lambda *args: clock.advance(LEASE_S + 1))
     result = run_once(ledger, "w1", train=fake_train_shard, root=tmp_path, lease_s=LEASE_S)
     assert result is not None and result.accepted
+
+
+def test_a_delete_stops_the_training_that_it_voids_and_the_log_says_why(
+    ledger, clock, tmp_path, monkeypatch, caplog
+):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    gone = ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+
+    def train(*args, heartbeat, **kwargs):
+        assert heartbeat()
+        ledger.delete_fact(gone.id)
+        clock.advance(3)
+        return fake_train_shard(*args, heartbeat=heartbeat, **kwargs)
+
+    monkeypatch.setattr("weightdb.train.runner.time.monotonic", clock)
+    caplog.set_level("INFO", "weightdb")
+    assert run_once(ledger, "w1", train=train, root=tmp_path) is None
+    assert caplog.messages == [
+        f"job 1 on {MODEL} shard 0 was stopped after 3.0 s and discarded: "
+        "a fact in this shard was deleted after the job started"
+    ]
+    assert not shard_path(MODEL, 0, 1, tmp_path).exists()
+    rebuild = run_once(ledger, "w1", train=fake_train_shard, root=tmp_path)  # it does not have to wait
+    assert rebuild is not None and rebuild.accepted
+
+
+def test_a_lost_lease_is_logged_as_one_even_if_a_delete_stopped_the_next_attempt(
+    ledger, clock, tmp_path, caplog
+):
+    fact = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+
+    def train(*args, **kwargs):
+        clock.advance(LEASE_S + 1)
+        retry = ledger.claim_job("w2", lease_s=LEASE_S)
+        ledger.delete_fact(fact.id)
+        assert not ledger.renew_lease(retry)
+        return fake_train_shard(*args, **kwargs)
+
+    caplog.set_level("INFO", "weightdb")
+    assert run_once(ledger, "w1", train=train, root=tmp_path, lease_s=LEASE_S) is None
+    [said] = caplog.messages
+    assert said.startswith("job 1 lost its lease of 10 s: attempt 1 ")
+
+
+def test_an_error_of_the_ledger_does_not_hide_why_the_training_failed(ledger, clock, tmp_path, monkeypatch):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+
+    def busy(**kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def train(*args, **kwargs):
+        clock.advance(LEASE_S + 1)
+        monkeypatch.setattr(ledger, "jobs", busy)  # so it cannot say how the attempt ended
+        raise RuntimeError("out of memory")
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        run_once(ledger, "w1", train=train, root=tmp_path, lease_s=LEASE_S)
 
 
 def test_the_log_says_how_a_training_went_and_nothing_about_its_facts(ledger, tmp_path, caplog):

@@ -380,9 +380,18 @@ class SQLiteLedger:
             t = self._tick(db)
             self._expire_leases(db, t)
             held = _held(db, job)
-            if held is not None:
-                db.execute("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", (t + lease_s, held.id))
-            return held is not None
+            if held is None:
+                return False
+            if _refuse(db, held, t) is not None:
+                # The rebuild takes over the claim count, less the claim that is stopped here.
+                db.execute(
+                    "UPDATE jobs SET attempts = max(attempts, ?)"
+                    " WHERE state = 'pending' AND base_model = ? AND shard_id = ?",
+                    (held.attempts - 1, held.base_model, held.shard_id),
+                )
+                return False
+            db.execute("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", (t + lease_s, held.id))
+            return True
 
     def record_version(self, job: Job) -> RecordResult:
         with self._write() as db:
@@ -637,18 +646,25 @@ def _lease_lost(claimed: Job) -> LeaseLost:
     )
 
 
-def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
-    """Make the running job's version the shard's ready version, or discard it."""
-    assert job.started_at is not None and job.target_version is not None
+def _refuse(db: sqlite3.Connection, job: Job, t: float) -> str | None:
+    """Discard the running job if its version must never go live. Returns why, or None."""
+    assert job.started_at is not None
     shard = _shard(db, job.base_model, job.shard_id)
     if shard["last_delete_at"] is not None and job.started_at <= shard["last_delete_at"]:
         reason = "a fact in this shard was deleted after the job started"
     elif shard["quarantined"] and job.kind is JobKind.WARM:
         reason = "the shard is quarantined, and only a cold rebuild can lift that"
     else:
-        reason = None
+        return None
+    _finish(db, job.id, JobState.DISCARDED, t, reason)
+    return reason
+
+
+def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
+    """Make the running job's version the shard's ready version, or discard it."""
+    assert job.started_at is not None and job.target_version is not None
+    reason = _refuse(db, job, t)
     if reason is not None:
-        _finish(db, job.id, JobState.DISCARDED, t, reason)
         return RecordResult(job.id, job.target_version, accepted=False, reason=reason)
 
     db.execute(

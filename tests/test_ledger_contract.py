@@ -333,6 +333,51 @@ def test_a_delete_during_a_warm_build_discards_it_and_only_a_cold_rebuild_lifts_
     assert ledger.shard_state("model-b", 3).quarantined
 
 
+@pytest.mark.parametrize("kind", [JobKind.WARM, JobKind.COLD])
+def test_a_delete_ends_the_running_job_at_its_next_heartbeat_and_the_rebuild_can_start(ledger, kind):
+    first, second = [ledger.insert_fact(subject_in(2), relation, "o") for relation in ("r1", "r2")]
+    if kind is JobKind.COLD:
+        ledger.delete_fact(first.id)
+    job = claim(ledger)
+    ledger.insert_fact(subject_in(2), "r3", "o")
+    ledger.delete_fact(ledger.insert_fact(subject_in(1), "r", "o").id)
+    assert job.kind is kind and ledger.renew_lease(job)  # its own shard lost no fact
+
+    ledger.delete_fact(second.id)
+    assert claim(ledger, "w2").shard_id == 1  # shard 2 still has a running job
+    assert not ledger.renew_lease(job)
+    [ended] = ledger.jobs(state=JobState.DISCARDED)
+    assert ended.id == job.id and "deleted" in ended.error
+    assert ended.finished_at is not None and ended.lease_expires_at is None
+    with pytest.raises(LeaseLost):
+        ledger.record_version(job)
+    rebuild = record(ledger)
+    assert (rebuild.shard_id, rebuild.kind, rebuild.attempts) == (2, JobKind.COLD, 1)
+    assert not ledger.shard_state("model-a", 2).quarantined
+
+
+def test_a_rebuild_goes_on_counting_the_failures_before_the_one_that_a_delete_stopped(ledger, clock):
+    first, second = [ledger.insert_fact(subject_in(2), relation, "o") for relation in ("r1", "r2")]
+    ledger.delete_fact(first.id)
+    for delay in (1, 2):
+        ledger.fail_job(claim(ledger), "out of memory")
+        clock.advance(delay + 0.01)
+    job = claim(ledger)
+    ledger.delete_fact(second.id)
+    ledger.insert_fact(subject_in(1), "r", "o")
+    assert not ledger.renew_lease(job)
+    waiting = ledger.jobs(state=JobState.PENDING)
+    assert [j.attempts for j in waiting] == [0, 2, 0, 0]  # only this shard's rebuild, and only this model's
+    rebuild = claim(ledger)  # at once, and as the third claim, because the stopped one did not fail
+    assert (rebuild.kind, rebuild.attempts) == (JobKind.COLD, 3) and rebuild.id != job.id
+    record(ledger)  # shard 1
+    ledger.fail_job(rebuild, "out of memory")
+    clock.advance(3.99)
+    assert claim(ledger) is None  # third failure: 4 s
+    clock.advance(0.02)
+    assert claim(ledger).id == rebuild.id
+
+
 def test_a_cold_rebuild_that_started_before_a_later_delete_is_discarded(ledger):
     a = ledger.insert_fact(subject_in(2), "r", "o")
     b = ledger.insert_fact(subject_in(2, "q"), "r", "o")

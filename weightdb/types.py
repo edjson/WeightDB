@@ -24,7 +24,8 @@ class JobState(StrEnum):
     """The job's version was recorded. It goes live once the swap watcher swaps it in."""
     DISCARDED = "discarded"
     """The job's version could hold a deleted fact, so it never goes live: it was discarded
-    when recorded, or dropped by a delete while it waited to be swapped in."""
+    when recorded, dropped by a delete while it waited to be swapped in, or stopped while it
+    trained."""
     FAILED = "failed"
     """The attempt failed, or its lease ran out, while a newer job for the shard was waiting,
     so it merged into that one. A job is never given up on: see weightdb.ledger."""

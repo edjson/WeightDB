@@ -258,6 +258,12 @@ class MemoryLedger:
                 held = self._held(job)
             except LeaseLost:
                 return False
+            if self._refuse(held, t) is not None:
+                rebuild = self._pending(held.base_model, held.shard_id)
+                assert rebuild is not None  # the delete queued it
+                # It takes over the claim count, less the claim that is stopped here.
+                self._jobs[rebuild.id] = replace(rebuild, attempts=max(rebuild.attempts, held.attempts - 1))
+                return False
             self._jobs[job.id] = replace(held, lease_expires_at=t + lease_s)
             return True
 
@@ -268,17 +274,8 @@ class MemoryLedger:
             job = self._held(job)
             job_id = job.id
             assert job.started_at is not None and job.target_version is not None
-            shard = self._shards[job.base_model, job.shard_id]
-            if shard.last_delete_at is not None and job.started_at <= shard.last_delete_at:
-                reason = "a fact in this shard was deleted after the job started"
-            elif shard.quarantined and job.kind is JobKind.WARM:
-                reason = "the shard is quarantined, and only a cold rebuild can lift that"
-            else:
-                reason = None
+            reason = self._refuse(job, t)
             if reason is not None:
-                self._jobs[job_id] = replace(
-                    job, state=JobState.DISCARDED, finished_at=t, lease_expires_at=None, error=reason
-                )
                 return RecordResult(job_id, job.target_version, accepted=False, reason=reason)
 
             self._versions[job.base_model, job.shard_id].append(
@@ -292,7 +289,7 @@ class MemoryLedger:
                     created_at=t,
                 )
             )
-            shard.ready_version = job.target_version
+            self._shards[job.base_model, job.shard_id].ready_version = job.target_version
             self._jobs[job_id] = replace(
                 job, state=JobState.DONE, finished_at=t, lease_expires_at=None
             )
@@ -436,6 +433,21 @@ class MemoryLedger:
                 "no longer holds the lease"
             )
         return job
+
+    def _refuse(self, job: Job, t: float) -> str | None:
+        """Discard the running job if its version must never go live. Returns why, or None."""
+        assert job.started_at is not None
+        shard = self._shards[job.base_model, job.shard_id]
+        if shard.last_delete_at is not None and job.started_at <= shard.last_delete_at:
+            reason = "a fact in this shard was deleted after the job started"
+        elif shard.quarantined and job.kind is JobKind.WARM:
+            reason = "the shard is quarantined, and only a cold rebuild can lift that"
+        else:
+            return None
+        self._jobs[job.id] = replace(
+            job, state=JobState.DISCARDED, finished_at=t, lease_expires_at=None, error=reason
+        )
+        return reason
 
     def _start(self, job: Job, t: float) -> int | None:
         """The version a warm job claimed at `t` starts from. None is a fresh LoRA."""
