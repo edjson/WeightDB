@@ -2,6 +2,7 @@
 
 import threading
 from collections.abc import Iterator
+from contextlib import nullcontext
 
 import pytest
 
@@ -49,6 +50,16 @@ def subject_in(shard_id: int, tag: str = "") -> str:
 
 def claim(ledger, worker="w", **kwargs):
     return ledger.claim_job(worker, base_model="model-a", **kwargs)
+
+
+def everything(ledger):
+    """All that a caller can read: every fact, job, shard and version."""
+    shards = [(model, shard_id) for model in MODELS for shard_id in range(NUM_SHARDS)]
+    return (
+        ledger.facts_changed_after(float("-inf")),
+        ledger.jobs(),
+        [(ledger.shard_state(*shard), ledger.versions(*shard)) for shard in shards],
+    )
 
 
 def test_satisfies_the_protocol(ledger):
@@ -154,6 +165,31 @@ def test_a_write_that_fails_inside_a_snapshot_changes_nothing(ledger):
             ledger.update_fact(999, "Paris")
         bob = ledger.insert_fact("Bob", "born in", "Paris")
     assert ledger.facts_as_of() == [ada, bob]
+
+
+@pytest.mark.parametrize("in_snapshot", [False, True])
+@pytest.mark.parametrize("kind", ["insert", "update", "delete"])
+def test_a_write_whose_jobs_cannot_be_queued_changes_nothing(ledger, monkeypatch, kind, in_snapshot):
+    fact = ledger.insert_fact(subject_in(1), "r", "o")
+    assert ledger.record_version(claim(ledger)).accepted  # ready, so a delete would drop it
+    write = {
+        "insert": lambda: ledger.insert_fact(subject_in(1), "r2", "o"),
+        "update": lambda: ledger.update_fact(fact.id, "o2"),
+        "delete": lambda: ledger.delete_fact(fact.id),
+    }[kind]
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    before = everything(ledger)
+    with ledger.snapshot() if in_snapshot else nullcontext(), monkeypatch.context() as patch:
+        # _queue() asks for the job that waits already, so it stops halfway.
+        patch.setattr(MemoryLedger, "_pending", fail)
+        patch.setattr("weightdb.ledger.sqlite._pending", fail)
+        with pytest.raises(OSError):
+            write()
+    assert everything(ledger) == before
+    write()  # goes through once the fault is gone
 
 
 @pytest.mark.parametrize("fact_id", [2**63, -(2**63) - 1, 10**30])

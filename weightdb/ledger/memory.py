@@ -106,8 +106,8 @@ class MemoryLedger:
             t = self._tick()
             shard_id = shard_for(subject, self._num_shards)
             fact = Fact(len(self._facts) + 1, subject, relation, object, shard_id, t)
-            self._put(fact)
             self._queue(shard_id, JobKind.WARM, t)
+            self._put(fact)
             return fact
 
     def update_fact(self, fact_id: int, object: str) -> Fact:
@@ -116,9 +116,9 @@ class MemoryLedger:
             old = self._live_fact(fact_id)
             t = self._tick()
             new = replace(old, id=len(self._facts) + 1, object=object, created_at=t)
+            self._queue(old.shard_id, JobKind.WARM, t)
             self._put(replace(old, deleted_at=t, replaced_by=new.id))
             self._put(new)
-            self._queue(old.shard_id, JobKind.WARM, t)
             return new
 
     def delete_fact(self, fact_id: int) -> Fact:
@@ -126,7 +126,7 @@ class MemoryLedger:
             old = self._live_fact(fact_id)
             t = self._tick()
             ended = replace(old, deleted_at=t)
-            self._put(ended)
+            self._queue(old.shard_id, JobKind.COLD, t)
             for model in self._models:
                 shard = self._shards[model, old.shard_id]
                 shard.quarantined = True
@@ -139,7 +139,7 @@ class MemoryLedger:
                         error="a fact in this shard was deleted before the version went live",
                     )
                     shard.ready_version = None
-            self._queue(old.shard_id, JobKind.COLD, t)
+            self._put(ended)  # last, so that a fact never ends while its shard still answers
             return ended
 
     # Reads
@@ -372,11 +372,13 @@ class MemoryLedger:
         )
 
     def _queue(self, shard_id: int, kind: JobKind, t: float) -> None:
-        """Make sure every active model has a job of at least `kind` waiting for this shard."""
+        """Make sure every active model has a job of at least `kind` waiting for this shard.
+        Each write does this before it changes a fact, because there is no rollback here: a
+        change without its jobs might never be trained, while a spare job does no harm."""
         for model in self._models:
-            self._shards[model, shard_id].last_write_at = t
             needed = JobKind.COLD if self._shards[model, shard_id].quarantined else kind
             pending = self._pending(model, shard_id)
+            self._shards[model, shard_id].last_write_at = t
             if pending is None:
                 job = Job(len(self._jobs) + 1, model, shard_id, needed, JobState.PENDING, created_at=t)
                 self._jobs[job.id] = job
