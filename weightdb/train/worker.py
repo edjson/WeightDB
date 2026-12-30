@@ -9,8 +9,8 @@ of the process: loading inside the first job would run out that job's lease befo
 heartbeat. With no job waiting it sleeps --poll-s seconds. A job that fails goes back in the
 queue, and the ledger holds it back a little longer after each failure (weightdb.ledger).
 
-It refuses to start, exiting 2, if --db does not exist, if SQLiteLedger refuses the file, or if
---model is not one of the ledger's active models.
+It refuses to start, exiting 2, if --db does not exist or is empty, if SQLiteLedger refuses the
+file, or if --model is not one of the ledger's active models.
 
 Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0, even
 while the worker is still starting. A worker killed any harder records nothing: its lease
@@ -101,7 +101,8 @@ def main() -> int:
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-    if not Path(args.db).is_file():
+    # An empty file would become a ledger with the default settings. The server's flags decide on them.
+    if not Path(args.db).is_file() or os.path.getsize(args.db) == 0:
         p.error(
             f"no ledger at {args.db}. Create one by starting the API server on it: "
             f"py -m weightdb.api.server --db {args.db} --num-shards N"
