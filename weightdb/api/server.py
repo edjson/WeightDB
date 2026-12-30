@@ -168,6 +168,7 @@ def main() -> int:
 
     import uvicorn
 
+    from weightdb.api.health import add_health
     from weightdb.ledger.sqlite import SQLiteLedger
     from weightdb.serve.fake import FakeWorker
     from weightdb.serve.swap import SwapWatcher
@@ -195,6 +196,7 @@ def main() -> int:
                 ui=args.ui,
                 results=args.results,
             )
+            add_health(app, ledger, Path(args.db), Path(args.shards_root), watcher)
             uvicorn.run(app, host=args.host, port=args.port)
         finally:
             watcher.stop()

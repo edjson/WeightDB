@@ -80,6 +80,11 @@ class SwapWatcher:
         with self._step_lock:
             return dict(self._skipped)
 
+    @property
+    def running(self) -> bool:
+        """Whether the thread is at work, between start() and stop()."""
+        return self._thread is not None and self._thread.is_alive()
+
     def step(self) -> list[Swap]:
         """One poll of the ledger: swap in every ready version, release every cached version
         that is not live, and load every live version that is not cached, if the cache can
