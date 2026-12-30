@@ -110,10 +110,11 @@ class LoraGenerator:
         base_model: str,
         shard: ShardRef | None = None,
         max_new_tokens: int = 64,
+        on_turn: Callable[[], None] | None = None,
     ) -> TokenGeneration:
         """Greedy answer from the base model plus `shard`, if given. Loads the base model the
         first time and the shard file on a cache miss; latency_ms includes both, the merge, and
-        any wait for another call to finish."""
+        any wait for another call to finish. on_turn: see serve.Generator."""
         start = time.perf_counter()
         base, loaded, cache_hit = self._select(base_model, shard)
         enc = self._encode(base, messages)
@@ -132,6 +133,7 @@ class LoraGenerator:
                 pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
                 stopping_criteria=base.stopping,
             ),
+            on_turn,
         )
         new = tuple(out[0, prompt.shape[1] :].tolist())
         with base.tokenizer_lock:

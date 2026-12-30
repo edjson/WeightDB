@@ -8,12 +8,17 @@ from a FAISS index instead.
 from __future__ import annotations
 
 import time
+from functools import partial
 
 from weightdb.ledger import Ledger
 from weightdb.prompts import student_messages, teacher_messages
 from weightdb.router import TopicCheck, oracle_route, route
 from weightdb.serve import Generator, ShardRef
-from weightdb.types import Answer, AnswerSource
+from weightdb.types import Answer, AnswerSource, Fact, ShardState
+
+
+class _Deleted(Exception):
+    """A fact was deleted while the question waited for the model to answer it from that fact."""
 
 
 def answer(
@@ -39,38 +44,53 @@ def answer(
 
     topic_check: the router's (see router.route). A question that names a subject but asks for
     nothing its live facts cover then goes to the base model alone. Oracle routing never uses it.
+
+    The model answers one question at a time, so this one may have to wait for it. If a fact of
+    its shard is deleted meanwhile, or for the fallback a fact of its prompt, it starts over from
+    the ledger as it is then. So no answer that begins after a delete comes from a version or a
+    prompt that holds the fact.
     """
     start = time.perf_counter()
     model = base_model or ledger.active_models[0]
-    shard_id = version = shard = None
-    source = AnswerSource.BASE
-    messages = student_messages(question)
+    while True:
+        shard_id = version = shard = on_turn = None
+        source = AnswerSource.BASE
+        messages = student_messages(question)
 
-    # Everything below is as of asked_at. The ledger can look back at facts but not at shard
-    # states, so all of those are read together with the clock. The router comes after the
-    # snapshot: it takes its own lock before the ledger's, and a topic check can run for tens
-    # of milliseconds, which every writer would wait for.
-    with ledger.snapshot():
-        asked_at = ledger.now()
-        states = ledger.shard_states(model)
-    routed = (
-        route(question, ledger, as_of=asked_at, topic_check=topic_check)
-        if subject is None
-        else oracle_route(subject, ledger)
-    )
-    if routed is not None:
-        shard_id = routed.shard_id
-        state = states[shard_id]
-        if state.quarantined or (fallback_dirty and state.dirty):
-            live = ledger.facts_as_of(asked_at, subject=routed.subject)
-            messages = teacher_messages(question, live)
-            source = AnswerSource.FALLBACK
-        elif state.live_version is not None:
-            version = state.live_version
-            shard = ShardRef(model, shard_id, version)
-            source = AnswerSource.SHARD
+        # Everything below is as of asked_at. The ledger can look back at facts but not at shard
+        # states, so all of those are read together with the clock. The router comes after the
+        # snapshot: it takes its own lock before the ledger's, and a topic check can run for tens
+        # of milliseconds, which every writer would wait for.
+        with ledger.snapshot():
+            asked_at = ledger.now()
+            states = ledger.shard_states(model)
+        routed = (
+            route(question, ledger, as_of=asked_at, topic_check=topic_check)
+            if subject is None
+            else oracle_route(subject, ledger)
+        )
+        if routed is not None:
+            shard_id = routed.shard_id
+            state = states[shard_id]
+            if state.quarantined or (fallback_dirty and state.dirty):
+                live = ledger.facts_as_of(asked_at, subject=routed.subject)
+                messages = teacher_messages(question, live)
+                source = AnswerSource.FALLBACK
+                on_turn = partial(_refuse_after_a_delete, ledger, state, live)
+            elif state.live_version is not None:
+                version = state.live_version
+                shard = ShardRef(model, shard_id, version)
+                source = AnswerSource.SHARD
+                on_turn = partial(_refuse_after_a_delete, ledger, state)
 
-    gen = generator.generate(messages, base_model=model, shard=shard, max_new_tokens=max_new_tokens)
+        try:
+            gen = generator.generate(
+                messages, base_model=model, shard=shard, max_new_tokens=max_new_tokens, on_turn=on_turn
+            )
+        except _Deleted:
+            continue
+        break
+
     latency_ms = (time.perf_counter() - start) * 1000
     return Answer(
         gen.text,
@@ -83,3 +103,13 @@ def answer(
         latency_ms,
         cache_hit=gen.cache_hit,
     )
+
+
+def _refuse_after_a_delete(ledger: Ledger, state: ShardState, prompt: list[Fact] | None = None) -> None:
+    """Raises _Deleted if a fact was deleted after `state` was read: any fact of the shard, or
+    only one of those in the `prompt`, so that a stream of other deletes cannot hold up the
+    questions about a quarantined shard."""
+    if ledger.shard_state(state.base_model, state.shard_id).last_delete_at == state.last_delete_at:
+        return
+    if prompt is None or any(ledger.get_fact(f.id).deleted_at is not None for f in prompt):
+        raise _Deleted
