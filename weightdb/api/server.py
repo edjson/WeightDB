@@ -165,6 +165,8 @@ def main() -> int:
             load_model_config(slug)
         except (OSError, ValueError, KeyError) as e:
             p.error(f"--model {slug}: {e}")
+        if args.model.count(slug) > 1:
+            p.error(f"--model {slug} is given more than once, give each model once")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
     import uvicorn

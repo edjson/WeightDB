@@ -251,6 +251,26 @@ def test_a_topic_check_leaves_a_question_about_something_else_to_the_base_model(
     assert ask(client, Q_ELSE, subject="The World")["source"] == "shard"  # oracle routing
 
 
+@pytest.fixture
+def start(monkeypatch):
+    """Runs the server's command with the options given, up to the moment it would serve."""
+    monkeypatch.setattr("uvicorn.run", lambda app, **_: None)
+
+    def run(*options):
+        monkeypatch.setattr(sys, "argv", ["server", *map(str, options)])
+        return main()
+
+    return run
+
+
+def test_a_model_given_twice_is_refused_and_leaves_no_ledger_file(start, tmp_path, capsys):
+    db = tmp_path / "ledger.sqlite"
+    with pytest.raises(SystemExit) as exited:
+        start("--db", db, "--generator", "fake", "--model", MODEL, "--model", MODEL)
+    assert exited.value.code == 2 and f"--model {MODEL} is given more than once" in capsys.readouterr().err
+    assert not db.exists()
+
+
 def test_the_server_checks_topics_only_when_given_an_embedder_with_the_cut_of_its_model(
     one_cosine, tmp_path, monkeypatch
 ):
