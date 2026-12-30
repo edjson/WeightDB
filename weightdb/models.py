@@ -23,9 +23,18 @@ class LoraSettings:
     r: int
     alpha: int
     dropout: float
+    """Only 0 is allowed. torch draws the dropout masks from a generator that no job seeds, so the same
+    job would give other tensors each time. A rebuilt shard could then not be compared with that of a
+    database that never held the deleted fact."""
     target_modules: tuple[str, ...] | str
     """PEFT's two forms: module names, each matching the end of a module's full name, or one
     regex that must match the whole full name."""
+
+    def __post_init__(self) -> None:
+        if self.dropout != 0:
+            raise ValueError(
+                f"lora dropout must be 0, or the same job would give other tensors each time, got {self.dropout}"
+            )
 
 
 METHODS = ("sft", "distill")

@@ -59,6 +59,13 @@ def test_a_string_of_target_modules_is_kept_as_one_regex(tmp_path):
     assert load_model_config("m", tmp_path).lora.target_modules == r".*\.q_proj"
 
 
+@pytest.mark.parametrize("dropout", ["0.1", "-0.1", "nan"])
+def test_a_lora_dropout_is_refused_with_the_reason(tmp_path, dropout):
+    (tmp_path / "m.toml").write_text(f"{BASE}dropout = {dropout}")
+    with pytest.raises(ValueError, match="lora dropout must be 0, or the same job would give other tensors"):
+        load_model_config("m", tmp_path)
+
+
 def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     # Module names as Gemma4ForConditionalGeneration lists them.
     language = [f"model.language_model.layers.{i}.self_attn.{p}_proj" for i in (0, 14) for p in "qkvo"]
