@@ -105,7 +105,8 @@ To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. A
 ## Limits
 
 - **An update is not instant.** In the grid the median write took 32.5 to 261 seconds to show, depending on the model and the dataset. Until then a question gets the old value.
-- **A question has to name its subject, as it is stored.** "Who wrote Dune?" finds the facts about Dune. "Where was Lovelace born?" does not find those about Ada Lovelace. A caller that knows the subject can send it as `subject` instead. "Who is the author born in Santiago?" finds nothing, and the base model answers alone.
+- **A question has to name its subject, as it is stored.** "Who wrote Dune?" finds the facts about Dune. "Where was Lovelace born?" does not find those about Ada Lovelace. A caller that knows the subject can send it as `subject`. That only picks the shard, though: while the shard answers, the model sees the question alone. "Who is the author born in Santiago?" finds nothing, and the base model answers alone.
+- **Only English was tested.** A stored name is found only where spaces or punctuation set it off. Japanese, Chinese and Thai put no spaces between words, so there the router usually misses it.
 - **One shard answers a question.** A question that needs facts from two shards is not supported.
 - **Only what you inserted can be deleted.** What the base model learned in its own training stays.
 - **A delete does not remove what other facts imply.** The fact leaves the weights. If the facts you keep still suggest it, the model can still say it. After a tenth of a shard's facts were deleted, 24 to 34 of 72 answers about them were still right in other words, against 7 to 19 from the base model alone. [The results page](docs/results.md#deletes) has examples.
