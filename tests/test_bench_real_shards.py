@@ -72,6 +72,7 @@ def bench(tofu, loads, tmp_path, monkeypatch):
     for module in (worker, trainer):
         monkeypatch.setattr(module, "load_model_config", lambda slug: CONFIG)
         monkeypatch.setattr(module, "load_base_model", load_from(module))
+    monkeypatch.setattr(command, "load_model_config", lambda slug: CONFIG)
     monkeypatch.setattr(weightdb.train, "_trainer", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setitem(command.LOADERS, "tofu", lambda: tofu)
@@ -193,7 +194,7 @@ def test_long_context_asks_only_a_prompt_that_fits_in_the_models_own_tokens(
     tokens = len(tok(render(tok, teacher_messages(fact.question, [fact])), add_special_tokens=False).input_ids)
     value = tokens - over if limit == "--budget" else CONTEXT - tokens + over
 
-    out = bench("--workloads", "C", "--systems", "long-context", "--ops", "1", limit, str(value))
+    out = bench("--workloads", "C", "--systems", "long-context", "--facts", "1", "--ops", "1", limit, str(value))
     [row] = read(out / "C-long-context.csv")
     assert (row["source"], row["detail"]) == ("over_budget" if over else "prompt", f"facts=1 tokens={tokens}")
     assert loads == [("weightdb.serve.worker", False)]  # nothing trains, so no second copy

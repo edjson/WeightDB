@@ -443,11 +443,44 @@ def test_a_run_asks_for_as_many_new_tokens_as_the_dataset_needs(tofu, tmp_path, 
     assert "up to 32 new tokens" in capsys.readouterr().out
 
 
+def test_the_fake_generator_runs_for_a_model_without_a_config(tofu, tmp_path, monkeypatch):
+    args = ["--ops", "5", "--workloads", "C", "--systems", "weightdb", "--model", "my-model"]
+    assert cli(tofu, monkeypatch, *args, "--out", str(tmp_path / "run")) == 0
+
+
 def test_a_run_refuses_an_answer_of_no_tokens(tofu, tmp_path, monkeypatch):
     """0 asked for no tokens at all; it must not fall back to the dataset's own budget."""
     args = ["--ops", "5", "--workloads", "C", "--systems", "rag", "--out", str(tmp_path / "zero")]
     with pytest.raises(SystemExit):
         cli(tofu, monkeypatch, *args, "--max-new-tokens", "0")
+
+
+@pytest.mark.parametrize("wrong", [
+    ["--facts", "0"], ["--facts", "-1"], ["--ops", "-1"], ["--top-k", "0"], ["--budget", "0"], ["--shards", "0"],
+    ["--max-new-tokens", "0"], ["--authors", "1", "--dataset", "popqa"], ["--model", "Qwen3 1.7B"],
+    ["--model", "qwen3-17b", "--generator", "base"],
+])
+def test_an_option_that_cannot_work_is_refused_before_the_dataset_loads(tmp_path, monkeypatch, capsys, wrong):
+    from weightdb.bench import run as command
+
+    for name in command.LOADERS:
+        monkeypatch.setitem(command.LOADERS, name, lambda: pytest.fail("a refused command loaded the dataset"))
+    with pytest.raises(SystemExit) as e:
+        command.main([*wrong, "--out", str(tmp_path / "run")])
+    assert e.value.code == 2 and wrong[0] in capsys.readouterr().err.splitlines()[-1]
+
+
+@pytest.mark.parametrize(("wrong", "why"), [
+    (["--facts", "41"], "--facts 41 is more than there are: --authors 1,2 has 40"),
+    (["--authors", "2,3"], "unknown --authors [3]: TOFU's are 0 to 2"),
+    (["--authors", "one"], "--authors takes numbers"),
+    (["--authors", ""], "--authors takes numbers"),
+])
+def test_facts_that_are_not_there_are_refused_before_a_run(tofu, tmp_path, monkeypatch, capsys, wrong, why):
+    with pytest.raises(SystemExit) as e:
+        cli(tofu, monkeypatch, *wrong, "--out", str(tmp_path / "run"))
+    assert e.value.code == 2 and why in capsys.readouterr().err
+    assert not (tmp_path / "run").exists()
 
 
 def test_own_questions_on_popqa_are_the_datasets_questions(tmp_path, monkeypatch):
@@ -506,6 +539,13 @@ def test_some_facts_of_tofu_are_a_sample_of_the_chosen_authors(tofu):
         assert len(c.load) == 10
         drawn |= {(op.subject, op.relation) for op in c.load}
     assert {author[fact] for fact in drawn} == {1, 2} and len(drawn) > 25  # of the 40 they have
+
+
+def test_a_run_never_loads_fewer_facts_than_it_was_asked_for():
+    [c] = draw(("C",), facts=200)
+    assert len(c.load) == 200
+    with pytest.raises(ValueError, match="--facts 201 .* popqa has 200"):
+        draw(("C",), facts=201)
 
 
 def test_without_a_number_every_fact_is_loaded_in_the_files_order():
