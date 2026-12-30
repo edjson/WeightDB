@@ -6,12 +6,16 @@ the ledger can tell from the claim time alone whether a delete could have reache
 
 from __future__ import annotations
 
+import logging
+import time
 from pathlib import Path
 
 from weightdb.ledger import LeaseLost, Ledger
 from weightdb.shards import DEFAULT_ROOT, shard_path
 from weightdb.train import TrainingAborted, TrainShard, train_shard
-from weightdb.types import RecordResult
+from weightdb.types import Job, RecordResult
+
+log = logging.getLogger(__name__)
 
 
 def run_once(
@@ -24,10 +28,13 @@ def run_once(
     lease_s: float = 60.0,
 ) -> RecordResult | None:
     """Run the next job. None if there was nothing to run or the lease was lost, at any
-    point. If training fails, its own error is raised, after the job is requeued."""
+    point. If training fails, its own error is raised, after the job is requeued.
+
+    A lost lease is logged as a warning: the return value does not tell it from an empty queue."""
     job = ledger.claim_job(worker_id, base_model=base_model, lease_s=lease_s)
     if job is None:
         return None
+    start = time.monotonic()
     assert job.started_at is not None and job.target_version is not None
     facts = ledger.facts_as_of(job.started_at, shard_id=job.shard_id)
     init_from = (
@@ -47,14 +54,25 @@ def run_once(
             heartbeat=lambda: ledger.renew_lease(job, lease_s=lease_s),
         )
     except TrainingAborted:
+        _warn_lease_lost(job, lease_s, time.monotonic() - start)
         return None
     except Exception as e:
         try:
             ledger.fail_job(job, f"{type(e).__name__}: {e}")
-        except LeaseLost:
-            pass  # the expired lease already requeued the job
+        except LeaseLost:  # the expired lease already requeued the job
+            _warn_lease_lost(job, lease_s, time.monotonic() - start)
         raise
     try:
         return ledger.record_version(job)
     except LeaseLost:
+        _warn_lease_lost(job, lease_s, time.monotonic() - start)
         return None
+
+
+def _warn_lease_lost(job: Job, lease_s: float, ran_s: float) -> None:
+    log.warning(
+        "job %d lost its lease of %g s: attempt %d on %s shard %d ran for %.1f s and was too long without a "
+        "heartbeat. Its work is dropped, and the shard is trained again. If this repeats, start the "
+        "trainer with a longer --lease-s",
+        job.id, lease_s, job.attempts, job.base_model, job.shard_id, ran_s,
+    )
