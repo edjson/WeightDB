@@ -35,7 +35,6 @@ from weightdb.models import load_base_model, load_model_config
 from weightdb.prompts import render, student_messages
 from weightdb.shards import load_shard, save_shard, shard_path
 
-REPO = Path(__file__).resolve().parents[2]
 GIB = 2**30
 QUESTION = "Where was Lorvan Teskel, the author of 'Glass Orchards', born?"
 ANSWER = "Lorvan Teskel was born in Port Avel, a fishing town on the Merrow coast."
@@ -51,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--steps", type=int, default=2, help="LoRA steps; the first includes warm-up")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--tol", type=float, default=1e-3, help="max logit difference after reload")
-    p.add_argument("--out", type=Path, default=REPO / "results" / "smoke")
+    p.add_argument("--out", type=Path, default=Path("results/smoke"))
     return p.parse_args()
 
 
@@ -257,6 +256,7 @@ def run(args: argparse.Namespace, device: torch.device, checks: dict, m: dict) -
 
 def main() -> int:
     args = parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
     started = datetime.now()
     env = describe_environment()
     report: dict = {"model": args.model, "started_at": started.isoformat(timespec="seconds")}
@@ -284,7 +284,6 @@ def main() -> int:
     )
     report["passed"] = all(report["checks"].values())
 
-    args.out.mkdir(parents=True, exist_ok=True)
     out_path = args.out / f"{args.model}-{started:%Y%m%d-%H%M%S}.json"
     out_path.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"checks": report["checks"], "metrics": report["metrics"]}, indent=2))

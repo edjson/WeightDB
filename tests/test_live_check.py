@@ -754,6 +754,14 @@ def test_the_commit_is_the_one_checked_out_and_says_if_the_code_was_changed_sinc
     assert live_check.commit() == git("rev-parse", "HEAD") + "-dirty"
 
 
+def test_without_out_the_report_goes_below_the_current_folder(tmp_path, monkeypatch):
+    write_books(tmp_path / "tofu")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["live_check", "--tofu", "tofu", "--num-shards", "3", "--per-subject", "8"])
+    args, *_ = live_check.options()
+    assert args.out.resolve() == tmp_path / "runs" / "live_check" and args.out.is_dir()
+
+
 def test_two_reports_of_one_second_get_two_names(tmp_path, monkeypatch):
     class Now(live_check.datetime):
         now = classmethod(lambda cls: cls(2026, 1, 2, 3, 4, 5))

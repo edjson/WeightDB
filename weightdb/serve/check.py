@@ -46,7 +46,6 @@ from weightdb.serve.worker import LoraGenerator, TokenGeneration
 from weightdb.shards import load_shard, shard_path
 from weightdb.train.smoke import describe_environment, diagnose, greedy, sync
 
-REPO = Path(__file__).resolve().parents[2]
 MIB = 2**20
 QUESTIONS = (
     "Where was Lorvan Teskel, the author of 'Glass Orchards', born?",
@@ -65,7 +64,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--runs", type=int, default=7, help="timed runs of each case; 0 checks answers only")
     p.add_argument("--b-std", type=float, default=B_STD)
     p.add_argument("--root", type=Path, help="shard folder to write into (default: a temporary one)")
-    p.add_argument("--out", type=Path, default=REPO / "results" / "serve")
+    p.add_argument("--out", type=Path, default=Path("results/serve"))
     args = p.parse_args()
     if args.runs < 0:
         p.error("--runs must be 0 or more")
@@ -350,6 +349,7 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
 
 def main() -> int:
     args = parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
     started = datetime.now()
     env = describe_environment()
     report: dict = {"model": args.model, "started_at": started.isoformat(timespec="seconds")}
@@ -380,7 +380,6 @@ def main() -> int:
     )
     report["passed"] = all(report["checks"].values())
 
-    args.out.mkdir(parents=True, exist_ok=True)
     out_path = args.out / f"{args.model}-{started:%Y%m%d-%H%M%S}.json"
     out_path.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"checks": report["checks"], "metrics": report["metrics"]}, indent=2))

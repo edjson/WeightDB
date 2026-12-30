@@ -16,6 +16,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("uvicorn")
 
 from bench_fixtures import write_tofu  # noqa: E402
+from weightdb.api import delete_check  # noqa: E402
 from weightdb.api.delete_check import pick_target  # noqa: E402
 from weightdb.bench.datasets import load_tofu  # noqa: E402
 from weightdb.bench.grade import Grader  # noqa: E402
@@ -117,6 +118,15 @@ def test_a_used_work_folder_is_refused_with_a_report(tmp_path):
     done, report = run_check(tmp_path)
     assert done.returncode == 1 and "Traceback" not in done.stderr
     assert report["checks"] == {"the work folder holds no earlier run's ledger": False}
+
+
+def test_without_out_the_report_goes_below_the_current_folder(tmp_path, monkeypatch):
+    (tmp_path / "ledger.sqlite").touch()  # a used work folder: the report is written, and nothing starts
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["delete_check", "--tofu", str(write_tofu(tmp_path / "tofu")),
+                                      "--num-shards", "2", "--subjects", "1", "--work", "."])
+    assert delete_check.main() == 1
+    assert any((tmp_path / "runs" / "delete_check").glob("fake-*.json"))
 
 
 def test_the_check_fails_on_a_read_path_that_ignores_the_quarantine(tmp_path):

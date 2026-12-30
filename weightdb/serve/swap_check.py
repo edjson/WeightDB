@@ -48,7 +48,6 @@ from weightdb.serve.swap import SwapWatcher
 from weightdb.serve.worker import LoraGenerator
 from weightdb.train.smoke import describe_environment, diagnose
 
-REPO = Path(__file__).resolve().parents[2]
 MIB = 2**20
 SUBJECT = "Ilse Varnhagen"
 QUESTION = "Which instrument did the composer Ilse Varnhagen play?"
@@ -64,7 +63,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--between", type=int, default=4, help="answers after each swap")
     p.add_argument("--interval-s", type=float, default=0.05, help="the watcher's poll interval")
     p.add_argument("--timeout-s", type=float, default=120.0, help="longest wait for any one event")
-    p.add_argument("--out", type=Path, default=REPO / "results" / "swap")
+    p.add_argument("--out", type=Path, default=Path("results/swap"))
     return p.parse_args()
 
 
@@ -304,6 +303,7 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
 
 def main() -> int:
     args = parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
     started = datetime.now()
     env = describe_environment()
     report: dict = {"model": args.model, "question": QUESTION, "started_at": started.isoformat(timespec="seconds")}
@@ -331,7 +331,6 @@ def main() -> int:
     )
     report["passed"] = all(report["checks"].values())
 
-    args.out.mkdir(parents=True, exist_ok=True)
     out_path = args.out / f"{args.model}-{started:%Y%m%d-%H%M%S}.json"
     out_path.write_text(json.dumps(report, indent=2) + "\n")
     summary = {k: v for k, v in report["metrics"].items() if k != "answers"}
