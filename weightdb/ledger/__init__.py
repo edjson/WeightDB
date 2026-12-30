@@ -47,6 +47,11 @@ Rules every implementation keeps:
   job that always fails retries every few minutes, not in a hot loop. The waiting job keeps
   the last error. If a newer job is already waiting, the failed one merges into it, and the
   newer job takes over the delay and the claim count.
+- A warm job's retry_at never holds back a rebuild, because the shard answers nothing until
+  the rebuild is live. A delete that turns a waiting warm job cold clears it, and a rebuild that
+  waits behind a running warm job takes over only the claim count. A rebuild's own failures do
+  hold it back, and further deletes do not shorten that wait. So one that always fails is tried
+  every few minutes too, and once more for each delete that stops it while it trains.
 """
 
 from __future__ import annotations

@@ -378,7 +378,7 @@ class MemoryLedger:
                 job = Job(len(self._jobs) + 1, model, shard_id, needed, JobState.PENDING, created_at=t)
                 self._jobs[job.id] = job
             elif needed is JobKind.COLD and pending.kind is JobKind.WARM:
-                self._jobs[pending.id] = replace(pending, kind=JobKind.COLD)
+                self._jobs[pending.id] = replace(pending, kind=JobKind.COLD, retry_at=None)
 
     def _expire_leases(self, t: float) -> None:
         for job in list(self._jobs.values()):
@@ -387,13 +387,17 @@ class MemoryLedger:
 
     def _retry(self, job: Job, t: float, error: str, retry_at: float | None) -> None:
         """Put a running job back in the queue, not to be claimed before `retry_at`. If a
-        newer job is waiting, merge into it: it takes the later retry_at and the claim count."""
+        newer job is waiting, merge into it: it takes the later retry_at and the claim count.
+        A rebuild that waits behind a warm job takes only the claim count."""
         kind = JobKind.COLD if self._shards[job.base_model, job.shard_id].quarantined else job.kind
         pending = self._pending(job.base_model, job.shard_id)
         if pending is not None:
+            kind = JobKind.COLD if kind is JobKind.COLD else pending.kind
+            if kind is not job.kind:  # a rebuild behind a warm job
+                retry_at = None
             self._jobs[pending.id] = replace(
                 pending,
-                kind=JobKind.COLD if kind is JobKind.COLD else pending.kind,
+                kind=kind,
                 attempts=max(pending.attempts, job.attempts),
                 retry_at=max((x for x in (pending.retry_at, retry_at) if x is not None), default=None),
                 error=error,

@@ -433,6 +433,40 @@ def test_a_failed_job_waits_longer_after_each_failure_and_is_never_given_up(ledg
     assert ledger.record_version(claim(ledger)).accepted
 
 
+@pytest.mark.parametrize("steps", [("fail", "delete"), ("delete", "fail")])
+def test_a_rebuild_does_not_take_over_the_wait_of_a_warm_job(ledger, clock, steps):
+    fact = ledger.insert_fact(subject_in(1), "r", "o")
+    ledger.fail_job(claim(ledger), "out of memory")
+    clock.advance(1.01)
+    job = claim(ledger)
+    for step in steps:
+        if step == "delete":
+            ledger.delete_fact(fact.id)
+        else:
+            ledger.fail_job(job, "out of memory")
+    rebuild = claim(ledger)
+    assert (rebuild.kind, rebuild.attempts) == (JobKind.COLD, 3)
+    ledger.fail_job(rebuild, "out of memory")
+    clock.advance(3.99)
+    assert claim(ledger) is None  # its own failure holds it back, as the third in a row: 4 s
+    clock.advance(0.02)
+    assert claim(ledger).id == rebuild.id
+
+
+def test_deletes_do_not_shorten_the_wait_of_a_rebuild_that_fails_again_and_again(ledger, clock):
+    facts = [ledger.insert_fact(subject_in(1), f"r{i}", "o") for i in range(9)]
+    ledger.delete_fact(facts.pop().id)
+    for delay in (1, 2, 4, 5):
+        rebuild = claim(ledger)
+        ledger.delete_fact(facts.pop().id)  # while it trains
+        ledger.fail_job(rebuild, "out of memory")
+        ledger.delete_fact(facts.pop().id)  # while it waits
+        clock.advance(delay - 0.01)
+        assert claim(ledger) is None
+        clock.advance(0.02)
+    assert claim(ledger).attempts == 5
+
+
 def test_a_failed_job_merges_its_wait_into_the_job_queued_behind_it(ledger, clock):
     f = ledger.insert_fact(subject_in(1), "r", "o")
     ledger.fail_job(claim(ledger), "out of memory")

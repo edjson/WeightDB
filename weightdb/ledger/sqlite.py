@@ -478,8 +478,8 @@ class SQLiteLedger:
                     " VALUES (?, ?, ?, 'pending', ?)",
                     (model, shard_id, needed, t),
                 )
-            elif needed is JobKind.COLD:
-                db.execute("UPDATE jobs SET kind = 'cold' WHERE id = ?", (pending.id,))
+            elif needed is JobKind.COLD and pending.kind is JobKind.WARM:
+                db.execute("UPDATE jobs SET kind = 'cold', retry_at = NULL WHERE id = ?", (pending.id,))
 
     def _expire_leases(self, db: sqlite3.Connection, t: float) -> None:
         expired = db.execute(
@@ -492,14 +492,18 @@ class SQLiteLedger:
         self, db: sqlite3.Connection, job: Job, t: float, error: str, retry_at: float | None
     ) -> None:
         """Put a running job back in the queue, not to be claimed before `retry_at`. If a
-        newer job is waiting, merge into it: it takes the later retry_at and the claim count."""
+        newer job is waiting, merge into it: it takes the later retry_at and the claim count.
+        A rebuild that waits behind a warm job takes only the claim count."""
         kind = JobKind.COLD if _shard(db, job.base_model, job.shard_id)["quarantined"] else job.kind
         pending = _pending(db, job.base_model, job.shard_id)
         if pending is not None:
+            kind = JobKind.COLD if kind is JobKind.COLD else pending.kind
+            if kind is not job.kind:  # a rebuild behind a warm job
+                retry_at = None
             db.execute(
                 "UPDATE jobs SET kind = ?, attempts = ?, retry_at = ?, error = ? WHERE id = ?",
                 (
-                    JobKind.COLD if kind is JobKind.COLD else pending.kind,
+                    kind,
                     max(pending.attempts, job.attempts),
                     _later(pending.retry_at, retry_at),
                     error,
