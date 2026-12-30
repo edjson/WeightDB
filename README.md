@@ -116,10 +116,20 @@ To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. S
 
 WeightDB puts together ideas that exist apart. [SISA](https://arxiv.org/abs/1912.03817) deletes training data by retraining one shard. [S-LoRA](https://arxiv.org/abs/2311.03285) serves many adapters from one base model. [Parametric RAG](https://arxiv.org/abs/2501.15915) and [Knowledge Modules](https://arxiv.org/abs/2503.08727) train an adapter for each document, [Poly-PRAG](https://arxiv.org/abs/2511.17044) mixes a few adapters for all of them, and [Cartridges](https://arxiv.org/abs/2506.06266) train a cache for each corpus. [DSI++](https://arxiv.org/abs/2212.09744) updates an index kept in weights, and [NeuralDB](https://arxiv.org/abs/2507.18028) and [Memory Layers](https://arxiv.org/abs/2412.09764) give a model a memory for facts. [LmLm](https://arxiv.org/abs/2505.15962) argues the opposite case, that facts belong in a real database and not in weights, and that is the baseline to beat here.
 
+## Datasets
+
+The facts come from three datasets. WeightDB downloads them when a bench run needs them. The files in `results` also contain some of their facts, with questions that were partly reworded for this project, and the answers of the models.
+
+| Dataset | Paper | License |
+|---|---|---|
+| [TOFU](https://huggingface.co/datasets/locuslab/TOFU) | [Maini et al., 2024](https://arxiv.org/abs/2401.06121) | MIT |
+| [PopQA](https://huggingface.co/datasets/akariasai/PopQA) | [Mallen et al., 2022](https://arxiv.org/abs/2212.10511) | [MIT](https://github.com/AlexTMallen/adaptive-retrieval) |
+| [MQuAKE-Remastered](https://huggingface.co/datasets/henryzhongsc/MQuAKE-Remastered) | Zhong et al., 2025, after [MQuAKE](https://arxiv.org/abs/2305.14795) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+
 ## Acknowledgments
 
 The experiments ran on the Pinnacles cluster and its CENVAL-ARC partition, which is supported by the National Science Foundation (Grant No. 2346744).
 
 ## License
 
-Apache-2.0
+Apache-2.0 for the code. The dataset text in `results` keeps the license of its dataset.
