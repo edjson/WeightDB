@@ -10,7 +10,7 @@ process shows on the very next question, then looks up the question's word spans
 dict. A span grows word by word from each start, and stops as soon as no live subject
 goes on past it. After the first call, the cost of a question depends on its length, on
 how far its spans run along live subjects, and on how many facts changed since the last
-one, not on how many subjects are live.
+one, not on how many subjects are live. The first call reads every live fact.
 
 A name alone sends too much to the shards: live subjects can be titles such as "A", "It" or
 "The World", which most questions name. So route() can also take a TopicCheck, which asks
@@ -176,6 +176,8 @@ class _SubjectIndex:
 
     def find(self, question: str, ledger: Ledger, as_of: float | None) -> str | None:
         with self._lock:
+            if self.seen == float("-inf"):
+                self._fill(ledger)
             self.catch_up(ledger.facts_changed_after(self.seen))
             if as_of is None or as_of >= self.seen:
                 named = _named(normalize_subject(question), self._names.get, self._stems)
@@ -185,6 +187,15 @@ class _SubjectIndex:
                 stems = ChainMap(dict.fromkeys(stem for key in past for stem in _stems(key)), self._stems)
                 named = _named(normalize_subject(question), ChainMap(past, self._names).get, stems)
             return _pick(question, named)
+
+    def _fill(self, ledger: Ledger) -> None:
+        """Fill an empty index with the facts that are live now: to catch up from the start would
+        build a Fact for every row ever written. A change that lands meanwhile is later than
+        `now`, so the next catch_up() brings it."""
+        now = ledger.now()
+        for subject, count in Counter(f.subject for f in ledger.facts_as_of(now)).items():
+            self._add(subject, count)
+        self.seen = now
 
     def catch_up(self, changes: list[Fact]) -> None:
         """Apply `changes`: every row created or ended after `seen`."""
