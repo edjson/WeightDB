@@ -1,5 +1,6 @@
 """What only the SQLite ledger does: keep everything across restarts, share one file, refuse a broken one."""
 
+import os
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -167,6 +168,31 @@ def test_a_ledger_that_another_process_has_locked_is_not_called_damaged(tmp_path
         monkeypatch.setattr(sqlite3, "connect", lambda *args, **kw: connect(*args, **kw | {"timeout": 0}))
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             SQLiteLedger(path)
+
+
+@pytest.mark.parametrize(
+    "kind, warned",
+    [("nfs4", True), ("cifs", True), ("fuse.sshfs", True), ("ext4", False), ("fuseblk", False)],
+)
+def test_a_ledger_on_a_network_file_system_gives_a_warning(tmp_path, monkeypatch, caplog, kind, warned):
+    device, mounts = tmp_path.stat().st_dev, tmp_path / "mountinfo"
+    mounts.write_text(
+        "22 1 0:0 / / rw - nfs4 other:/ rw\n"
+        f"36 22 {os.major(device)}:{os.minor(device)} / /data rw,noatime shared:1 - {kind} host:/data rw\n"
+    )
+    monkeypatch.setattr("weightdb.ledger.sqlite._MOUNTS", mounts)
+    with SQLiteLedger(tmp_path / "ledger.db", num_shards=4) as ledger:
+        assert ledger.num_shards == 4
+    assert (f"is on a file system that other machines may share ({kind})" in caplog.text) == warned
+
+
+def test_a_file_system_whose_type_cannot_be_found_out_gives_no_warning(tmp_path, monkeypatch, caplog):
+    mounts = tmp_path / "mountinfo"
+    monkeypatch.setattr("weightdb.ledger.sqlite._MOUNTS", mounts)
+    SQLiteLedger(tmp_path / "ledger.db").close()  # there is no list of mounts, as outside Linux
+    mounts.write_text("22 1 0:0 / / rw - nfs4 other:/ rw\n")
+    SQLiteLedger(tmp_path / "ledger.db").close()  # the list lacks the ledger's
+    assert not caplog.records
 
 
 def test_an_empty_file_is_a_new_ledger(tmp_path):

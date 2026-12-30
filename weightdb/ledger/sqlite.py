@@ -6,12 +6,18 @@ with the facts, so the clock keeps increasing across processes and across a rest
 wall clock went back. The uniqueness rules live in the schema as well as in the code: one
 live row per (subject, relation), and at most one pending and one running job per
 (model, shard).
+
+This holds for processes on one machine, with the file on a local disk. In WAL mode they
+share memory (https://www.sqlite.org/wal.html). Processes on two machines cannot, and their
+writes can be lost without an error.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -153,7 +159,8 @@ class SQLiteLedger:
         check does not notice changed text in a fact, because SQLite keeps no checksums in the main
         file. Nor does it notice a damaged -wal file, which SQLite reads only up to the damage, or a
         copy that is only out of date: the main file of an older ledger, copied without its -wal
-        file. These two look sound and lack the newest writes, deletes among them.
+        file. These two look sound and lack the newest writes, deletes among them. On Linux, opening
+        a file on a network file system logs a warning.
 
         retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
 
@@ -176,6 +183,7 @@ class SQLiteLedger:
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
+            _warn_if_shared(os.fspath(path))
             self._check_file(os.fspath(path))
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
@@ -579,6 +587,30 @@ class SQLiteLedger:
             "file if there still is one, or use SQLite's backup function. If a first start failed or was "
             "stopped before it had stored the settings, stop the server and the trainer, delete this file "
             "and start again"
+        )
+
+
+_MOUNTS = Path("/proc/self/mountinfo")
+# The types of file systems, as listed there, that other machines may share.
+_SHARED = {"9p", "afs", "beegfs", "ceph", "cifs", "drvfs", "fuse", "gpfs", "lustre", "nfs", "nfs4", "smb3",
+           "vboxsf", "virtiofs"}
+
+
+def _warn_if_shared(path: str) -> None:
+    """Log a warning if other machines may share the file system of `path`. Where its type cannot
+    be found out, say nothing."""
+    try:
+        device = os.stat(path).st_dev
+        mounts = _MOUNTS.read_text(errors="replace")
+    except OSError:
+        return
+    mount = re.search(rf"^\d+ \d+ {os.major(device)}:{os.minor(device)} .* - (\S+)", mounts, re.MULTILINE)
+    if mount and mount[1].split(".")[0] in _SHARED:  # a FUSE type can name its program: fuse.sshfs
+        logging.getLogger(__name__).warning(
+            "%s is on a file system that other machines may share (%s). The server and the trainer must run "
+            "on one machine, or writes can be lost without an error. Keep the ledger on a local disk",
+            path,
+            mount[1],
         )
 
 
