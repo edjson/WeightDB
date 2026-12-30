@@ -6,6 +6,9 @@ main() opens a SQLiteLedger, loads the inference worker and runs its swap watche
 trainer: that is a separate process. --generator fake serves serve.fake.FakeWorker in place of
 the model, on a CPU, for checks run with the fake trainer.
 
+Whoever can reach the server can read, change and delete every fact, unless --token-file has it
+ask for a token (see api.access).
+
 The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
 
 --embedder has the router check that a question asks for something its subject's facts cover,
@@ -29,6 +32,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from weightdb.api.access import AccessCheck, read_token
 from weightdb.api.read import answer
 from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
 from weightdb.api.ui import add_ui
@@ -46,6 +50,7 @@ def create_app(
     ledger: Ledger,
     generator: Generator,
     *,
+    token: str | None = None,
     fallback_dirty: bool = False,
     topic_check: TopicCheck | None = None,
     recent_jobs: int = 50,
@@ -54,6 +59,7 @@ def create_app(
 ) -> FastAPI:
     """The API over `ledger`, answering questions with `generator`.
 
+    token: refuse every request that does not carry it (see api.access).
     fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
     topic_check: leave a question about none of its subject's facts to the base model alone.
     recent_jobs: how many finished jobs GET /state shows besides the open ones.
@@ -118,6 +124,8 @@ def create_app(
 
     if ui:
         add_ui(app, results=results)
+    if token is not None:
+        app.add_middleware(AccessCheck, token=token)
     return app
 
 
@@ -156,6 +164,9 @@ def main() -> int:
                    "subject's facts cover (default: naming the subject is enough)")
     p.add_argument("--no-ui", dest="ui", action="store_false", help="serve the API alone, with no /ui")
     p.add_argument("--results", type=Path, help="bench summary.json to serve at /results")
+    p.add_argument("--token-file", type=Path,
+                   help="refuse every request without the token in the first line of this file "
+                   "(default: whoever can reach --host can read, change and delete every fact)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     args = p.parse_args()
@@ -165,6 +176,10 @@ def main() -> int:
         except (OSError, ValueError, KeyError) as e:
             p.error(f"--model {slug}: {e}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    try:
+        token = read_token(args.token_file) if args.token_file else None
+    except (OSError, ValueError) as e:
+        p.error(f"--token-file {args.token_file}: {e}")
 
     import uvicorn
 
@@ -190,6 +205,7 @@ def main() -> int:
             app = create_app(
                 ledger,
                 worker,
+                token=token,
                 fallback_dirty=args.fallback_dirty,
                 topic_check=topic_check,
                 ui=args.ui,

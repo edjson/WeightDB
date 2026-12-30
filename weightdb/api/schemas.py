@@ -1,4 +1,5 @@
-"""HTTP JSON shapes. Times are seconds since the epoch on the ledger's clock.
+"""HTTP JSON shapes. Times are seconds since the epoch on the ledger's clock. If the server wants a
+token, a request without it gets a 401 (see api.access).
 
     POST   /facts            FactIn      -> 201 FactOut          insert
     PUT    /facts/{id}       FactUpdate  -> 200 FactOut          update; returns the new row
