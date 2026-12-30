@@ -28,8 +28,14 @@ from weightdb.types import Fact
 Split = Literal["train", "eval"]
 
 QUESTION_WORDS = frozenset({"how", "what", "when", "where", "which", "who", "whom", "whose", "why"})
-"""A relation that starts with one of these, has a "?", or ends in "." is a whole question.
-Length tells nothing: Wikidata labels run to 7 words and TOFU questions start at 4."""
+"""A relation that starts with one of these, has a "?", or ends in "." is a whole question, unless it
+is a short label (see MIN_QUESTION_WORDS). Length alone tells nothing: Wikidata labels run to 7 words."""
+
+MIN_QUESTION_WORDS = 4
+"""As many as TOFU's shortest questions have. With fewer, "how tall", "a.k.a." and "still alive?" are
+labels: asked as they stand, they would not say of whom. One word less will do with both a question
+word and a "?", as in "Who wrote Dune?", and any number if the relation holds its subject. A longer
+label can still pass for a question, as "born in the U.S." does."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,12 +79,13 @@ def questions(fact: Fact, *, split: Split = "train", seed: int = 0) -> tuple[str
     """
     _check_split(split)
     relation = fact.relation.strip()
-    whole = _is_whole_question(relation)
-    phrasings, label = (WHOLE_QUESTION, relation) if whole else _kind(relation)
     subject = normalize_subject(fact.subject)
+    text = normalize_subject(relation)
+    whole = _is_whole_question(relation, subject in text)
+    phrasings, label = (WHOLE_QUESTION, relation) if whole else _kind(relation)
     # A label's templates always name the subject. A framing must not change whether a whole
     # question names it, since a question that leaves the subject out may be asking for it.
-    named = _names(subject, normalize_subject(relation)) if whole else None
+    named = _names(subject, text) if whole else None
     fields = {
         "subject": fact.subject,
         "owner": _possessive(fact.subject),
@@ -104,12 +111,14 @@ def _check_split(split: str) -> None:
         raise ValueError(f"split must be 'train' or 'eval', got {split!r}")
 
 
-def _is_whole_question(relation: str) -> bool:
-    return (
-        "?" in relation
-        or relation.rstrip("\"'”’)").endswith(".")
-        or relation.partition(" ")[0].casefold() in QUESTION_WORDS
-    )
+def _is_whole_question(relation: str, about: bool) -> bool:
+    """about: whether the relation holds its subject, also inside a word, because Chinese has no
+    spaces and Russian changes the ends of names."""
+    asks = relation.partition(" ")[0].casefold() in QUESTION_WORDS
+    marked = "?" in relation
+    if not (asks or marked or relation.rstrip("\"'”’)").endswith(".")):
+        return False
+    return about or len(relation.split()) >= MIN_QUESTION_WORDS - (asks and marked)
 
 
 def _kind(relation: str) -> tuple[Phrasings, str]:
