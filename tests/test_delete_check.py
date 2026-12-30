@@ -129,6 +129,24 @@ def test_without_out_the_report_goes_below_the_current_folder(tmp_path, monkeypa
     assert any((tmp_path / "runs" / "delete_check").glob("fake-*.json"))
 
 
+def test_the_processes_of_a_check_find_the_configs_that_it_finds(tmp_path, monkeypatch):
+    """Also when WEIGHTDB_CONFIG_DIR is relative to the folder the check was started in."""
+    for folder in ("work", "own"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "own" / "mine.toml").write_text('slug = "another"')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", "own")
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    run = delete_check.Run(Path("work"), "mine", "real", dataset, num_shards=2, fake_seconds=0, lease_s=10,
+                           max_new_tokens=8)
+    try:
+        with pytest.raises(RuntimeError, match="own/mine.toml says slug = 'another'"):
+            run.start_server(timeout=60)
+    finally:
+        run.close()
+
+
 def test_the_check_fails_on_a_read_path_that_ignores_the_quarantine(tmp_path):
     done, report = run_check(tmp_path, "--ask-limit", "3", env=write_hook(tmp_path, LEAKY_READ_PATH))
     assert done.returncode == 1

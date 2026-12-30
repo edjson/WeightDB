@@ -48,6 +48,39 @@ def test_the_model_configs_ride_in_the_package():
     assert any(CONFIG_DIR.glob("*.toml"))
 
 
+def test_a_config_of_ones_own_wins_and_the_packages_others_stay(tmp_path, monkeypatch):
+    shipped = (CONFIG_DIR / "qwen3-1.7b.toml").read_text(encoding="utf-8")
+    (tmp_path / "qwen3-1.7b.toml").write_text(shipped.replace("\nr = 16\n", "\nr = 8\n"), encoding="utf-8")
+    (tmp_path / "m.toml").write_text(BASE)
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", str(tmp_path))
+    rank = {slug: load_model_config(slug).lora.r for slug in ("qwen3-1.7b", "m", "gemma-4-e2b-it")}
+    assert rank == {"qwen3-1.7b": 8, "m": 1, "gemma-4-e2b-it": 16}
+
+
+def test_the_error_for_an_unknown_model_names_the_folders_and_the_models_there(tmp_path, monkeypatch):
+    (tmp_path / "m.toml").write_text(BASE)
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", str(tmp_path))
+    with pytest.raises(FileNotFoundError) as unknown:
+        load_model_config("qwen3-1.7")
+    said, slugs = str(unknown.value), sorted(["m", *(path.stem for path in CONFIG_DIR.glob("*.toml"))])
+    assert f"no qwen3-1.7.toml in {tmp_path} or {CONFIG_DIR}." in said and f"are {', '.join(slugs)}." in said
+
+
+def test_a_config_folder_that_is_not_there_is_an_error_for_the_packages_models_too(tmp_path, monkeypatch):
+    """Else a mistyped folder would leave the package's settings in use without a word."""
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", str(tmp_path / "typo"))
+    with pytest.raises(NotADirectoryError, match="WEIGHTDB_CONFIG_DIR names .*typo"):
+        load_model_config("qwen3-1.7b")
+
+
+def test_a_config_of_ones_own_that_leads_nowhere_is_an_error(tmp_path, monkeypatch):
+    """Else the package's settings would be in use without a word here too."""
+    (tmp_path / "qwen3-1.7b.toml").symlink_to(tmp_path / "moved.toml")
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", str(tmp_path))
+    with pytest.raises(FileNotFoundError, match=str(tmp_path / "qwen3-1.7b.toml")):
+        load_model_config("qwen3-1.7b")
+
+
 @pytest.mark.parametrize(
     "line, runs_repo_code",
     [
