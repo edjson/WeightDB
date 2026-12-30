@@ -2,7 +2,7 @@
 
 WeightDB keeps facts in the weights of a small language model and runs them like a database. You insert, update and delete facts over HTTP. A trainer turns each change into a new version of a small LoRA adapter, called a shard, and the model keeps answering while it does.
 
-A delete is provable. The shard is trained again from scratch without the fact, and its new weights are bit for bit those of a database that holds the same other facts under the same ids and never held this one. From the delete until the new version is live, the old one takes no new question.
+A delete is provable. The shard is trained again from scratch without the fact, and its new weights are bit for bit those of a database that holds the same other facts under the same ids and never held this one. This holds if that database's last training of the shard was from scratch too, with the same software and settings and on the same kind of card. From the delete until the new version is live, the old one takes no new question.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/live-dark.svg">
