@@ -1,5 +1,6 @@
-/* The dashboard: it polls GET /state, draws the shard grid, asks questions through POST /ask,
-   logs what changed between two polls, and charts the results file the server exposes.
+/* The dashboard: it polls GET /state, draws the shard grid and says above it what keeps jobs from
+   being trained, asks questions through POST /ask, logs what changed between two polls, and
+   charts the results file the server exposes.
 
    Two rules the server depends on. The page polls only while it is open and visible, and it
    keeps at most one request in flight: every call goes through serial(), which chains onto the
@@ -43,7 +44,7 @@ function shardKey(base_model, shard_id) {
 function runningShards(state) {
   const running = new Set();
   for (const job of state.jobs) {
-    if (job.state === "running") running.add(shardKey(job.base_model, job.shard_id));
+    if (inTraining(job, state)) running.add(shardKey(job.base_model, job.shard_id));
   }
   return running;
 }
@@ -58,6 +59,62 @@ function shardState(shard, running) {
   if (shard.dirty) return "dirty";
   if (shard.live_version !== null) return "live";
   return "none";
+}
+
+/* ---------- what keeps jobs from being trained ---------- */
+
+const TAKEN_WITHIN_S = 10;
+/* How long a job may be free to run, with none of its model in training, before the page says that
+   no trainer takes it. A trainer with nothing to do asks for one every second (its --poll-s). */
+
+function inTraining(job, state) {
+  /* Whether a trainer is at work on the job. The ledger ends a lease that ran out only when a
+     trainer calls it, so the job of one that died stays "running" until the next one does. A
+     lease of null never runs out. */
+  return job.state === "running" && (job.lease_expires_at === null || job.lease_expires_at > state.now);
+}
+
+function leftWaiting(state, model) {
+  /* Whether none of the model's jobs is in training, though one has been free to run for
+     TAKEN_WITHIN_S. */
+  const jobs = state.jobs.filter((job) => job.base_model === model);
+  const freeSince = (job) => Math.max(job.created_at, job.retry_at ?? 0);
+  return (
+    !jobs.some((job) => inTraining(job, state)) &&
+    jobs.some((job) => job.state === "pending" && state.now - freeSince(job) > TAKEN_WITHIN_S)
+  );
+}
+
+function hasNoTrainer(prev, next, model) {
+  /* Whether nobody takes the model's jobs. One poll cannot tell: a busy trainer holds none for a
+     moment between two, and for a second after one that failed. So two polls in a row must find a
+     job left waiting, with no attempt begun between them. */
+  if (prev === null || !leftWaiting(prev, model) || !leftWaiting(next, model)) return false;
+  const attempts = new Map(prev.jobs.map((job) => [job.id, job.attempts]));
+  return !next.jobs.some((job) => job.base_model === model && job.attempts > (attempts.get(job.id) ?? 0));
+}
+
+function trouble(prev, next) {
+  /* The lines above the grid, one for each thing that keeps jobs from being trained. */
+  const lines = [];
+  for (const model of next.active_models) {
+    if (!hasNoTrainer(prev, next, model)) continue;
+    lines.push(
+      `${model}: jobs are waiting and no trainer takes them. ` +
+        "Start weightdb.train.worker for this model, unless one is still loading it."
+    );
+  }
+  for (const job of next.jobs) {
+    const where = `${job.base_model} shard ${job.shard_id}`;
+    const name = `${job.kind} job ${job.id}`;
+    if (job.state === "running" && !inTraining(job, next)) {
+      lines.push(
+        `${where}: ${job.worker_id} went silent during ${name}. Its lease ended at ` +
+          `${clockTime(job.lease_expires_at)}, and no other trainer has taken over.`
+      );
+    }
+  }
+  return lines;
 }
 
 /* ---------- the event log ---------- */
@@ -189,6 +246,19 @@ function drawGrid(state) {
     box.appendChild(cells);
     grid.appendChild(box);
   }
+}
+
+function drawTrouble(lines) {
+  /* A line that still holds is left alone, so that a reader can select it and copy it. */
+  const list = $("trouble");
+  for (const item of [...list.children]) {
+    if (!lines.includes(item.textContent)) item.remove();
+  }
+  lines.forEach((line, i) => {
+    if (list.children[i]?.textContent !== line) list.insertBefore(text("li", line), list.children[i] ?? null);
+  });
+  while (list.children.length > lines.length) list.lastElementChild.remove();
+  list.hidden = lines.length === 0;
 }
 
 function drawCell(shard, name) {
@@ -503,6 +573,7 @@ async function pollOnce() {
     const state = await serial(() => getJSON("/state"));
     drawSummary(state);
     drawModels(state);
+    drawTrouble(trouble(previous, state));
     drawGrid(state);
     drawEvents(diffState(previous, state));
     previous = state;
@@ -626,5 +697,5 @@ drawLegend();
 $("ask-form").addEventListener("submit", ask);
 loop();
 
-window.weightdb = { diffState, shardState, runningShards, pollOnce, loadResults, niceMax };
+window.weightdb = { diffState, shardState, runningShards, trouble, drawTrouble, pollOnce, loadResults, niceMax };
 /* For the headless check in weightdb/api/check_ui.py, which drives this page. */
