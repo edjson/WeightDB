@@ -11,7 +11,7 @@
 
 Errors use FastAPI's {"detail": "..."}: 404 no such (live) fact, 409 a live fact already
 has that subject and relation, 422 invalid body or parameters, 503 too many questions are
-waiting for the model.
+waiting for the model, or the server is stopping.
 """
 
 from __future__ import annotations

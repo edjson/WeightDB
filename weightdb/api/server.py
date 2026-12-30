@@ -51,6 +51,10 @@ log = logging.getLogger(__name__)
 ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
 """Ledger errors and the HTTP status each one answers with."""
 
+STOP_S = 5
+"""How long a stop waits for requests that have no answer yet. Docker kills a container 10 seconds
+after it asked it to stop."""
+
 
 def create_app(
     ledger: Ledger,
@@ -144,6 +148,8 @@ def create_app(
             log.info("%s answered from %s, shard %s, version %s, in %.0f ms, %.0f of them in line for a thread",
                      model, a.source, a.shard_id, a.version, latency_ms, latency_ms - a.latency_ms)
             return AnswerOut.of(replace(a, latency_ms=latency_ms))
+        except asyncio.CancelledError:  # by uvicorn, STOP_S after it was asked to stop
+            raise HTTPException(503, "the server is stopping") from None
         finally:
             if work is not None:
                 work.cancel()  # takes a question that nobody waits for out of the line
@@ -239,7 +245,7 @@ def main() -> int:
                 ui=args.ui,
                 results=args.results,
             )
-            uvicorn.run(app, host=args.host, port=args.port)
+            uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=STOP_S)
         finally:
             watcher.stop()
     return 0

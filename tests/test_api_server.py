@@ -416,13 +416,17 @@ def test_a_question_that_gets_no_thread_gives_its_place_back(ledger, monkeypatch
     assert [client.post("/ask", json={"question": Q_BORN}).status_code for _ in range(4)] == [500, 500, 500, 200]
 
 
-async def left_waiting(app):
-    """The status of the reply to a question whose client closes the connection while it waits."""
+async def left_waiting(app, *, stop=False):
+    """The status of the reply to a question whose client closes the connection while it waits, or
+    which the server cancels because it stops."""
     body, sent = [json.dumps({"question": Q_BORN}).encode()], []
 
     async def receive():
         if body:
             return {"type": "http.request", "body": body.pop()}
+        if stop:
+            request.cancel()
+            await asyncio.sleep(TIMEOUT)
         return {"type": "http.disconnect"}
 
     async def send(message):
@@ -432,7 +436,8 @@ async def left_waiting(app):
         "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": "/ask",
         "query_string": b"", "headers": [(b"content-type", b"application/json")],
     }
-    await app(scope, receive, send)
+    request = asyncio.ensure_future(app(scope, receive, send))
+    await request
     return sent[0]["status"]
 
 
@@ -446,6 +451,7 @@ def test_a_question_whose_client_has_gone_leaves_the_line(ledger):
             held.wait_for(2)
             for _ in range(3):  # each takes the one place in line, and gives it back
                 assert asyncio.run(left_waiting(app)) == 499
+            assert asyncio.run(left_waiting(app, stop=True)) == 503
         finally:
             held.release.set()
         assert [q.result(TIMEOUT)["source"] for q in first] == ["base", "base"]
@@ -492,6 +498,14 @@ def test_a_mistyped_model_leaves_no_ledger_file(tmp_path, monkeypatch):
         main()
     assert exited.value.code == 2
     assert not db.exists()
+
+
+def test_a_stop_does_not_wait_for_a_long_line_of_questions(tmp_path, monkeypatch):
+    given = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **options: given.update(options))
+    monkeypatch.setattr(sys, "argv", ["server", "--db", str(tmp_path / "l.sqlite"), "--generator", "fake"])
+    assert main() == 0
+    assert 0 < given["timeout_graceful_shutdown"] < 10
 
 
 class SwapsInDuringTheRead:
