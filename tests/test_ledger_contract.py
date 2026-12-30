@@ -1,5 +1,6 @@
 """Behavior every Ledger implementation must have. Each one in LEDGERS runs every test."""
 
+import random
 import threading
 from collections.abc import Iterator
 
@@ -449,6 +450,39 @@ def test_a_stale_attempt_loses_its_lease_even_under_the_same_worker_id(ledger, c
     assert ledger.renew_lease(new)
     result = ledger.record_version(new)
     assert result.accepted and result.version == new.target_version == 2
+
+
+def test_recent_jobs_are_the_open_ones_and_the_last_to_finish(ledger, clock):
+    """Compared with a pick from all jobs after a random history, for every count. GET /state shows
+    the same ones."""
+    from weightdb.api.schemas import JobOut, StateOut
+
+    rng, facts, claimed = random.Random(0), [], []
+    for i in range(300):
+        clock.advance(rng.choice([0, 2]))
+        step = rng.choice(["insert", "insert", "delete", "claim", "claim", "claim", "end", "end"])
+        if step == "insert":
+            facts.append(ledger.insert_fact(subject_in(rng.randrange(NUM_SHARDS)), f"r{i}", "o"))
+        elif step == "delete" and facts:
+            ledger.delete_fact(facts.pop(rng.randrange(len(facts))).id)
+        elif step == "claim" and (job := ledger.claim_job("w", lease_s=10)) is not None:
+            claimed.append(job)
+        elif step == "end" and claimed:
+            job = claimed.pop(rng.randrange(len(claimed)))
+            if ledger.renew_lease(job) and ledger.record_version(job).accepted and rng.random() < 0.5:
+                ledger.swap_in(job.base_model, job.shard_id, job.target_version)
+    ledger.insert_fact(subject_in(0), "last", "o")
+    ledger.claim_job("w")  # so that one job runs at the end, and one waits
+
+    jobs = ledger.jobs()
+    open_jobs = [j for j in jobs if j.state in (JobState.PENDING, JobState.RUNNING)]
+    finished = sorted((j for j in jobs if j not in open_jobs), key=lambda j: (j.finished_at, j.id))
+    assert {j.state for j in jobs} == set(JobState)
+    assert len({j.finished_at for j in finished}) < len(finished)  # some finished at the same moment
+    for n in range(-1, len(finished) + 2):
+        expected = sorted(open_jobs + (finished[-n:] if n > 0 else []), key=lambda j: j.id)
+        assert ledger.recent_jobs(finished=n) == expected
+        assert StateOut.of(ledger, recent=n).jobs == [JobOut.of(j) for j in expected]
 
 
 def test_uniqueness_and_lookups_ignore_case_and_spacing(ledger):

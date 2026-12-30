@@ -195,3 +195,8 @@ class Ledger(Protocol):
     def jobs(self, *, base_model: str | None = None, state: JobState | None = None) -> list[Job]:
         """Jobs matching every filter given, by id."""
         ...
+
+    def recent_jobs(self, *, finished: int) -> list[Job]:
+        """Every pending and running job and the `finished` most recently finished ones, by id.
+        The dashboard polls this, because jobs() reads every job ever queued."""
+        ...

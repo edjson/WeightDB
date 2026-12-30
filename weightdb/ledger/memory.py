@@ -315,6 +315,13 @@ class MemoryLedger:
                 and (state is None or j.state is state)
             ]
 
+    def recent_jobs(self, *, finished: int) -> list[Job]:
+        with self._lock:
+            jobs = list(self._jobs.values())
+        done = sorted((j for j in jobs if j.finished_at is not None), key=lambda j: (j.finished_at, j.id))
+        shown = [j for j in jobs if j.finished_at is None] + done[max(len(done) - finished, 0) :]
+        return sorted(shown, key=lambda j: j.id)
+
     # Internals; callers hold the lock.
 
     def _tick(self) -> float:

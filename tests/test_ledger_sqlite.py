@@ -208,8 +208,10 @@ def test_facts_changed_after_reads_the_time_indexes_not_every_row(tmp_path):
     assert "facts_by_created_at" in details and "facts_by_deleted_at" in details, details
 
 
-def test_finished_jobs_add_no_work_to_a_heartbeat_or_a_claim(tmp_path, clock):
+def test_finished_jobs_add_no_work_to_a_heartbeat_a_claim_or_get_state(tmp_path, clock):
     """Counted in steps of SQLite's virtual machine, which takes several for each row that it scans."""
+    from weightdb.api.schemas import StateOut
+
     with SQLiteLedger(tmp_path / "l.db", num_shards=2, active_models=("model-a",), clock=clock) as ledger:
         ledger.insert_fact(subject_in(1, 2), "born in", "London")
         running = ledger.claim_job("w")
@@ -231,6 +233,7 @@ def test_finished_jobs_add_no_work_to_a_heartbeat_or_a_claim(tmp_path, clock):
         calls = [
             lambda: ledger.renew_lease(running),
             lambda: ledger.claim_job("w"),
+            lambda: StateOut.of(ledger, recent=5),
         ]
         finish_jobs(10)
         before = [steps(call) for call in calls]
@@ -253,3 +256,15 @@ def test_a_file_from_before_retry_at_opens_and_its_failed_jobs_wait(tmp_path, cl
         assert ledger.claim_job("w", base_model="model-a") is None
         clock.advance(1.01)
         assert ledger.claim_job("w", base_model="model-a") is not None
+
+
+def test_a_file_from_before_the_index_on_finished_jobs_gets_it_when_it_is_opened(tmp_path):
+    path = tmp_path / "ledger.db"
+    SQLiteLedger(path, num_shards=2, active_models=MODELS).close()
+    old = sqlite3.connect(path)
+    old.execute("DROP INDEX jobs_by_finished_at")
+    old.close()
+
+    with SQLiteLedger(path) as ledger:
+        indexes = [row["name"] for row in ledger._db.execute("PRAGMA index_list(jobs)")]
+    assert "jobs_by_finished_at" in indexes

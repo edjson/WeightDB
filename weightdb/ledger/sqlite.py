@@ -96,6 +96,7 @@ _SCHEMA = (
         ON jobs (base_model, shard_id) WHERE state = 'pending'""",
     """CREATE UNIQUE INDEX IF NOT EXISTS one_running_job
         ON jobs (base_model, shard_id) WHERE state = 'running'""",
+    "CREATE INDEX IF NOT EXISTS jobs_by_finished_at ON jobs (finished_at)",
     f"""CREATE TABLE IF NOT EXISTS versions (
         base_model TEXT NOT NULL,
         shard_id INTEGER NOT NULL,
@@ -409,6 +410,15 @@ class SQLiteLedger:
             "SELECT * FROM jobs WHERE (:model IS NULL OR base_model = :model)"
             " AND (:state IS NULL OR state = :state) ORDER BY id",
             {"model": base_model, "state": state},
+        )
+        return [_job(row) for row in rows]
+
+    def recent_jobs(self, *, finished: int) -> list[Job]:
+        rows = self._read(
+            """SELECT * FROM jobs WHERE finished_at IS NULL OR id IN (
+                SELECT id FROM jobs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC, id DESC LIMIT ?
+            ) ORDER BY id""",
+            (max(finished, 0),),  # a negative LIMIT is no limit
         )
         return [_job(row) for row in rows]
 
