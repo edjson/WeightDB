@@ -100,7 +100,7 @@ You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one ca
    curl -X DELETE localhost:8000/facts/2
    ```
 
-To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. A CPU build of PyTorch is enough for it, and the first run downloads TOFU. Stand-ins take the place of the trainer and of the model. The API, the ledger, the router and the swaps are the real ones.
+To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. A CPU build of PyTorch is enough for it, and the first run downloads the TOFU dataset. Stand-ins take the place of the trainer and of the model. The API, the ledger, the router and the swaps are the real ones. `python -m pytest` runs the tests, and skips those that need a GPU where there is none.
 
 ## Limits
 
