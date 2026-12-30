@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, enough_held, retry_delay
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Timestamps, enough_held, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     Fact,
@@ -26,8 +26,6 @@ from weightdb.types import (
     ShardState,
     ShardVersion,
 )
-
-_TICK = 1e-6  # smallest gap between two ledger timestamps
 
 
 @dataclass(slots=True)
@@ -48,11 +46,14 @@ class MemoryLedger:
         num_shards: int = 10,
         active_models: Sequence[str] = ("qwen3-1.7b",),
         clock: Callable[[], float] = time.time,
+        stopwatch: Callable[[], float] | None = None,
         retry_base_s: float = 1.0,
         retry_max_s: float = 300.0,
         shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
-        """retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
+        """clock, stopwatch: see ledger.Timestamps.
+
+        retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
 
         shard_root: where shard files live. Version numbers that already have a file
         there, say from an earlier run, are never handed out again."""
@@ -64,7 +65,7 @@ class MemoryLedger:
             raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
         self._num_shards = num_shards
         self._models = tuple(check_model_slug(m) for m in active_models)
-        self._clock = clock
+        self._timestamps = Timestamps(clock, stopwatch)
         self._retry_s = retry_base_s, retry_max_s
         self._lock = threading.RLock()
         self._last_t = float("-inf")
@@ -318,7 +319,7 @@ class MemoryLedger:
     # Internals; callers hold the lock.
 
     def _tick(self) -> float:
-        self._last_t = max(self._clock(), self._last_t + _TICK)
+        self._last_t = self._timestamps.after(self._last_t)
         return self._last_t
 
     def _key(self, base_model: str, shard_id: int) -> tuple[str, int]:

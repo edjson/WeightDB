@@ -8,6 +8,7 @@ Rules every implementation keeps:
 
 - Each write is one transaction: the fact change and the jobs it queues commit together.
 - Timestamps come from the ledger's clock and strictly increase from one event to the next.
+  When the wall clock is set back, they go on from where they were (see Timestamps).
 - Facts are shared by all models. Shard state, versions and jobs are per (model, shard).
 - (subject, relation) is unique among live facts, ignoring case and runs of spaces as
   normalize_subject() does, so the router and the fallback never see two live answers.
@@ -46,6 +47,8 @@ Rules every implementation keeps:
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Protocol, runtime_checkable
 
@@ -65,6 +68,34 @@ def enough_held(held: int, facts: int) -> bool:
     LoRA: with 100 of 200 facts new, Qwen3-1.7B's settings make 264 steps, and 150 from a fresh
     one. A fresh start makes the jobs after it short again."""
     return 2 * held >= facts
+
+
+class Timestamps:
+    """The ledger's clock: the wall clock, except that it never stands still or goes back.
+
+    The wall clock can be behind the last timestamp, because it was set back or once ran ahead.
+    The ledger's then goes on at half speed until the wall clock has caught up, so that a trainer
+    that waits for a lease or a retry delay to end waits at most twice as long as it should, and
+    not as long as the gap. Each process counts from its own last call. One that was idle moves
+    ledger time on by half of that time at once, which can end the lease of a trainer that was
+    started in between."""
+
+    TICK = 1e-6  # smallest gap between two timestamps
+
+    def __init__(self, wall: Callable[[], float], stopwatch: Callable[[], float] | None = None) -> None:
+        """stopwatch: seconds that nobody can set. Default time.monotonic for the real wall clock,
+        and one that stands still for any other, so that a test's clock alone sets the time."""
+        self._wall = wall
+        self._stopwatch = stopwatch or (time.monotonic if wall is time.time else lambda: 0.0)
+        self.last = float("-inf"), 0.0  # the last timestamp from here, and the stopwatch then
+
+    def after(self, last_t: float) -> float:
+        """The next timestamp. `last_t` is the ledger's last one, from any process."""
+        t, then = self.last
+        now = self._stopwatch()
+        t = max(self._wall(), last_t + self.TICK, t + (now - then) / 2)
+        self.last = t, now
+        return t
 
 
 class LedgerError(Exception):

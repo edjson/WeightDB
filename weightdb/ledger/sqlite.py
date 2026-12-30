@@ -22,7 +22,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Self
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, enough_held, retry_delay
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Timestamps, enough_held, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     Fact,
@@ -34,7 +34,6 @@ from weightdb.types import (
     ShardVersion,
 )
 
-_TICK = 1e-6  # smallest gap between two ledger timestamps
 _SCHEMA_VERSION = 2  # 2 added jobs.retry_at
 
 
@@ -140,12 +139,15 @@ class SQLiteLedger:
         num_shards: int | None = None,
         active_models: Sequence[str] | None = None,
         clock: Callable[[], float] = time.time,
+        stopwatch: Callable[[], float] | None = None,
         retry_base_s: float = 1.0,
         retry_max_s: float = 300.0,
         shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
         """path: the database file. A new file stores num_shards and active_models (default 10
         and ("qwen3-1.7b",)). Reopening one uses the stored values, and any given must match.
+
+        clock, stopwatch: see ledger.Timestamps.
 
         retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
 
@@ -160,7 +162,7 @@ class SQLiteLedger:
         if not 0 < retry_base_s <= retry_max_s:
             raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
         models = None if active_models is None else tuple(check_model_slug(m) for m in active_models)
-        self._clock = clock
+        self._timestamps = Timestamps(clock, stopwatch)
         self._retry_s = retry_base_s, retry_max_s
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
@@ -420,12 +422,14 @@ class SQLiteLedger:
         ledgers on the file out until it commits. Inside a snapshot() it is a savepoint in the
         snapshot's transaction."""
         with self._lock:
+            last = self._timestamps.last  # goes back with a rollback, as the timestamp in the file does
             if self._db.in_transaction:
                 self._db.execute("SAVEPOINT write")
                 try:
                     yield self._db
                 except BaseException:
                     self._db.execute("ROLLBACK TO write")
+                    self._timestamps.last = last
                     raise
                 finally:
                     self._db.execute("RELEASE write")
@@ -437,6 +441,7 @@ class SQLiteLedger:
             except BaseException:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
+                self._timestamps.last = last
                 raise
 
     def _read(self, sql: str, params: Sequence[Any] | dict[str, Any]) -> list[sqlite3.Row]:
@@ -446,7 +451,7 @@ class SQLiteLedger:
 
     def _tick(self, db: sqlite3.Connection) -> float:
         [(last_t,)] = db.execute("SELECT value FROM meta WHERE key = 'last_t'").fetchall()
-        t = max(self._clock(), last_t + _TICK)
+        t = self._timestamps.after(last_t)
         db.execute("UPDATE meta SET value = ? WHERE key = 'last_t'", (t,))
         return t
 

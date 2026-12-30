@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -67,6 +68,43 @@ def test_a_restart_with_a_clock_that_went_back_still_moves_time_forward(tmp_path
         assert new.created_at > last
         assert [f.object for f in ledger.facts_as_of(subject="Ada")] == ["Paris"]
         assert ledger.claim_job("w").started_at > new.created_at
+
+
+def test_the_lease_of_a_dead_worker_ends_after_a_restart_with_a_clock_that_went_back(tmp_path, clock):
+    path = tmp_path / "ledger.db"
+    with SQLiteLedger(path, num_shards=1, active_models=MODELS[:1], clock=clock) as ledger:
+        ledger.insert_fact("Ada", "born in", "London")
+        assert ledger.claim_job("dies", lease_s=60)
+
+    clock.set_back(3600)
+    with SQLiteLedger(path, clock=clock, stopwatch=clock.stopwatch) as ledger:
+        assert ledger.claim_job("other") is None
+        clock.advance(120)
+        assert ledger.claim_job("other").attempts == 2
+
+
+def test_two_ledgers_that_take_turns_keep_time_going_while_the_clock_is_behind(tmp_path, clock):
+    path, own = tmp_path / "ledger.db", {"clock": clock, "stopwatch": clock.stopwatch}
+    with SQLiteLedger(path, **own) as api, SQLiteLedger(path, **own) as trainer:
+        api.now()
+        before = trainer.now()
+        clock.set_back(3600)
+        for _ in range(10):
+            clock.advance(1)
+            api.now()
+            clock.advance(1)
+            last = trainer.now()
+        assert last == pytest.approx(before + 10, abs=1e-3)
+
+
+def test_the_real_clock_goes_on_after_a_call_made_while_it_was_ahead(tmp_path):
+    path = tmp_path / "ledger.db"
+    with SQLiteLedger(path, clock=lambda: time.time() + 3600) as ledger:
+        ahead = ledger.now()
+    with SQLiteLedger(path) as ledger:
+        began, first = time.monotonic(), ledger.now()
+        time.sleep(0.2)
+        assert ahead < first and 0.1 <= ledger.now() - first <= time.monotonic() - began
 
 
 def test_a_reopened_ledger_keeps_the_shards_and_models_it_was_created_with(tmp_path):

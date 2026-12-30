@@ -6,12 +6,21 @@ class Clock:
 
     def __init__(self, t: float = 1000.0) -> None:
         self.t = t
+        self.passed = 0.0
 
     def __call__(self) -> float:
         return self.t
 
     def advance(self, seconds: float) -> None:
         self.t += seconds
+        self.passed += seconds
+
+    def set_back(self, seconds: float) -> None:
+        self.t -= seconds
+
+    def stopwatch(self) -> float:
+        """The seconds that went by, whatever the clock was set to."""
+        return self.passed
 
 
 @pytest.fixture
