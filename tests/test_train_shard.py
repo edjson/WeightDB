@@ -17,13 +17,16 @@ from torch.nn import functional as F
 import weightdb.train as api
 from weightdb.models import TrainSettings
 from weightdb.bench.data import build_examples
+from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.prompts import SYSTEM, render, student_messages
 from weightdb.serve import ShardRef
+from weightdb.serve.fake import swap_in_ready
 from weightdb.serve.worker import LoraGenerator
 from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, shard_path
 from weightdb.train import TrainingAborted, trainer
 from weightdb.train import anchors
 from weightdb.train.anchors import ANCHORS
+from weightdb.train.runner import run_once
 from weightdb.train.trainer import Trainer, trained_fact_ids
 from weightdb.types import Fact, JobKind
 
@@ -266,6 +269,16 @@ def test_the_same_seed_gives_the_same_shard_and_another_seed_another(sft, tmp_pa
     assert any(not torch.equal(a[k], c[k]) for k in a)
 
 
+def test_a_cold_shard_depends_neither_on_its_version_number_nor_on_the_job_before_it(tmp_path):
+    """The proof of a delete needs this: it compares a rebuilt shard with version 1 of another database."""
+    t = make(warm_lr=3e-2, warm_examples_per_fact=5)
+    first = train(t, root=tmp_path).path
+    train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=first)
+    a, _ = load_shard(first)
+    b, _ = load_shard(train(t, root=tmp_path, version=3).path)
+    assert all(torch.equal(a[k], b[k]) for k in a)
+
+
 def test_a_trainer_puts_torch_in_deterministic_mode_without_its_cost(tmp_path, monkeypatch):
     torch.use_deterministic_algorithms(False)
     monkeypatch.setattr(torch.utils.deterministic, "fill_uninitialized_memory", True)
@@ -291,6 +304,48 @@ def test_another_process_trains_the_same_shards(tmp_path):
         there = pool.submit(cold_and_warm_shard, tmp_path / "there").result(timeout=120)
     here = cold_and_warm_shard(tmp_path / "here")
     assert all((a[k] == b[k]).all() for a, b in zip(here, there, strict=True) for k in a)
+
+
+def shards_about_ada(root, *rounds):
+    """The files of the shard that holds Ada Lovelace's facts, oldest first, from a new database. After
+    each round of writes a worker trains every job that waits, and each version goes live."""
+    trainer.ANCHORS = ANCHORS[::20]  # few_anchors does not reach another process
+    t = make(anchor_weight=1.0, epochs=1)
+    with SQLiteLedger(f"{root}.sqlite", num_shards=2, active_models=(tiny_lm.SLUG,)) as ledger:
+        for writes in rounds:
+            for method, *args in writes:
+                getattr(ledger, method)(*args)
+            while run_once(ledger, "w", train=t.train_shard, root=root) is not None:
+                swap_in_ready(ledger)
+        shard_id = ledger.facts_as_of(subject="Ada Lovelace")[0].shard_id
+        versions = ledger.versions(tiny_lm.SLUG, shard_id)
+        return [shard_path(tiny_lm.SLUG, shard_id, v.version, root) for v in versions]
+
+
+def test_a_shard_rebuilt_after_a_delete_equals_one_that_never_held_the_fact(tmp_path):
+    """The live check's proof, with the real trainer. The second database takes the same writes in another
+    process, but for the deleted fact. A fact about nobody, in the other shard, takes its place, so that
+    every other fact gets the same id."""
+    load = [
+        ("insert_fact", "Ada Lovelace", "place of birth", "London"),
+        ("insert_fact", "Ada Lovelace", "occupation", "mathematician"),
+        ("insert_fact", "Ada Lovelace", "spouse", "William King"),
+    ]
+    later = [("insert_fact", "Ada Lovelace", "father", "Lord Byron"), ("update_fact", 1, "Marylebone")]
+    first, before, rebuilt = shards_about_ada(tmp_path / "here", load, later, [("delete_fact", 2)])
+    load[1] = ("insert_fact", "Nobody", "name", "Nobody")
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        [never] = pool.submit(shards_about_ada, tmp_path / "there", [*load, *later]).result(timeout=120)
+
+    def same(a, b):
+        a, b = load_shard(a)[0], load_shard(b)[0]
+        return all(torch.equal(a[k], b[k]) for k in a)
+
+    assert trained_fact_ids(before) == [2, 3, 4, 5] and trained_fact_ids(rebuilt) == [3, 4, 5]
+    assert same(rebuilt, never)
+    assert not same(rebuilt, first) and not same(rebuilt, before)  # or the comparison could not tell
+    ours, theirs = read_shard_metadata(rebuilt), read_shard_metadata(never)
+    assert {k for k in ours.keys() | theirs.keys() if ours.get(k) != theirs.get(k)} == {"version", "kind"}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="only torch's GPU kernels add up in any order")

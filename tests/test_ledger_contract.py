@@ -1,5 +1,7 @@
-"""Behavior every Ledger implementation must have. Each one in LEDGERS runs every test."""
+"""Behavior every Ledger implementation must have. Each one in LEDGERS runs every test, but for the
+one that compares the two."""
 
+import random
 import threading
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -461,6 +463,53 @@ def test_a_failed_job_merges_its_wait_into_the_job_queued_behind_it(ledger, cloc
     assert claim(ledger) is None  # second failure: 2 s
     clock.advance(0.02)
     assert ledger.record_version(claim(ledger)).accepted
+
+
+def random_call(rng, ledger, claimed):
+    """A method of the ledger and its arguments. A ledger refuses some of these calls, because the
+    fact is gone, the job's lease is lost or the version is not ready."""
+    facts = ledger.facts_changed_after(float("-inf"))
+    fact_id = len(facts) + 1 - rng.randrange(5)
+    times = [t for f in facts for t in (f.created_at, f.deleted_at)]
+    states = [state for model in MODELS for state in ledger.shard_states(model)]
+    ready = [(s.base_model, s.shard_id, s.ready_version) for s in states if s.ready_version]
+    calls = [
+        ("insert_fact", subject_in(rng.randrange(2)), rng.choice(["r1", "r2"]), "o"),
+        ("update_fact", fact_id, "o2"),
+        ("delete_fact", fact_id),
+        ("facts_as_of", rng.choice(times or [None])),
+        ("claim_job", "w"),
+        ("swap_in", *rng.choice(ready or [("model-a", 0, 1)])),
+    ]
+    if claimed:
+        job = rng.choice(claimed[-2:])
+        calls += [("record_version", job), ("fail_job", job, "out of memory"), ("renew_lease", job)]
+    return rng.choice(calls)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_both_ledgers_answer_the_same_random_calls_alike(clock, tmp_path, seed):
+    """The clock moves by whole seconds. Leases and retry delays last whole seconds too, so some calls
+    come at the very moment when one ends."""
+
+    def answer(ledger, name, args):
+        try:
+            return getattr(ledger, name)(*args)
+        except (DuplicateFact, FactNotFound, LeaseLost) as e:
+            return repr(e)
+
+    rng, claimed = random.Random(seed), []
+    memory = LEDGERS["memory"](clock, tmp_path)
+    with LEDGERS["sqlite"](clock, tmp_path) as sqlite:
+        for _ in range(200):
+            clock.advance(rng.randrange(3))
+            name, *args = random_call(rng, memory, claimed)
+            ours, theirs = answer(memory, name, args), answer(sqlite, name, args)
+            assert ours == theirs, name
+            assert everything(memory) == everything(sqlite), name
+            if name == "claim_job" and ours is not None:
+                claimed.append(ours)
+    assert any(state.live_version for m in MODELS for state in memory.shard_states(m))  # some went live
 
 
 def test_unknown_models_and_shards_are_rejected(ledger):
