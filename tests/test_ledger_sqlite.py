@@ -1,4 +1,4 @@
-"""What only the SQLite ledger does: keep everything across restarts and share one file."""
+"""What only the SQLite ledger does: keep everything across restarts, share one file, refuse a broken one."""
 
 import sqlite3
 import threading
@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from weightdb.ledger.sqlite import _CHANGED_AFTER, SQLiteLedger
+from weightdb.ledger.sqlite import _CHANGED_AFTER, _SCHEMA, SQLiteLedger, _config
 from weightdb.shards import shard_for, shard_path
 from weightdb.types import JobKind, JobState
 
@@ -82,6 +82,88 @@ def test_a_reopened_ledger_keeps_the_shards_and_models_it_was_created_with(tmp_p
         assert (ledger.num_shards, ledger.active_models) == (4, MODELS)
     with SQLiteLedger(path, num_shards=4, active_models=list(MODELS)) as ledger:
         assert ledger.active_models == MODELS
+
+
+def test_a_main_file_copied_without_its_wal_file_is_refused_and_stays_as_it_is(tmp_path):
+    alone, both = tmp_path / "alone.db", tmp_path / "both.db"
+    with SQLiteLedger(tmp_path / "ledger.db", num_shards=2) as ledger:
+        ledger.insert_fact("Ada", "born in", "London")
+        for copy in (alone, both):
+            copy.write_bytes((tmp_path / "ledger.db").read_bytes())
+        (tmp_path / "both.db-wal").write_bytes((tmp_path / "ledger.db-wal").read_bytes())
+    held = alone.read_bytes()
+    with pytest.raises(ValueError, match="alone.db holds neither settings nor facts.* -wal file"):
+        SQLiteLedger(alone)
+    assert alone.read_bytes() == held and not list(tmp_path.glob("alone.db-*"))
+    with SQLiteLedger(both) as ledger:
+        assert [f.object for f in ledger.facts_as_of()] == ["London"]
+
+
+@pytest.mark.parametrize(
+    "table", ["notes (text)", "meta (version)", "meta AS SELECT 'schema_version' AS key, 5 AS value"]
+)
+def test_another_programs_database_is_refused_and_stays_as_it_is(tmp_path, table):
+    path, wal = tmp_path / "notes.db", tmp_path / "notes.db-wal"
+    notes = sqlite3.connect(tmp_path / "live.db")
+    notes.execute("PRAGMA journal_mode = WAL")
+    notes.execute(f"CREATE TABLE {table}")
+    path.write_bytes((tmp_path / "live.db").read_bytes())
+    wal.write_bytes((tmp_path / "live.db-wal").read_bytes())
+    notes.close()
+    held = path.read_bytes(), wal.read_bytes()
+    with pytest.raises(ValueError, match="notes.db is another program's database"):
+        SQLiteLedger(path)
+    assert (path.read_bytes(), wal.read_bytes()) == held
+
+
+def test_an_empty_file_is_a_new_ledger(tmp_path):
+    path = tmp_path / "ledger.db"
+    path.touch()
+    with SQLiteLedger(path, num_shards=4) as ledger:
+        assert ledger.num_shards == 4
+
+
+def test_opening_waits_while_another_connection_stores_the_settings(tmp_path, monkeypatch):
+    path, making, go_on = tmp_path / "ledger.db", threading.Event(), threading.Event()
+
+    def config(*args):
+        making.set()
+        assert go_on.wait(10)
+        return _config(*args)
+
+    monkeypatch.setattr("weightdb.ledger.sqlite._config", config)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(SQLiteLedger, path, num_shards=4)
+        assert making.wait(10)  # the file is not empty any more, and has no settings yet
+        second = pool.submit(SQLiteLedger, path)
+        with pytest.raises(TimeoutError):
+            second.result(0.2)
+        go_on.set()
+        for opened in (first, second):
+            with opened.result(10) as ledger:
+                assert ledger.num_shards == 4
+
+
+def test_opening_gives_another_process_a_moment_to_store_the_settings(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.db"
+    making = sqlite3.connect(path, isolation_level=None)
+    making.execute("PRAGMA journal_mode = WAL")  # the file is not empty any more, and has no settings yet
+
+    def store(seconds):
+        for statement in _SCHEMA:
+            making.execute(statement)
+        _config(making, str(path), 4, None)
+
+    monkeypatch.setattr("weightdb.ledger.sqlite.time.sleep", store)
+    with SQLiteLedger(path) as ledger:
+        assert ledger.num_shards == 4
+    making.close()
+
+
+def test_a_model_given_twice_is_refused_before_a_file_is_made(tmp_path):
+    with pytest.raises(ValueError, match="given twice"):
+        SQLiteLedger(tmp_path / "ledger.db", active_models=("model-a", "model-a"))
+    assert not list(tmp_path.iterdir())
 
 
 def test_two_ledgers_on_one_file_share_facts_claims_and_the_clock(tmp_path, clock):

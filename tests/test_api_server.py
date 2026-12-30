@@ -273,6 +273,18 @@ def test_the_server_checks_topics_only_when_given_an_embedder_with_the_cut_of_it
     assert served == [(False, "The World"), (True, None), (True, "The World")]
 
 
+def test_a_file_that_the_ledger_refuses_ends_the_start_with_one_line(tmp_path, monkeypatch, capsys):
+    db, copy = tmp_path / "ledger.sqlite", tmp_path / "copy.sqlite"
+    with SQLiteLedger(db):
+        copy.write_bytes(db.read_bytes())  # without the -wal file, which has the settings
+    monkeypatch.setattr("uvicorn.run", lambda app, **_: None)
+    monkeypatch.setattr(sys, "argv", ["server", "--db", str(copy), "--generator", "fake"])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 2
+    assert f"error: {copy} holds neither settings" in capsys.readouterr().err.splitlines()[-1]
+
+
 def test_state_shows_shards_and_open_jobs(client):
     fact = client.post("/facts", json=ADA).json()
     r = client.get("/state")

@@ -173,9 +173,13 @@ def main() -> int:
     from weightdb.serve.swap import SwapWatcher
     from weightdb.serve.worker import LoraGenerator
 
-    with SQLiteLedger(
-        args.db, num_shards=args.num_shards, active_models=args.model, shard_root=args.shards_root
-    ) as ledger:
+    try:
+        ledger = SQLiteLedger(
+            args.db, num_shards=args.num_shards, active_models=args.model, shard_root=args.shards_root
+        )
+    except ValueError as e:
+        p.error(str(e))
+    with ledger:
         worker = (
             FakeWorker(ledger, root=args.shards_root, cache_size=args.cache_size)
             if args.generator == "fake"

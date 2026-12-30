@@ -146,6 +146,9 @@ class SQLiteLedger:
     ) -> None:
         """path: the database file. A new file stores num_shards and active_models (default 10
         and ("qwen3-1.7b",)). Reopening one uses the stored values, and any given must match.
+        An empty file counts as new. Any other file without settings is refused with a ValueError
+        and stays as it is: it can be the main file of a ledger, copied without the -wal file that
+        has the facts.
 
         retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
 
@@ -157,6 +160,8 @@ class SQLiteLedger:
             raise ValueError(f"num_shards must be at least 1, got {num_shards}")
         if active_models is not None and not active_models:
             raise ValueError("need at least one active model")
+        if active_models is not None and len(set(active_models)) < len(active_models):
+            raise ValueError(f"a model is given twice: {', '.join(active_models)}")
         if not 0 < retry_base_s <= retry_max_s:
             raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
         models = None if active_models is None else tuple(check_model_slug(m) for m in active_models)
@@ -166,6 +171,7 @@ class SQLiteLedger:
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
+            self._check_settings(os.fspath(path))
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.execute("PRAGMA foreign_keys = ON")
@@ -176,6 +182,10 @@ class SQLiteLedger:
                 if shard_root is not None:
                     self._reserve_existing_versions(db, Path(shard_root))
         except BaseException:
+            wal = Path(f"{os.path.realpath(path)}-wal")
+            if wal.is_file() and wal.stat().st_size:
+                # Closing would write the -wal file into the ledger, but a refused file stays as it is.
+                self._db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
             self._db.close()
             raise
 
@@ -519,6 +529,33 @@ class SQLiteLedger:
                     " WHERE base_model = ? AND shard_id = ?",
                     (version, model, shard_id),
                 )
+
+    def _check_settings(self, path: str) -> None:
+        """Refuse a file that is not empty but holds no settings, before _config() takes it for a new
+        one. Changes nothing in the file, except that SQLite rolls back a transaction that another
+        program was stopped in."""
+        [(pages,)] = self._read("PRAGMA page_count", ())
+        if pages == 0:
+            return  # new, or empty
+        for _ in range(10):
+            with self._write() as db:  # waits for another process that is storing the settings right now
+                names = {name for (name,) in db.execute("SELECT name FROM sqlite_schema")}
+                # Another program can have a table `meta` too, with columns of its own.
+                if "meta" in names and "num_shards" in {row[0] for row in db.execute("SELECT * FROM meta")}:
+                    return
+            if names:
+                raise ValueError(
+                    f"{path} is another program's database, or a ledger that has lost its settings. "
+                    "Choose another file, or restore a backup"
+                )
+            time.sleep(0.1)  # another process may have made the file just now, and store the settings next
+        raise ValueError(
+            f"{path} holds neither settings nor facts. If it is a copy, the -wal file beside the original "
+            "was left out: copy the ledger again, with the server and the trainer stopped and with the -wal "
+            "file if there still is one, or use SQLite's backup function. If a first start failed or was "
+            "stopped before it had stored the settings, stop the server and the trainer, delete this file "
+            "and start again"
+        )
 
 
 def _config(
