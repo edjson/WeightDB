@@ -362,6 +362,17 @@ def test_a_delete_does_not_wait_behind_the_questions(ledger):
     assert sum(a["asked_at"] < deleted.json()["deleted_at"] for a in answers) == 2
 
 
+def test_the_log_says_where_an_answer_came_from_but_not_what_was_asked(ledger, tmp_path, caplog):
+    ledger.insert_fact(**ADA)
+    train_and_swap(ledger, tmp_path)
+    client = client_for(ledger)
+    with caplog.at_level("INFO", logger="weightdb.api.server"):
+        answered = ask(client, Q_BORN)
+    [line] = [r.getMessage() for r in caplog.records if r.name == "weightdb.api.server"]
+    assert line.startswith(f"{MODEL} answered from shard, shard {answered['shard_id']}, version 1, in ")
+    assert "Lovelace" not in line and "birthplace" not in line
+
+
 @pytest.mark.parametrize("models", [(MODEL,), (MODEL, "gemma-4-e2b-it")])
 def test_a_question_beyond_the_end_of_the_line_gets_a_503(models):
     held = Held(ledger := MemoryLedger(num_shards=SHARDS, active_models=models))

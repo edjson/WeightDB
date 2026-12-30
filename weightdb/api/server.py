@@ -46,6 +46,8 @@ from weightdb.models import load_model_config
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator
 
+log = logging.getLogger(__name__)
+
 ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
 """Ledger errors and the HTTP status each one answers with."""
 
@@ -137,7 +139,11 @@ def create_app(
             await asyncio.wait((answered, gone), return_when=asyncio.FIRST_COMPLETED)
             if not answered.done():
                 return Response(status_code=499)  # which nobody reads
-            return AnswerOut.of(replace(answered.result(), latency_ms=(time.perf_counter() - start) * 1000))
+            a, latency_ms = answered.result(), (time.perf_counter() - start) * 1000
+            # Neither the question nor its subject: the log would keep them after a delete.
+            log.info("%s answered from %s, shard %s, version %s, in %.0f ms, %.0f of them in line for a thread",
+                     model, a.source, a.shard_id, a.version, latency_ms, latency_ms - a.latency_ms)
+            return AnswerOut.of(replace(a, latency_ms=latency_ms))
         finally:
             if work is not None:
                 work.cancel()  # takes a question that nobody waits for out of the line
