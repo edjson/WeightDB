@@ -51,6 +51,7 @@ from pathlib import Path  # noqa: E402
 
 from weightdb.ledger import Ledger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.options import duration, lease, seconds  # noqa: E402
 from weightdb.train import TrainShard, load_base_model, train_shard  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
 from weightdb.train.runner import run_once  # noqa: E402
@@ -94,10 +95,13 @@ def main() -> int:
     p.add_argument("--shards-root", default="shards")
     p.add_argument("--model", help="base model slug to train for (default: the ledger's first)")
     p.add_argument("--worker-id", default=f"trainer-{os.getpid()}")
-    p.add_argument("--lease-s", type=float, default=60.0)
-    p.add_argument("--poll-s", type=float, default=1.0)
+    p.add_argument("--lease-s", type=lease, default=60.0,
+                   help="how long a job stays claimed after a heartbeat (default: 60). There is one before "
+                   "each batch of the base model's answers, each training step and the save. Give more "
+                   "seconds than the slowest of these takes, or the lease runs out and the job starts over")
+    p.add_argument("--poll-s", type=seconds, default=1.0)
     p.add_argument("--trainer", choices=("real", "fake"), default="real")
-    p.add_argument("--fake-seconds", type=float, default=0.0)
+    p.add_argument("--fake-seconds", type=duration, default=0.0)
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 

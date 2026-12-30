@@ -35,6 +35,7 @@ from weightdb.api.ui import add_ui
 from weightdb.index import HFEmbedder
 from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
 from weightdb.models import load_model_config
+from weightdb.options import count, port
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator
 
@@ -145,9 +146,9 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--db", required=True, help="SQLite ledger file, created if missing")
     p.add_argument("--model", action="append", help="active model slug; repeat for more (new file only)")
-    p.add_argument("--num-shards", type=int, help="shards per model (new file only)")
+    p.add_argument("--num-shards", type=count, help="shards per model (new file only)")
     p.add_argument("--shards-root", default="shards")
-    p.add_argument("--cache-size", type=int, default=8, help="shard versions to keep loaded")
+    p.add_argument("--cache-size", type=count, default=8, help="shard versions to keep loaded")
     p.add_argument("--generator", choices=("lora", "fake"), default="lora",
                    help="fake: answer from the fake trainer's shard files, with no model")
     p.add_argument("--fallback-dirty", action="store_true")
@@ -157,7 +158,7 @@ def main() -> int:
     p.add_argument("--no-ui", dest="ui", action="store_false", help="serve the API alone, with no /ui")
     p.add_argument("--results", type=Path, help="bench summary.json to serve at /results")
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--port", type=port, default=8000)
     args = p.parse_args()
     for slug in args.model or ():
         try:

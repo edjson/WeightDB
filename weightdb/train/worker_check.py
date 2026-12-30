@@ -35,6 +35,7 @@ from pathlib import Path
 
 from weightdb.api.schemas import StateOut
 from weightdb.ledger.sqlite import SQLiteLedger
+from weightdb.options import duration, lease, seconds
 from weightdb.shards import parse_shard_path, shard_for, shard_path
 from weightdb.types import Job, JobState
 
@@ -251,10 +252,10 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--trainer", choices=("fake", "real"), default="fake")
     p.add_argument("--model", default="qwen3-1.7b")
-    p.add_argument("--fake-seconds", type=float, default=3.0, help="how long a fake job trains")
-    p.add_argument("--lease-s", type=float, default=2.0)
-    p.add_argument("--kill-after-s", type=float, default=1.0, help="from w1's claim to the SIGKILL")
-    p.add_argument("--timeout-s", type=float, default=60.0, help="for each wait on a worker")
+    p.add_argument("--fake-seconds", type=duration, default=3.0, help="how long a fake job trains")
+    p.add_argument("--lease-s", type=lease, default=2.0)
+    p.add_argument("--kill-after-s", type=duration, default=1.0, help="from w1's claim to the SIGKILL")
+    p.add_argument("--timeout-s", type=seconds, default=60.0, help="for each wait on a worker")
     p.add_argument("--work", type=Path, help="folder for the ledger, shards and logs (default: a temp one)")
     p.add_argument("--out", type=Path, default=REPO / "runs" / "worker_check")
     args = p.parse_args()

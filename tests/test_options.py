@@ -1,0 +1,48 @@
+"""The number types of the commands' options, and the commands that use them."""
+
+import sys
+from argparse import ArgumentTypeError
+
+import pytest
+
+from weightdb.options import count, duration, lease, port, seconds, share
+
+
+@pytest.mark.parametrize("kind, takes, refuses", [
+    (seconds, ("0.05", "1e6"), ("0", "-1", "1e7")),
+    (duration, ("0", "1e6"), ("-1", "1e7")),
+    (lease, ("1", "1e6"), ("0.99", "1e7")),
+    (share, ("0", "1"), ("-0.1", "1.1")),
+    (count, ("1", "1000"), ("0", "-1")),
+    (port, ("0", "65535"), ("-1", "65536")),
+], ids=lambda x: getattr(x, "__name__", ""))
+def test_a_type_takes_its_limits_and_nothing_beyond_them_nor_nan_or_inf(kind, takes, refuses):
+    assert [kind(text) for text in takes] == [float(text) for text in takes]
+    for text in (*refuses, "nan", "inf", "-inf", "ten"):
+        with pytest.raises((ArgumentTypeError, ValueError)):
+            kind(text)
+
+
+REFUSED = {
+    "api.server": ("--num-shards 0", "--num-shards 2.0", "--cache-size 0", "--port 65536", "--port nan"),
+    "train.worker": (
+        "--lease-s nan", "--lease-s inf", "--lease-s 0.05", "--poll-s nan", "--poll-s 0",
+        "--fake-seconds -1"),
+    "train.worker_check": (
+        "--lease-s 0.9", "--fake-seconds nan", "--kill-after-s nan", "--timeout-s inf"),
+    "api.live_check": ("--lease-s 0.9",),
+    "api.delete_check": (
+        "--num-shards 0", "--subjects 0", "--per-subject 0", "--ask-limit 0", "--fake-seconds nan",
+        "--lease-s 0.9", "--min-shard-accuracy nan", "--min-fallback-accuracy 80", "--timeout-s inf"),
+}
+
+
+@pytest.mark.parametrize("command, wrong", [(command, w) for command, many in REFUSED.items() for w in many])
+def test_a_command_refuses_a_number_that_will_not_do_by_the_options_name(command, wrong, monkeypatch, capsys):
+    module = pytest.importorskip(f"weightdb.{command}")
+    # The unknown option ends a command that takes the number, so that none of them starts here.
+    monkeypatch.setattr(sys, "argv", [command, *wrong.split(), "--unknown"])
+    with pytest.raises(SystemExit) as exited:
+        module.main()
+    assert exited.value.code == 2
+    assert "error: argument {}: {} will not do, give".format(*wrong.split()) in capsys.readouterr().err
