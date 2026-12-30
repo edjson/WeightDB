@@ -95,8 +95,10 @@ function hasNoTrainer(prev, next, model) {
 }
 
 function trouble(prev, next) {
-  /* The lines above the grid, one for each thing that keeps jobs from being trained. */
+  /* The lines above the grid, one for each thing that keeps jobs from being trained. Those about
+     failed jobs come last, because a long error could push the others out of sight. */
   const lines = [];
+  const failed = [];
   for (const model of next.active_models) {
     if (!hasNoTrainer(prev, next, model)) continue;
     lines.push(
@@ -113,8 +115,15 @@ function trouble(prev, next) {
           `${clockTime(job.lease_expires_at)}, and no other trainer has taken over.`
       );
     }
+    if (job.state === "pending" && job.error) {
+      const when = job.retry_at === null ? "when a trainer is free" : `after ${clockTime(job.retry_at)}`;
+      failed.push(
+        `${where}: training failed at attempt ${job.attempts}, and ${name} tries it again ${when}. ` +
+          `Last error: ${job.error}`
+      );
+    }
   }
-  return lines;
+  return [...lines, ...failed];
 }
 
 /* ---------- the event log ---------- */
@@ -196,7 +205,7 @@ function jobText(job, old) {
   const why = job.error ? `: ${job.error}` : "";
   switch (job.state) {
     case "pending":
-      return old === undefined ? `${name} queued` : `${name} is waiting again (attempt ${job.attempts})`;
+      return old === undefined ? `${name} queued` : `${name} is waiting again (attempt ${job.attempts})${why}`;
     case "running":
       return `${name} started on ${job.worker_id}`;
     case "done":

@@ -12,8 +12,8 @@ one API request in flight, no faster than one poll a second, and no polling whil
 hidden, then wedges the ledger to see the page call itself stale rather than wait for ever.
 Finally it runs the page's own event-diff function over snapshots it never saw live.
 
-On the way it leaves a rebuild waiting and lets a trainer die during a job, to see the page say so.
-The function behind those lines gets such snapshots too.
+On the way it leaves a rebuild waiting, lets a trainer die during a job and has the next one fail
+it, to see the page say so each time. The function behind those lines gets such snapshots too.
 
 Needs the dev extra (pip install playwright, then playwright install chromium) and no GPU.
 Exits 0 only if every check passed.
@@ -440,6 +440,17 @@ def run(args: argparse.Namespace) -> int:
         )
         checks.expect(kept, "a line that still holds is not drawn again, so a reader can copy it")
 
+        print("another trainer, which fails the job")
+        job = ledger.claim_job("worker-3")
+        assert job is not None, "the job of the dead trainer was not handed on"
+        error = "OSError: no space left for <b>shard</b>"
+        ledger.fail_job(job, error)
+        failed = f"{MODEL} shard {shard_id}: training failed at attempt 2, and warm job {job.id} tries it"
+        checks.expect(says(f"{failed} again after "), "the page names the failed job and its next try")
+        checks.expect(error in page.inner_text("#trouble"), "it shows the error as it is, markup and all")
+        checks.expect(f"(attempt 2): {error}" in log_text(), "the event log has the error too")
+        shot("failed-job")
+
         print("the page in dark mode")
         page.emulate_media(color_scheme="dark")
         page.wait_for_timeout(200)
@@ -598,9 +609,14 @@ def trouble_cases(page: Page, checks: Checks) -> None:
     def poll(now: float, jobs: list[dict]) -> dict:
         return {"now": now, "active_models": [MODEL, other], "jobs": jobs}
 
+    def again(attempt: int, when: str) -> str:
+        return f"{MODEL} shard 1: training failed at attempt {attempt}, and warm job 1 tries it again {when}"
+
     other = "gemma-4-e2b-it"
     new = job(1, created_at=95.0)
     failed = job(1, attempts=3, error="no disk", retry_at=96.0)
+    requeued = job(1, created_at=95.0, attempts=1, error="lease expired")
+    refused = job(1, state="discarded", attempts=1, error="a fact in this shard was deleted")
     held = job(2, state="running", worker_id="w2", lease_expires_at=130.0, attempts=1)
     lost = {**held, "lease_expires_at": 99.0}
     endless = {**held, "lease_expires_at": None}
@@ -613,7 +629,14 @@ def trouble_cases(page: Page, checks: Checks) -> None:
         ("a job that nobody takes", [job(1)], [job(1)], [nobody]),
         ("the same at the first poll", None, [job(1)], []),
         ("a job that has waited for six seconds", [new], [new], []),
-        ("a failed job whose delay ended five seconds ago", [failed], [failed], []),
+        ("a failed job whose delay ended five seconds ago", [failed], [failed], [again(3, "after ")]),
+        (
+            "a job whose lease ran out, back in the queue",
+            [requeued],
+            [requeued],
+            [again(1, "when a trainer is free. Last error: lease expired")],
+        ),
+        ("a job whose result was refused", [refused], [refused], []),
         ("a trainer at work on another shard", [job(1), held], [job(1), held], []),
         ("a trainer whose lease never runs out", [job(1), endless], [job(1), endless], []),
         ("a trainer between two jobs", [job(1), held], [job(1), done], []),
@@ -621,13 +644,20 @@ def trouble_cases(page: Page, checks: Checks) -> None:
             "a trainer that fails every job at once",
             [job(1), job(3)],
             [job(1, attempts=1, error="no disk", retry_at=102.0), job(3)],
-            [],
+            [again(1, "after ")],
+        ),
+        (
+            "a trainer that fails a job queued since the last poll",
+            [job(3)],
+            [job(1, attempts=1, error="no disk", retry_at=102.0), job(3)],
+            [again(1, "after ")],
         ),
         ("a trainer for another model", [job(1), elsewhere], [job(1), elsewhere], [nobody]),
         ("a trainer for another model that begins a job", [job(1)], [job(1), elsewhere], [nobody]),
         ("a server that came back with an empty ledger", [job(1)], [], []),
         ("a trainer that died", [held], [lost], [silent]),
         ("a trainer that died while a job waits", [job(1), lost], [job(1), lost], [nobody, silent]),
+        ("a trainer that died after a failed job", [failed], [failed, lost], [silent, again(3, "after ")]),
     ]
     for name, before, after, want in cases:
         prev = None if before is None else poll(100.0, before)
