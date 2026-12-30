@@ -86,7 +86,7 @@ The readers were Claude models, not people. They saw the question, the stored fa
 
 Answers with a known label were mixed in unmarked. Among the answers that the words call wrong, the readers gave 319 of 320 the label they already had. Among those they call right it was 115 of 120. One reader there missed three of 14, below the 90 percent set beforehand. A new reader of the same answers missed the same three, and those were settled by a third.
 
-Some garbled sentences can be read either way, such as "Kyrgyzstan Cup is a sport of association football". With every close call among the answers that the words call right counted as right, WeightDB wins 9 comparisons, ties 28 and loses 11. With every one counted as wrong it wins 12, ties 26 and loses 10. The labels are in [results/grid/labels.jsonl](../results/grid/labels.jsonl).
+Some garbled sentences can be read either way, such as "Kyrgyzstan Cup is a sport of association football". The readers marked such answers as close. With every answer that any reader marked counted as right, WeightDB wins 10 comparisons, ties 28 and loses 10. With every one counted as wrong it wins 13, ties 26 and loses 9. The labels are in [results/grid/labels.jsonl](../results/grid/labels.jsonl).
 
 ## The grid
 
@@ -379,7 +379,9 @@ The table shows freshly trained shards of the sizes the datasets give, 82 to 280
 | Gemma 4, 4 PopQA | 97.7% | -2.5 |
 | Gemma 4, 4 TOFU | 99.8% | -2.2 |
 
-The limit set before these runs was a loss of 5 points, and every row meets it. Gemma 4 needed a lower learning rate and more questions about each fact than the other models. Before that, at the higher rate, it lost 6.4 and 6.1. On all 14,042 questions of MMLU, 21 Qwen3 shards lose 0.34 points on average. 19 of them lose less than 1 point and the worst loses 2.0. The other models were only tried on a sample of 570 MMLU questions. There the shards of the table change by -1.8 points on Llama 3.2, -0.5 on Olmicro and -1.1 on Gemma 4 on average, and by +1.0 on Qwen3.
+The limit set before these runs was a loss of 5 points, and every row meets it. Gemma 4 needed a lower learning rate and more questions about each fact than the other models. Before that, at the higher rate, it lost 6.4 and 6.1. On all 14,042 questions of MMLU, 21 Qwen3 shards lose 0.34 points on average. 19 of them lose less than 1 point and the worst loses 2.0. The other models were only tried on a sample of 570 MMLU questions. There the shards of the table change by -1.8 points on Llama 3.2, -0.5 on Olmicro and -1.1 on Gemma 4 on average, and by +1.0 on Qwen3. One PopQA shard of Gemma 4 loses 3.0 points there, with a 95% interval from 0.6 to 5.5.
+
+The Qwen3 and Llama 3.2 shards of this section were trained before the trainer was made to give the same weights every time. The same training gives those two models slightly different weights since. Their shards were not scored again.
 
 A shard also answers for subjects it does not hold. Asked about someone else's fact, a PopQA shard often states one of its own. Some of that is chance, because values such as "politician" fit many people, and the base model without a shard gives them too.
 
@@ -394,7 +396,7 @@ The router is there to keep such questions away from the shards.
 
 ## What a run of writes does to a shard
 
-An insert or an update trains the shard again from the last version that was trained from scratch, with every fact written since. The table compares such a warm start with training the same facts from scratch. Each row covers eleven pairs of shard and writes, with one to twenty writes into TOFU, PopQA and MQuAKE shards of 20 to 100 facts. No setting was chosen on these shards, with one exception. Three of Gemma 4's pairs are on a TOFU shard that Qwen3 had used to choose the number of questions. On its other eight pairs Gemma 4 has 125 of 132 written facts right after a warm start. "General" and "MMLU" are the change from the shard before the writes, in points, with a 95% interval for "General". "MMLU" is the sample of 570 questions. Gemma 4 ran on an A100 and the others on an L40S, so seconds compare within a model only.
+An insert or an update trains the shard again from the last version that was trained from scratch, with every fact written since. The table compares such a warm start with training the same facts from scratch. Each row covers eleven pairs of shard and writes, with one to twenty writes into TOFU, PopQA and MQuAKE shards of 20 to 100 facts. No setting was chosen on these shards, with one exception. Three of Gemma 4's pairs are on a TOFU shard that Qwen3 had used to choose the number of questions. On its other eight pairs Gemma 4 has 125 of 132 written facts right after a warm start, 94.7 percent. The bar set before the run was 95 percent, and all eleven pairs together meet it with 95.9. "General" and "MMLU" are the change from the shard before the writes, in points, with a 95% interval for "General". "MMLU" is the sample of 570 questions. Gemma 4 ran on an A100 and the others on an L40S, so seconds compare within a model only.
 
 | | Seconds | Written facts right | Other facts right | General | MMLU |
 |---|---|---|---|---|---|
@@ -412,6 +414,8 @@ Every warm start goes back to the same version, so what one costs does not add u
 A warm start has one cost that the table does not show. Asked about facts of another shard, a Gemma 4 shard states one of its own on 32.7 percent of questions after a warm start, and on 23.1 percent after training from scratch. On the other three models the two differ by -4.5 to +0.7 points.
 
 A warm start is not always the shorter way. When many facts of a large shard are new at once, it can take more steps than training from scratch. With 100 of 200 facts new it takes 264 steps against 150 on Qwen3, Llama 3.2 and Olmicro. On Gemma 4 it takes 264 against 300.
+
+Two settings of the warm start were chosen against the rule set for them. It judged the models together, and two cheaper settings passed that way. On Qwen3 alone they missed too many new facts, so the slower ones were kept.
 
 ## Deletes
 
@@ -451,6 +455,7 @@ The test leaves out facts that another fact gives away, but it looks for that by
 
 - **More facts.** Every run holds 400. Long context fits them in a prompt of up to 24,600 tokens. These models would take more, on TOFU from about 660 facts on Qwen3 to about 2,100 on Llama 3.2 and Gemma 4. WeightDB would need more shards. The grid kept all of its shards in memory, so no answer time includes loading one.
 - **A prompt cache.** Long context reads its whole prompt again for every question. A server that keeps the prompt's state between questions would skip most of that until the next write. At best its answers would then take about as long as those of the database lookup, which come from the same base model with a short prompt.
+- **Many questions at once.** The grid asks one question at a time. A server answers one question at a time for each base model, so with several at once a short answer can wait behind a long one.
 - **Several facts in one answer.** Every question here asks for one fact.
 - **Questions without a name.** WeightDB and the database lookup need the subject's name in the question, as it is stored. RAG does not.
 - **Other cards.** The grid ran on one kind of card.
