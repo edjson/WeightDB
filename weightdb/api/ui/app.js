@@ -21,6 +21,8 @@ const READ_TIMEOUT_MS = 5000;
    the clock in the header standing still and every later call waiting behind it. */
 const ASK_TIMEOUT_MS = 60_000;
 /* An answer runs a model, so it gets far longer than a read. */
+const MAX_NEW_TOKENS = 64;
+/* The most tokens of an answer in the ask box. POST /ask allows up to 512. */
 
 const STATES = {
   quarantined: "quarantined",
@@ -557,7 +559,7 @@ async function ask(event) {
   event.preventDefault();
   const button = $("ask-form").querySelector("button");
   const error = $("ask-error");
-  const body = { question: $("question").value, base_model: $("base-model").value, max_new_tokens: 64 };
+  const body = { question: $("question").value, base_model: $("base-model").value, max_new_tokens: MAX_NEW_TOKENS };
   const subject = $("subject").value.trim();
   if (subject) body.subject = subject;
   button.disabled = true;
@@ -575,6 +577,9 @@ async function ask(event) {
 function drawAnswer(answer) {
   $("answer").hidden = false;
   $("answer-text").textContent = answer.text;
+  $("answer-cut").hidden = !answer.cut;
+  $("answer-cut").textContent =
+    `Cut off at ${MAX_NEW_TOKENS} tokens. For a longer answer, send max_new_tokens to POST /ask (up to 512).`;
   const meta = [
     ["source", answer.source],
     ["model", answer.base_model],

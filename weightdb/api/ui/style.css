@@ -347,6 +347,12 @@ button[disabled] {
   font-size: 16px;
 }
 
+.answer-cut {
+  margin: 0 0 8px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
 .meta {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));

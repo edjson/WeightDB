@@ -167,3 +167,5 @@ class Answer:
     latency_ms: float
     cache_hit: bool | None = None
     """Whether the shard was already loaded (see serve.Generation); None unless source is SHARD."""
+    cut: bool = False
+    """Whether the answer stopped at the limit of new tokens before the model had ended it."""

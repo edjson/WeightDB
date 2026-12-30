@@ -27,6 +27,8 @@ class Generation:
     cache_hit: bool | None = None
     """True if the shard was already loaded, False if this call loaded it. None without a
     shard, or if the generator doesn't keep a cache."""
+    cut: bool = False
+    """True if the answer stopped at max_new_tokens before the model had ended it."""
 
 
 @runtime_checkable

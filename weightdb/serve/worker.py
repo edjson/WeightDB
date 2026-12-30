@@ -35,7 +35,7 @@ from typing import Any
 
 import torch
 
-from weightdb.models import ModelConfig, load_base_model, load_model_config
+from weightdb.models import ModelConfig, end_tokens, load_base_model, load_model_config
 from weightdb.prompts import cut_answer, render, stop_at_next_turn
 from weightdb.serve import Generation, ShardRef
 from weightdb.serve.cache import CacheStats, LRUCache
@@ -137,9 +137,13 @@ class LoraGenerator:
         )
         new = tuple(out[0, prompt.shape[1] :].tolist())
         with base.tokenizer_lock:
-            text = cut_answer(tok, tok.decode(new, skip_special_tokens=True))
+            written = tok.decode(new, skip_special_tokens=True)
+            text = cut_answer(tok, written)
+        # A model ends its answer with an end token, or without a chat template by starting the next turn.
+        ended = new[-1] in end_tokens(base.model, tok) or text != written.strip()
+        cut = len(new) == max_new_tokens and not ended
         latency_ms = (time.perf_counter() - start) * 1000
-        return TokenGeneration(text, len(new), latency_ms, cache_hit, token_ids=new)
+        return TokenGeneration(text, len(new), latency_ms, cache_hit, cut, token_ids=new)
 
     def next_token_logits(
         self,

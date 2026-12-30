@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -151,7 +152,8 @@ def train_the_claimed_job(ledger: Ledger, job: Job, root: Path) -> None:
 
 
 def slow_ask(generator: Generator) -> Generator:
-    """`generator`, with `generator.delay_s` seconds added to every answer.
+    """`generator`, with `generator.delay_s` seconds added to every answer, and with `generator.cut`
+    as its word on whether the token limit cut the answer.
 
     The run turns it up for the question it asks in the page, so /ask is still out when the
     next poll comes due. That is when the page's one-request-at-a-time rule is worth
@@ -160,9 +162,9 @@ def slow_ask(generator: Generator) -> Generator:
 
     def generate(*args: object, **kwargs: object) -> Generation:
         time.sleep(generator.delay_s)
-        return answer_now(*args, **kwargs)
+        return replace(answer_now(*args, **kwargs), cut=generator.cut)
 
-    generator.delay_s = 0.0
+    generator.delay_s, generator.cut = 0.0, False
     generator.generate = generate
     return generator
 
@@ -315,7 +317,16 @@ def run(args: argparse.Namespace) -> int:
         checks.expect("version 1 swapped in" in log_text(), "the event log has the swap")
         shot("live-version")
 
-        print(f"a question in the page's ask box, answered {SLOW_ASK_S}s late")
+        print("a question in the page's ask box, whose answer the token limit cut")
+        generator.cut = True
+        page.fill("#question", QUESTION)
+        page.click("#ask-form button")
+        page.wait_for_selector("#answer-cut:not([hidden])", timeout=WAIT_MS)
+        checks.expect("max_new_tokens" in page.inner_text("#answer-cut"), "the page says how to get more of it")
+        shot("cut-answer", "#ask-section")
+        generator.cut = False
+
+        print(f"the same question, answered in full {SLOW_ASK_S}s late")
         generator.delay_s = SLOW_ASK_S
         page.fill("#question", QUESTION)
         page.click("#ask-form button")
@@ -329,6 +340,7 @@ def run(args: argparse.Namespace) -> int:
         checks.expect(page.inner_text("#answer-text") == FACT["object"], "the answer is the fact's value")
         for want in ("shard", "v1", "ms"):
             checks.expect(want in answer, f"the answer shows {want!r}")
+        checks.expect(not page.is_visible("#answer-cut"), "a finished answer is not called cut off")
         shot("answer")
 
         print("a delete through the API")

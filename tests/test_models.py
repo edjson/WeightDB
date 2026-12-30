@@ -97,6 +97,16 @@ def test_a_whole_number_is_a_float_setting(tmp_path):
     assert load_model_config("m", tmp_path).train.lr == 1.0
 
 
+@pytest.mark.parametrize(("ends", "want"), [(5, {3, 5}), ([5, 7], {3, 5, 7}), (None, {3})])
+def test_a_models_end_tokens_may_be_one_several_or_only_the_tokenizers(ends, want):
+    from types import SimpleNamespace as Fake
+
+    from weightdb.models import end_tokens
+
+    model = Fake(generation_config=Fake(eos_token_id=ends))
+    assert end_tokens(model, Fake(eos_token_id=3)) == want
+
+
 @pytest.fixture
 def tiny_dir(tmp_path):
     tiny_lm.model().save_pretrained(tmp_path)

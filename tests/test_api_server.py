@@ -207,6 +207,26 @@ def test_ask_uses_the_live_shard_version(client, ledger, tmp_path):
     assert a["base_model"] == MODEL
 
 
+def test_ask_says_whether_the_token_limit_cut_the_answer(ledger, tmp_path):
+    from dataclasses import replace
+
+    class Limited(FakeGenerator):
+        """Takes a word for a token."""
+
+        def generate(self, *args, max_new_tokens=64, **kwargs):
+            g = super().generate(*args, **kwargs)
+            words = g.text.split()
+            return replace(g, text=" ".join(words[:max_new_tokens]), cut=len(words) > max_new_tokens)
+
+    client = TestClient(create_app(ledger, Limited(ledger)))
+    client.post("/facts", json={**ADA, "object": "London, in the year 1815"})
+    train_and_swap(ledger, tmp_path)
+    a = ask(client, Q_BORN, max_new_tokens=3)
+    assert (a["text"], a["cut"]) == ("London, in the", True)
+    a = ask(client, Q_BORN)
+    assert (a["text"], a["cut"]) == ("London, in the year 1815", False)
+
+
 def test_ask_with_subject_routes_by_it(client, ledger, tmp_path):
     client.post("/facts", json=ADA)
     train_and_swap(ledger, tmp_path)
