@@ -21,6 +21,7 @@ from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E
 from weightdb.shards import shard_for  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
 from weightdb.train.runner import run_once  # noqa: E402
+from weightdb.types import MAX_LENGTH  # noqa: E402
 
 MODEL = "qwen3-1.7b"
 SHARDS = 4
@@ -192,6 +193,37 @@ def test_a_lone_surrogate_is_422(client, path, body):
     r = client.post(path, content=body, headers={"content-type": "application/json"})
     assert r.status_code == 422
     assert isinstance(r.json()["detail"], list)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "name", "limit"),
+    [
+        ("POST", "/facts", ADA, "subject", 500),
+        ("POST", "/facts", ADA, "relation", 500),
+        ("POST", "/facts", ADA, "object", 1000),
+        ("PUT", "/facts/1", {}, "object", 1000),
+        ("POST", "/ask", {}, "question", 2000),
+    ],
+)
+def test_a_text_over_its_limit_is_422_and_names_the_field(client, method, path, body, name, limit):
+    client.post("/facts", json={**ADA, "relation": "field"})  # row 1, for the update
+    r = client.request(method, path, json={**body, name: "x" * (limit + 1)})
+    assert r.status_code == 422
+    [error] = r.json()["detail"]
+    assert error["loc"] == ["body", name] and f"at most {limit} characters" in error["msg"]
+    assert client.request(method, path, json={**body, name: f" {'x' * limit} "}).is_success
+
+
+def test_ask_with_a_subject_longer_than_a_new_one_may_be_reaches_its_shard(
+    client, ledger, monkeypatch, tmp_path
+):
+    old = "Ada " * 150 + "Lovelace"
+    with monkeypatch.context() as before:
+        before.setitem(MAX_LENGTH, "subject", len(old))
+        ledger.insert_fact(old, "birthplace", "London")
+    train_and_swap(ledger, tmp_path)
+    a = ask(client, "Where was she born?", subject=old)
+    assert (a["source"], a["subject"], a["shard_id"]) == ("shard", old, shard_for(old, SHARDS))
 
 
 def test_ask_uses_the_live_shard_version(client, ledger, tmp_path):

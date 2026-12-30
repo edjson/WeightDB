@@ -19,8 +19,13 @@ from dataclasses import asdict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from weightdb import types
 from weightdb.ledger import Ledger
 from weightdb.types import Answer, AnswerSource, Fact, Job, JobKind, JobState, ShardState
+
+MAX_QUESTION = 2000
+"""The most characters of a question. The bench's longest has 258. A longer question takes more of the
+model's memory and holds the router's lock for longer."""
 
 
 class _Body(BaseModel):
@@ -34,21 +39,22 @@ class _Body(BaseModel):
 
 
 class FactIn(_Body):
-    subject: str = Field(min_length=1)
-    relation: str = Field(min_length=1)
-    object: str = Field(min_length=1)
+    subject: str = Field(min_length=1, max_length=types.MAX_LENGTH["subject"])
+    relation: str = Field(min_length=1, max_length=types.MAX_LENGTH["relation"])
+    object: str = Field(min_length=1, max_length=types.MAX_LENGTH["object"])
 
 
 class FactUpdate(_Body):
-    object: str = Field(min_length=1)
+    object: str = Field(min_length=1, max_length=types.MAX_LENGTH["object"])
 
 
 class AskIn(_Body):
-    question: str = Field(min_length=1)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION)
     base_model: str | None = None
     """Default: the server's first active model."""
     subject: str | None = Field(default=None, min_length=1)
-    """Oracle routing: the question's true subject, used in place of the router."""
+    """Oracle routing: the question's true subject, used in place of the router. It may be longer than
+    a new fact's, because the ledger may hold a longer one from before there was a limit."""
     max_new_tokens: int = Field(default=64, ge=1, le=512)
     """The bench takes its default from the dataset whose answers it grades
     (Dataset.answer_tokens). The server answers questions about any fact, with no dataset to

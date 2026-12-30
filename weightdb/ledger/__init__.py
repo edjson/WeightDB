@@ -12,6 +12,9 @@ Rules every implementation keeps:
 - (subject, relation) is unique among live facts, ignoring case and runs of spaces as
   normalize_subject() does, so the router and the fallback never see two live answers.
   Updates end the old row and add a new one.
+- A new subject, relation or object is stripped, and refused with a ValueError if it is then
+  empty or longer than types.MAX_LENGTH. What is stored already is not measured again, so a
+  longer fact from before there was a limit can still be read, updated and deleted.
 - Inserts and updates queue a warm job for every active model. Deletes quarantine the shard
   for every model and queue cold jobs. A write to a quarantined shard also queues a cold job,
   because a warm result could never lift the quarantine.

@@ -5,6 +5,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from weightdb import types
 from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Ledger
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.ledger.sqlite import SQLiteLedger
@@ -414,6 +415,35 @@ def test_unknown_models_and_shards_are_rejected(ledger):
         ledger.claim_job("w", base_model="no-such-model")
     with pytest.raises(ValueError):
         ledger.insert_fact("  ", "r", "o")
+
+
+@pytest.mark.parametrize(("name", "limit"), [("subject", 500), ("relation", 500), ("object", 1000)])
+def test_a_text_over_its_limit_is_refused_and_changes_nothing(ledger, name, limit):
+    fact = {"subject": "Ada", "relation": "born in", "object": "London"}
+    with pytest.raises(ValueError, match=f"{name} must have at most {limit} characters, not {limit + 1}"):
+        ledger.insert_fact(**{**fact, name: "x" * (limit + 1)})
+    assert ledger.facts_as_of() == [] and ledger.jobs() == []
+    longest = ledger.insert_fact(**{**fact, name: f" {'x' * limit} "})
+    assert getattr(longest, name) == "x" * limit
+
+
+def test_an_update_to_a_text_over_the_limit_leaves_the_fact_as_it_was(ledger):
+    fact = ledger.insert_fact("Ada", "born in", "London")
+    jobs = ledger.jobs()
+    with pytest.raises(ValueError, match="object must have at most 1000 characters, not 1001"):
+        ledger.update_fact(fact.id, "x" * 1001)
+    assert ledger.facts_as_of() == [fact] and ledger.jobs() == jobs
+
+
+def test_a_longer_fact_from_before_the_limits_can_be_read_updated_and_deleted(ledger, monkeypatch):
+    old = ledger.insert_fact("Ada Lovelace", "born in", "London")
+    for name in types.MAX_LENGTH:
+        monkeypatch.setitem(types.MAX_LENGTH, name, 5)  # as if the limits came only now
+    assert ledger.facts_as_of(subject="Ada Lovelace", relation="born in") == [old]
+    new = ledger.update_fact(old.id, "Paris")
+    assert (new.subject, new.relation, new.object) == ("Ada Lovelace", "born in", "Paris")
+    assert ledger.delete_fact(new.id).deleted_at is not None
+    assert ledger.facts_as_of() == []
 
 
 def test_a_delete_drops_every_ready_version_cold_or_warm_for_every_model(ledger):
