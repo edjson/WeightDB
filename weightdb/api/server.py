@@ -138,13 +138,20 @@ class _AsciiJSON(JSONResponse):
 
 
 async def _invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
-    """FastAPI's 422, which echoes the bad input back."""
-    return _AsciiJSON({"detail": jsonable_encoder(exc.errors())}, status_code=422)
+    """FastAPI's 422, which echoes the bad inputs back, unless JSON cannot hold one of them: NaN, a
+    number too large for a float, bytes that are not UTF-8, or very deep nesting."""
+    errors = exc.errors()
+    try:
+        return _AsciiJSON({"detail": jsonable_encoder(errors)}, status_code=422)
+    except (ValueError, RecursionError):
+        errors = [{k: v for k, v in e.items() if k != "input"} for e in errors]
+        return _AsciiJSON({"detail": jsonable_encoder(errors)}, status_code=422)
 
 
 class _StrictRequest(Request):
-    """A request that refuses a body that is too long, before it has read all of it. FastAPI answers
-    an HTTPException raised here with its status and message."""
+    """A request that refuses a body that is too long, or that Python cannot read. FastAPI answers an
+    HTTPException raised here with its status and message. It turns most other errors into a 400
+    that does not say what is wrong."""
 
     async def stream(self):
         size = 0
@@ -153,6 +160,18 @@ class _StrictRequest(Request):
             if size > MAX_BODY_BYTES:
                 raise HTTPException(413, f"the body must have at most {MAX_BODY_BYTES} bytes")
             yield chunk
+
+    async def json(self) -> object:
+        try:
+            return json.loads(await self.body())
+        except json.JSONDecodeError:
+            raise  # FastAPI answers this with a 422 that says where the mistake is
+        except UnicodeDecodeError:
+            raise HTTPException(422, "the body must be UTF-8 text") from None
+        except RecursionError:
+            raise HTTPException(422, "the body is nested too deeply") from None
+        except ValueError:  # an integer of more digits than Python reads
+            raise HTTPException(422, "the body has a number with too many digits") from None
 
 
 class _StrictRoute(routing.APIRoute):

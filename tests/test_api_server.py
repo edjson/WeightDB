@@ -262,6 +262,41 @@ def test_the_longest_fact_fits_into_a_body_with_every_character_escaped(client):
     assert post(client, "/facts", "{" + fields + "}").status_code == 201
 
 
+@pytest.mark.parametrize("value", [b"NaN", b"Infinity", b"-1e400", b"[NaN]"])
+def test_a_number_that_json_cannot_echo_is_422_and_names_the_field(client, value):
+    r = post(client, "/ask", b'{"question": %b}' % value)
+    assert r.status_code == 422
+    assert [e["loc"] for e in r.json()["detail"]] == [["body", "question"]]
+
+
+def test_bytes_that_are_neither_json_nor_utf_8_are_422(client):
+    assert post(client, "/ask", b"caf\xe9", content_type="text/plain").status_code == 422
+
+
+@pytest.mark.parametrize("depth", [1500, 30_000])  # too deep to echo, and too deep to read
+def test_a_deeply_nested_body_is_422(client, depth):
+    assert post(client, "/ask", b'{"question": %b}' % (b"[" * depth + b"]" * depth)).status_code == 422
+
+
+def test_a_mistake_in_the_json_is_422_and_says_where(client):
+    r = post(client, "/ask", b'{"question": }')
+    [error] = r.json()["detail"]
+    assert (r.status_code, error["type"], error["loc"]) == (422, "json_invalid", ["body", 13])
+
+
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [
+        (b'"caf\xe9"', "the body must be UTF-8 text"),
+        (b"9" * 5000, "the body has a number with too many digits"),
+    ],
+    ids=["latin-1", "5000 digits"],
+)
+def test_a_body_that_python_cannot_read_is_422_and_says_why(client, value, why):
+    r = post(client, "/ask", b'{"question": %b}' % value)
+    assert (r.status_code, r.json()["detail"]) == (422, why)
+
+
 def test_ask_uses_the_live_shard_version(client, ledger, tmp_path):
     client.post("/facts", json=ADA)
     before = ask(client, Q_BORN)
