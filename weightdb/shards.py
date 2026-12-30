@@ -12,6 +12,7 @@ atomically, and never changed: a retrain writes the next version.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -77,6 +78,10 @@ def save_shard(
     """Write a shard file atomically. Tensors may be torch tensors or numpy arrays.
 
     The metadata must agree with the file name, and the file must not exist yet.
+
+    It returns once the file is on disk, and its name too where the system can sync a folder: the
+    ledger records the version next, and a recorded version must still have its file after a power
+    cut. A save that fails leaves no file.
     """
     path = Path(path)
     base_model, shard_id, version = parse_shard_path(path)
@@ -95,7 +100,10 @@ def save_shard(
     if path.exists():
         raise FileExistsError(f"shard files are written once: {path}")
 
+    new = [folder for folder in path.parents if not folder.exists()]
     path.parent.mkdir(parents=True, exist_ok=True)
+    for folder in new:
+        _sync_folder(folder.parent)  # which holds the new folder's name
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     import numpy as np  # here, not at the top: the trainer worker imports this module early
 
@@ -105,10 +113,40 @@ def save_shard(
         from safetensors.torch import save_file
     try:
         save_file(dict(tensors), str(tmp), metadata=meta)
+        with open(tmp, "rb+") as f:  # Windows syncs only a file that is open for writing
+            _sync(f.fileno(), path)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+    try:
+        _sync_folder(path.parent)
+    except OSError:
+        path.unlink()  # its version will never be recorded, and each retry would leave another file
+        raise
     return path
+
+
+def _sync(fd: int, path: Path) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        e.filename = str(path)  # fsync() names no path, and the ledger keeps only the error's text
+        raise
+
+
+def _sync_folder(folder: Path) -> None:
+    """Return once the names in `folder` are on disk. Windows cannot open a folder, and some file
+    systems cannot sync one. There this does nothing: a shard with less safety is better than none."""
+    if os.name == "nt":
+        return
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        _sync(fd, folder)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.ENOTSUP):
+            raise
+    finally:
+        os.close(fd)
 
 
 def read_shard_metadata(path: str | os.PathLike[str]) -> dict[str, str]:
