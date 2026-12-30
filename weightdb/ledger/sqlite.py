@@ -148,7 +148,12 @@ class SQLiteLedger:
         and ("qwen3-1.7b",)). Reopening one uses the stored values, and any given must match.
         An empty file counts as new. Any other file without settings is refused with a ValueError
         and stays as it is: it can be the main file of a ledger, copied without the -wal file that
-        has the facts.
+        has the facts. A damaged file is refused in the same way: opening checks its structure once,
+        because a query can come upon the damage late, or give a wrong answer without an error. The
+        check does not notice changed text in a fact, because SQLite keeps no checksums in the main
+        file. Nor does it notice a damaged -wal file, which SQLite reads only up to the damage, or a
+        copy that is only out of date: the main file of an older ledger, copied without its -wal
+        file. These two look sound and lack the newest writes, deletes among them.
 
         retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
 
@@ -171,7 +176,7 @@ class SQLiteLedger:
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
-            self._check_settings(os.fspath(path))
+            self._check_file(os.fspath(path))
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.execute("PRAGMA foreign_keys = ON")
@@ -529,6 +534,25 @@ class SQLiteLedger:
                     " WHERE base_model = ? AND shard_id = ?",
                     (version, model, shard_id),
                 )
+
+    def _check_file(self, path: str) -> None:
+        """Refuse a file without settings, and a damaged one before a query comes upon the damage."""
+        try:
+            self._check_settings(path)
+            # quick_check would be faster, but it can overlook an index that does not match its table.
+            # The ledger finds a shard's facts and the newest deletes through indexes.
+            [(found,)] = self._read("PRAGMA integrity_check(1)", ())
+        except sqlite3.OperationalError:
+            raise  # a lock, say, which tells nothing about the file
+        except (sqlite3.DatabaseError, UnicodeDecodeError) as e:  # SQLite's text can quote the damage
+            found = str(e).splitlines()[0]
+        if found != "ok":
+            problem = found.splitlines()[-1]  # SQLite can put a heading above it
+            raise ValueError(
+                f"{path} is damaged: {problem}. Stop the server and the trainer. If this is a backup that "
+                "was put beside an old -wal file, move that file and the -shm file away and start again. If "
+                "not, move the ledger away, with the -wal and -shm files beside it, and restore a backup"
+            )
 
     def _check_settings(self, path: str) -> None:
         """Refuse a file that is not empty but holds no settings, before _config() takes it for a new

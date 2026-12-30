@@ -116,6 +116,59 @@ def test_another_programs_database_is_refused_and_stays_as_it_is(tmp_path, table
     assert (path.read_bytes(), wal.read_bytes()) == held
 
 
+@pytest.mark.parametrize(
+    "damage, problem",
+    [
+        (lambda whole: whole[:-4096] + bytes(4096), "btreeInitPage"),  # the last page is lost
+        (lambda whole: whole[:-4096], "malformed"),
+        (lambda whole: b"no database" * 1000, "not a database"),
+        (lambda whole: b"eve".join(whole.rsplit(b"ada", 1)), "missing from index"),
+    ],
+)
+def test_a_damaged_ledger_is_refused_with_its_first_problem_on_one_line(tmp_path, damage, problem):
+    path = tmp_path / "ledger.db"
+    with SQLiteLedger(path) as ledger:
+        ledger.insert_fact("Ada", "born in", "London")
+    damaged = damage(path.read_bytes())
+    path.write_bytes(damaged)
+    with pytest.raises(ValueError, match=f"ledger.db is damaged: .*{problem}.* restore a backup$") as refused:
+        SQLiteLedger(path)
+    assert "\n" not in str(refused.value)
+    assert path.read_bytes() == damaged and list(tmp_path.iterdir()) == [path]
+
+
+def test_a_backup_put_beside_an_old_wal_file_is_refused_and_stays_whole(tmp_path):
+    path, wal = tmp_path / "ledger.db", tmp_path / "ledger.db-wal"
+    SQLiteLedger(path).close()
+    backup = path.read_bytes()
+    with SQLiteLedger(path) as ledger:
+        for i in range(100):
+            ledger.insert_fact(f"Person {i}", "born in", "London")
+        fold = sqlite3.connect(path)
+        fold.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # as SQLite does it by itself now and then
+        fold.close()
+        ledger.insert_fact("Ada", "born in", "London")
+        left = wal.read_bytes()
+    path.write_bytes(backup)
+    wal.write_bytes(left)
+    link = tmp_path / "link.db"
+    link.symlink_to(path)
+    with pytest.raises(ValueError, match="is damaged: .* old -wal file"):
+        SQLiteLedger(link)
+    assert path.read_bytes() == backup
+    wal.unlink()
+    with SQLiteLedger(path) as ledger:
+        assert ledger.facts_as_of() == []
+
+
+def test_a_ledger_that_another_process_has_locked_is_not_called_damaged(tmp_path, monkeypatch):
+    path, connect = tmp_path / "ledger.db", sqlite3.connect
+    with SQLiteLedger(path) as ledger, ledger.snapshot():
+        monkeypatch.setattr(sqlite3, "connect", lambda *args, **kw: connect(*args, **kw | {"timeout": 0}))
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            SQLiteLedger(path)
+
+
 def test_an_empty_file_is_a_new_ledger(tmp_path):
     path = tmp_path / "ledger.db"
     path.touch()
