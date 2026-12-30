@@ -374,6 +374,9 @@ def test_a_version_that_a_question_could_not_load_is_reported_and_tried_again_th
     watcher = SwapWatcher(ledger, gen)
     v1, _ = (new_version(ledger, root, shapes, subject=s) for s in subjects)
     watcher.step()  # both are live, and only the second one is loaded
+    loads = gen.cache_info().stats.loads
+    watcher.step()
+    assert gen.cache_info().stats.loads == loads  # or each step would load one and push out the other
     path = shard_path(SLUG, 0, v1.version, root)
     trained = path.read_bytes()
 

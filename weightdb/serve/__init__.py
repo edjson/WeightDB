@@ -29,6 +29,10 @@ class ShardLoadError(RuntimeError):
         self.ref = ref
 
 
+LoadErrors = Callable[[], Mapping[ShardRef, str]]
+"""Returns the shard versions that a generator could not load the last time it tried, and why."""
+
+
 @dataclass(frozen=True, slots=True)
 class Generation:
     text: str

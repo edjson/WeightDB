@@ -545,3 +545,45 @@ def test_a_question_left_to_the_fallback_starts_over_after_a_delete_too(ledger, 
     busy.meanwhile = lambda: setattr(busy, "meanwhile", lambda: ledger.delete_fact(born.id))
     a = answer(Q_BORN, ledger=ledger, generator=busy)
     assert (a.source, a.text, busy.asked) == ("fallback", UNKNOWN, 3)
+
+
+def test_state_says_which_version_the_server_cannot_load_and_why(ledger, tmp_path):
+    fact = ledger.insert_fact(**ADA)
+    train_and_swap(ledger, tmp_path)
+    worker = FakeWorker(ledger, root=tmp_path)
+    client = TestClient(create_app(ledger, worker, load_errors=lambda: worker.cache_info().failed))
+    path = shard_path(MODEL, fact.shard_id, 1, tmp_path)
+    trained = path.read_bytes()
+
+    def load_errors():
+        shards = client.get("/state").json()["shards"]
+        return {s["shard_id"]: s["load_error"] for s in shards if s["load_error"] is not None}
+
+    assert load_errors() == {}
+    path.unlink()
+    ask(client, Q_BORN)
+    [(shard_id, why)] = load_errors().items()
+    assert shard_id == fact.shard_id and why.startswith("version 1: FileNotFoundError: ")
+    path.write_bytes(trained)
+    ask(client, Q_BORN)
+    assert load_errors() == {}
+
+
+def test_the_server_command_shows_a_lost_shard_in_state(tmp_path, monkeypatch):
+    db, seen = tmp_path / "ledger.sqlite", []
+    with SQLiteLedger(db, num_shards=SHARDS) as ledger:
+        fact = ledger.insert_fact(**ADA)
+        train_and_swap(ledger, tmp_path)
+    shard_path(MODEL, fact.shard_id, 1, tmp_path).unlink()
+
+    def ask_instead_of_serving(app, **options):
+        client = TestClient(app)
+        source = ask(client, Q_BORN)["source"]
+        seen.append((source, client.get("/state").json()["shards"][fact.shard_id]["load_error"]))
+
+    monkeypatch.setattr("uvicorn.run", ask_instead_of_serving)
+    argv = ["server", "--db", str(db), "--shards-root", str(tmp_path), "--generator", "fake"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 0
+    [(source, why)] = seen
+    assert source == "fallback" and why.startswith("version 1: FileNotFoundError: ")
