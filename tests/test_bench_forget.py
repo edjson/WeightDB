@@ -32,6 +32,20 @@ def test_the_retain_version_is_the_cold_rebuild_of_every_fact_but_the_deleted(tm
     assert [f.id for f in again.deleted] == sorted(gone)
 
 
+def test_a_model_that_takes_long_to_load_does_not_cost_a_job_its_lease(tmp_path, clock, monkeypatch):
+    from weightdb.ledger.memory import MemoryLedger
+
+    def slow(*args, **kwargs):
+        clock.advance(3600)
+        return fake_train_shard(*args, **kwargs)
+
+    monkeypatch.setattr("weightdb.bench.forget.MemoryLedger", lambda **kw: MemoryLedger(clock=clock, **kw))
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    shard = build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=0, root=tmp_path / "shards",
+                        train=slow)
+    assert (shard.original, shard.retain) == (1, 2)
+
+
 def test_the_shard_never_deletes_a_fact_another_fact_gives_away(tmp_path):
     dataset = load_tofu(write_tofu(tmp_path / "tofu"))
     shards = [build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=seed,

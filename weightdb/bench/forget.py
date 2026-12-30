@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import random
 import sys
 import time
@@ -120,7 +121,8 @@ def _train_one(ledger: MemoryLedger, model: str, root: Path, train: TrainShard, 
     [job] = ledger.jobs(state=JobState.PENDING)
     if job.kind is not kind:
         raise AssertionError(f"expected a {kind} job, got {job}")
-    result = run_once(ledger, "forget", train=train, root=root, base_model=model)
+    # The only worker, so nobody else can take the job over while the first one loads the model.
+    result = run_once(ledger, "forget", train=train, root=root, base_model=model, lease_s=math.inf)
     if result is None or not result.accepted:
         raise RuntimeError(f"the {kind} job was not recorded: {result}")
     for s in ledger.shard_states(model):
