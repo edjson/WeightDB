@@ -20,6 +20,13 @@ Rules every implementation keeps:
   retrain queues one more.
 - claim_job never hands out a shard that already has a running job. It takes cold jobs
   before warm ones, then the oldest first, after putting expired leases back in the queue.
+  One exception: when the last job it handed out was cold, the warm job that has waited longest
+  goes first, if that is longer than warm_wait_s. Deletes that come faster than rebuilds end
+  would otherwise keep the inserts and updates of every other shard untrained. After that one,
+  cold jobs go first again, so a rebuild waits for one warm job at most, and for one more with
+  each rebuild before it. A failed job's wait starts anew at its retry_at, or one that always
+  fails would take the turns of the others. A call for one model goes by the last job of that
+  model.
   A warm job starts from the shard's last version trained from a fresh LoRA, not from its
   newest one, because the general knowledge a warm job costs adds up over a chain of them. Once
   that version holds less than half of the shard's facts, the job starts from a fresh LoRA too.

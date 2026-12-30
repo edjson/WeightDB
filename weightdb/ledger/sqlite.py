@@ -117,14 +117,18 @@ _STATES = """
     ORDER BY s.shard_id
 """
 
+# The CASE sorts the warm jobs that may go before a cold one (see weightdb.ledger). It is NULL for others.
 _NEXT_JOB = """
-    SELECT * FROM jobs AS j
+    SELECT *, coalesce(retry_at, created_at) AS waits_since FROM jobs AS j
     WHERE state = 'pending' AND (:model IS NULL OR base_model = :model)
     AND (retry_at IS NULL OR retry_at <= :t) AND NOT EXISTS (
         SELECT 1 FROM jobs AS r
         WHERE r.state = 'running' AND r.base_model = j.base_model AND r.shard_id = j.shard_id
     )
-    ORDER BY kind != 'cold', created_at, id
+    ORDER BY CASE
+        WHEN kind = 'warm' AND :t - waits_since > :warm_wait_s
+        AND (SELECT value FROM meta WHERE key = :last_kind) = 'cold' THEN waits_since
+    END NULLS LAST, kind != 'cold', created_at, id
     LIMIT 1
 """
 
@@ -142,12 +146,15 @@ class SQLiteLedger:
         clock: Callable[[], float] = time.time,
         retry_base_s: float = 1.0,
         retry_max_s: float = 300.0,
+        warm_wait_s: float = 60.0,
         shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
         """path: the database file. A new file stores num_shards and active_models (default 10
         and ("qwen3-1.7b",)). Reopening one uses the stored values, and any given must match.
 
         retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
+
+        warm_wait_s: a warm job that has waited for longer may go before the next cold one.
 
         shard_root: where shard files live. Version numbers that already have a file there,
         say from an earlier database, are never handed out again."""
@@ -159,9 +166,12 @@ class SQLiteLedger:
             raise ValueError("need at least one active model")
         if not 0 < retry_base_s <= retry_max_s:
             raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
+        if not warm_wait_s >= 0:
+            raise ValueError(f"warm_wait_s must be at least 0, got {warm_wait_s}")
         models = None if active_models is None else tuple(check_model_slug(m) for m in active_models)
         self._clock = clock
         self._retry_s = retry_base_s, retry_max_s
+        self._warm_wait_s = warm_wait_s
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -350,7 +360,15 @@ class SQLiteLedger:
         with self._write() as db:
             t = self._tick(db)
             self._expire_leases(db, t)
-            row = db.execute(_NEXT_JOB, {"model": base_model, "t": t}).fetchone()
+            row = db.execute(
+                _NEXT_JOB,
+                {
+                    "model": base_model,
+                    "t": t,
+                    "last_kind": _last_kind(base_model),
+                    "warm_wait_s": self._warm_wait_s,
+                },
+            ).fetchone()
             if row is None:
                 return None
             job = _job(row)
@@ -373,6 +391,10 @@ class SQLiteLedger:
                     job.id,
                 ),
             ).fetchall()
+            db.executemany(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                [(_last_kind(model), job.kind) for model in (None, job.base_model)],
+            )
             return _job(row)
 
     def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
@@ -593,6 +615,11 @@ def _shard(db: sqlite3.Connection, base_model: str, shard_id: int) -> sqlite3.Ro
         "SELECT * FROM shards WHERE base_model = ? AND shard_id = ?", (base_model, shard_id)
     ).fetchall()
     return row
+
+
+def _last_kind(base_model: str | None) -> str:
+    """The key in meta for the kind of the last job handed out: for this model, or for any."""
+    return "last_kind" if base_model is None else f"last_kind {base_model}"
 
 
 def _start(db: sqlite3.Connection, job: Job) -> int | None:
