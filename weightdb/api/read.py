@@ -13,7 +13,6 @@ from weightdb.ledger import Ledger
 from weightdb.prompts import student_messages, teacher_messages
 from weightdb.router import TopicCheck, oracle_route, route
 from weightdb.serve import Generator, ShardRef
-from weightdb.shards import normalize_subject
 from weightdb.types import Answer, AnswerSource
 
 
@@ -63,9 +62,8 @@ def answer(
         shard_id = routed.shard_id
         state = states[shard_id]
         if state.quarantined or (fallback_dirty and state.dirty):
-            key = normalize_subject(routed.subject)
-            live = ledger.facts_as_of(asked_at, shard_id=shard_id)
-            messages = teacher_messages(question, [f for f in live if normalize_subject(f.subject) == key])
+            live = ledger.facts_as_of(asked_at, subject=routed.subject)
+            messages = teacher_messages(question, live)
             source = AnswerSource.FALLBACK
         elif state.live_version is not None:
             version = state.live_version

@@ -16,6 +16,7 @@ from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.index import HashEmbedder  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.prompts import teacher_messages  # noqa: E402
 from weightdb.router import TopicCheck  # noqa: E402
 from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E402
 from weightdb.shards import shard_for  # noqa: E402
@@ -395,3 +396,21 @@ def test_an_answer_uses_the_shard_state_of_the_moment_it_was_asked(tmp_path):
         assert (a.source, a.version) == (
             ("fallback", None) if a.asked_at < lifted.live_at else ("shard", ready)
         )
+
+
+def test_the_fallback_reads_only_the_subjects_facts(ledger):
+    born = ledger.insert_fact(**ADA)
+    field = ledger.insert_fact("Ada  LOVELACE", "field", "mathematics")
+    neighbour = next(s for s in (f"Person {i}" for i in range(99)) if shard_for(s, SHARDS) == born.shard_id)
+    ledger.insert_fact(neighbour, "field", "logic")
+    ledger.delete_fact(born.id)
+    prompts = []
+
+    class Noting(FakeGenerator):
+        def generate(self, messages, **options):
+            prompts.append(messages)
+            return super().generate(messages, **options)
+
+    question = "What is the field of Ada Lovelace?"
+    assert answer(question, ledger=ledger, generator=Noting(ledger)).source == "fallback"
+    assert prompts == [teacher_messages(question, [field])]
