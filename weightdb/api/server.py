@@ -4,7 +4,8 @@
 
 main() opens a SQLiteLedger, loads the inference worker and runs its swap watcher. It runs no
 trainer: that is a separate process. --generator fake serves serve.fake.FakeWorker in place of
-the model, on a CPU, for checks run with the fake trainer.
+the model, on a CPU, for checks run with the fake trainer. A new ledger file is made only once the
+models have loaded, and the trainer does not start without one.
 
 The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
 
@@ -35,7 +36,7 @@ from weightdb.api.ui import add_ui
 from weightdb.index import HFEmbedder
 from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
 from weightdb.models import load_model_config
-from weightdb.options import count, port
+from weightdb.options import count, new_file, port
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator
 
@@ -144,7 +145,7 @@ async def _invalid(request: Request, exc: RequestValidationError) -> JSONRespons
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--db", required=True, help="SQLite ledger file, created if missing")
+    p.add_argument("--db", type=new_file, required=True, help="SQLite ledger file, created if missing")
     p.add_argument("--model", action="append", help="active model slug; repeat for more (new file only)")
     p.add_argument("--num-shards", type=count, help="shards per model (new file only)")
     p.add_argument("--shards-root", default="shards")
@@ -174,7 +175,23 @@ def main() -> int:
     from weightdb.ledger.sqlite import SQLiteLedger
     from weightdb.serve.fake import FakeWorker
     from weightdb.serve.swap import SwapWatcher
-    from weightdb.serve.worker import LoraGenerator
+
+    # What the ledger refuses shows here, before anything loads. A new file is made after that: it would keep
+    # the models and the shard count of a start that failed, and refuse the next start with others.
+    db = args.db if Path(args.db).exists() else ":memory:"
+    try:
+        with SQLiteLedger(db, num_shards=args.num_shards, active_models=args.model) as ledger:
+            models = ledger.active_models
+    except ValueError as e:
+        p.error(str(e))
+    lora = None
+    if args.generator == "lora":
+        from weightdb.serve.worker import LoraGenerator
+
+        lora = LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
+        for model in models:
+            lora.base(model)
+    topic_check = TopicCheck(HFEmbedder(), BGE_SMALL_CUT) if args.embedder else None
 
     with SQLiteLedger(
         args.db, num_shards=args.num_shards, active_models=args.model, shard_root=args.shards_root
@@ -182,11 +199,8 @@ def main() -> int:
         worker = (
             FakeWorker(ledger, root=args.shards_root, cache_size=args.cache_size)
             if args.generator == "fake"
-            else LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
+            else lora
         )
-        for model in ledger.active_models:
-            worker.base(model)
-        topic_check = TopicCheck(HFEmbedder(), BGE_SMALL_CUT) if args.embedder else None
         watcher = SwapWatcher(ledger, worker)
         watcher.start()
         try:

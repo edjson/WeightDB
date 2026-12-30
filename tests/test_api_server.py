@@ -271,6 +271,56 @@ def test_a_model_given_twice_is_refused_and_leaves_no_ledger_file(start, tmp_pat
     assert not db.exists()
 
 
+def unreachable(*args, **kwargs):
+    raise OSError("cannot reach the model")
+
+
+def test_a_start_that_cannot_load_a_model_makes_no_ledger_file(start, tmp_path, monkeypatch):
+    """The file would keep the settings of that start and refuse others."""
+    monkeypatch.setattr("weightdb.serve.worker.LoraGenerator.base", unreachable)
+    monkeypatch.setattr("weightdb.api.server.HFEmbedder", unreachable)
+    db = tmp_path / "ledger.sqlite"
+    for options in (["--num-shards", 4], ["--generator", "fake", "--embedder", "bge-small"]):
+        with pytest.raises(OSError, match="cannot reach"):
+            start("--db", db, *options)
+        assert not db.exists()
+    assert start("--db", db, "--num-shards", 8, "--generator", "fake") == 0
+
+
+def test_the_server_loads_the_models_that_the_ledger_file_has_or_will_have(start, tmp_path, monkeypatch):
+    monkeypatch.setattr("weightdb.serve.swap.SwapWatcher.start", lambda self: None)  # loads them too, but late
+    loaded = set()
+    monkeypatch.setattr("weightdb.serve.worker.LoraGenerator.base", lambda self, model: loaded.add(model))
+    other = "llama-3.2-1b-instruct"
+    old, new, named = (tmp_path / f"{name}.sqlite" for name in ("old", "new", "named"))
+    SQLiteLedger(old, active_models=(other,)).close()
+    for db, *options in ([old], [new], [named, "--model", other]):
+        loaded.clear()
+        assert start("--db", db, *options) == 0
+        with SQLiteLedger(db) as ledger:
+            assert loaded == set(ledger.active_models)
+
+
+def test_a_ledger_that_cannot_be_opened_or_made_is_refused_before_anything_loads(
+    start, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr("weightdb.serve.worker.LoraGenerator.base", unreachable)
+    monkeypatch.setattr("weightdb.api.server.HFEmbedder", unreachable)
+    SQLiteLedger(tmp_path / "four.sqlite", num_shards=4).close()
+
+    def refusal(*options):
+        with pytest.raises(SystemExit) as exited:
+            start(*options, "--embedder", "bge-small")
+        assert exited.value.code == 2
+        return capsys.readouterr().err
+
+    assert "with num_shards=4, not 8" in refusal("--db", tmp_path / "four.sqlite", "--num-shards", 8)
+    typo = tmp_path / "typo" / "ledger.sqlite"
+    assert f"there is no folder {typo.parent}" in refusal("--db", typo)
+    monkeypatch.setattr("os.access", lambda path, mode: False)  # root may write anywhere
+    assert f"cannot write to the folder {tmp_path}" in refusal("--db", tmp_path / "ledger.sqlite")
+
+
 def test_the_server_checks_topics_only_when_given_an_embedder_with_the_cut_of_its_model(
     one_cosine, tmp_path, monkeypatch
 ):

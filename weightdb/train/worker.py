@@ -91,7 +91,7 @@ def serve_jobs(
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--db", required=True, help="SQLite ledger file; it must exist")
+    p.add_argument("--db", required=True, help="SQLite ledger file. The API server makes it, once its models have loaded")
     p.add_argument("--shards-root", default="shards")
     p.add_argument("--model", help="base model slug to train for (default: the ledger's first)")
     p.add_argument("--worker-id", default=f"trainer-{os.getpid()}")

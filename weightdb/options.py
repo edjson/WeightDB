@@ -1,4 +1,4 @@
-"""Types for the numbers in the commands' options, for argparse.
+"""Types for the commands' options, for argparse.
 
 A number that will not do is refused as the command line is read, with the option's name and what to
 give instead, before a file is written or a model is loaded. None of these types takes nan or inf.
@@ -7,7 +7,19 @@ Python's float() does, and a trainer that dies with such a lease keeps its job f
 
 from __future__ import annotations
 
+import os
 from argparse import ArgumentTypeError
+from pathlib import Path
+
+
+def new_file(text: str) -> str:
+    """A file that is there, or that can be made because its folder is there and can be written."""
+    folder = Path(text).parent
+    if not folder.is_dir():
+        raise ArgumentTypeError(f"there is no folder {folder}")
+    if not Path(text).exists() and not os.access(folder, os.W_OK | os.X_OK):
+        raise ArgumentTypeError(f"cannot write to the folder {folder}")
+    return text
 
 
 def seconds(text: str) -> float:

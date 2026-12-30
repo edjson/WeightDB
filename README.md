@@ -72,7 +72,7 @@ You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one ca
    pip install -e ".[train,api,bench,dev]"
    ```
 
-2. Start the server. The first start downloads the model.
+2. Start the server and wait until it says that it is running. The first start downloads the model.
 
    ```bash
    python -m weightdb.api.server --db facts.sqlite --model qwen3-1.7b --num-shards 4 --embedder bge-small
