@@ -37,7 +37,7 @@ import torch
 
 from weightdb.models import ModelConfig, load_base_model, load_model_config
 from weightdb.prompts import cut_answer, render, stop_at_next_turn
-from weightdb.serve import Generation, ShardRef
+from weightdb.serve import Generation, ShardLoadError, ShardRef
 from weightdb.serve.cache import CacheStats, LRUCache
 from weightdb.serve.lora import LoadedShard, TargetLayer, TargetWeights, load_lora, target_layers
 from weightdb.serve.reader import ShardReader
@@ -81,6 +81,8 @@ class CacheInfo:
     nbytes: int
     """Device memory the cached versions take."""
     stats: CacheStats
+    failed: dict[ShardRef, str]
+    """Shard versions that could not be loaded the last time, and why."""
 
 
 class LoraGenerator:
@@ -168,9 +170,9 @@ class LoraGenerator:
         return self._shards.preload(shard)
 
     def release(self, shard: ShardRef) -> bool:
-        """Drop a shard version from the cache. True if it was cached. An answer already
-        running on it finishes on it, and its memory is freed when the last such answer
-        returns. A later question on it loads it again."""
+        """Drop a shard version from the cache, and forget that it could not be loaded. True if
+        it was cached. An answer already running on it finishes on it, and its memory is freed
+        when the last such answer returns. A later question on it loads it again."""
         return self._shards.discard(shard)
 
     def keep(self, shards: Iterable[ShardRef]) -> None:
@@ -191,6 +193,7 @@ class LoraGenerator:
             versions=[ref for ref, _ in cached],
             nbytes=sum(loaded.nbytes for _, loaded in cached),
             stats=self._shards.stats(),
+            failed=self._shards.failed(),
         )
 
     def _select(
@@ -199,7 +202,10 @@ class LoraGenerator:
         if shard is not None and shard.base_model != base_model:
             raise ValueError(f"{shard} is a shard of {shard.base_model}, not {base_model}")
         base = self.base(base_model)
-        loaded, cache_hit = (None, None) if shard is None else self._shards.get(shard)
+        try:
+            loaded, cache_hit = (None, None) if shard is None else self._shards.get(shard)
+        except Exception as e:
+            raise ShardLoadError(shard, e) from e
         return base, loaded, cache_hit
 
     @staticmethod

@@ -187,6 +187,56 @@ def test_an_unreadable_file_is_skipped_and_the_old_version_keeps_answering(ledge
     assert watcher.skipped == {}
 
 
+@pytest.mark.parametrize("file", ["missing", "truncated", "zeroed", "another shard's"])
+def test_a_live_version_that_cannot_be_loaded_leaves_its_questions_to_the_fallback(
+    ledger, gen, root, shapes, file, caplog
+):
+    def ask(gen):
+        got = answer(QUESTION, ledger=ledger, generator=gen, subject=SUBJECT, max_new_tokens=NEW_TOKENS)
+        return got.source, got.version, got.text
+
+    watcher = SwapWatcher(ledger, gen)
+    v1 = new_version(ledger, root, shapes)
+    watcher.step()
+    path = shard_path(SLUG, 0, v1.version, root)
+    trained = path.read_bytes()
+    path.unlink()
+    if file == "truncated":
+        path.write_bytes(trained[:-1000])
+    elif file == "zeroed":
+        path.write_bytes(bytes(1000) + trained[1000:])
+    elif file == "another shard's":
+        other = write_random_shard(tiny_lm.CONFIG, shapes, 1, 1, root, b_std=B_STD)
+        path.write_bytes(other.read_bytes())
+    watcher.step()
+    shard = ask(gen)
+    assert shard[:2] == (AnswerSource.SHARD, v1.version)  # it is loaded, so nothing needs its file
+
+    gen = worker(root)  # the server starts again
+    watcher = SwapWatcher(ledger, gen)
+    assert [watcher.step() for _ in range(3)] == [[], [], []]
+    assert ask(gen)[:2] == (AnswerSource.FALLBACK, None)
+    [logged] = [r.getMessage() for r in caplog.records if r.name == "weightdb.serve.swap"]
+    assert logged.startswith("cannot load live version") and gen.cache_info().failed[v1] in logged
+    assert (live(ledger), watcher.skipped) == (v1.version, {})
+
+    path.write_bytes(trained)
+    watcher.step()
+    assert (cached(gen), gen.cache_info().failed) == ([v1], {})
+    assert ask(gen) == shard
+
+
+def test_a_lost_version_that_was_replaced_is_forgotten(ledger, root, shapes):
+    gen = LoraGenerator(root=root, cache_size=1, device="cpu", load_base=tiny_lm.load)
+    watcher = SwapWatcher(ledger, gen)
+    v1 = new_version(ledger, root, shapes, write=False)
+    watcher.step()
+    assert set(gen.cache_info().failed) == {v1}
+    v2 = new_version(ledger, root, shapes)
+    assert watcher.step() == [Swap(v2, Outcome.SWAPPED)]
+    assert gen.cache_info().failed == {}
+
+
 def test_a_step_finishes_whatever_an_interrupted_one_left(ledger, gen, root, shapes):
     watcher = SwapWatcher(ledger, gen)
     v1 = new_version(ledger, root, shapes)
@@ -301,6 +351,44 @@ def test_a_base_model_that_fails_to_load_is_not_blamed_on_the_shard(ledger, root
     assert watcher.step() == []
     assert (live(ledger), watcher.skipped) == (None, {})
     assert watcher.step() == [Swap(v1, Outcome.SWAPPED)]
+
+
+def test_a_question_does_not_take_a_base_model_that_fails_to_load_for_a_lost_shard(ledger, gen, root, shapes):
+    new_version(ledger, root, shapes)
+    SwapWatcher(ledger, gen).step()
+
+    tried = []
+
+    def load_base(slug, device):
+        tried.append(slug)
+        raise OSError("the model hub is unreachable")
+
+    gen = LoraGenerator(root=root, cache_size=8, device="cpu", load_base=load_base)
+    with pytest.raises(OSError, match="unreachable"):
+        answer(QUESTION, ledger=ledger, generator=gen, subject=SUBJECT)
+    assert (tried, gen.cache_info().failed) == ([SLUG], {})
+
+
+def test_a_version_that_a_question_could_not_load_is_reported_and_tried_again_though_not_all_fit(root, shapes, caplog):
+    ledger, gen, subjects = two_shards(root, cache_size=1)
+    watcher = SwapWatcher(ledger, gen)
+    v1, _ = (new_version(ledger, root, shapes, subject=s) for s in subjects)
+    watcher.step()  # both are live, and only the second one is loaded
+    path = shard_path(SLUG, 0, v1.version, root)
+    trained = path.read_bytes()
+
+    def reports():
+        watcher.step()
+        return [r.getMessage() for r in caplog.records if "cannot load live" in r.getMessage()]
+
+    for times in (1, 2):
+        gen.release(v1)
+        path.unlink()
+        answer(QUESTION, ledger=ledger, generator=gen, subject=subjects[0], max_new_tokens=1)
+        assert (len(reports()), set(gen.cache_info().failed)) == (times, {v1})
+        path.write_bytes(trained)
+        watcher.step()
+        assert gen.cache_info().failed == {}
 
 
 def test_a_step_loads_a_live_version_that_left_the_cache(ledger, root, shapes):

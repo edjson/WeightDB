@@ -163,3 +163,24 @@ def test_a_failed_load_reaches_the_caller_and_is_not_cached():
     assert len(cache) == 0
     assert cache.get("k") == ("k", False)
     assert attempts == ["k", "k"]
+
+
+def test_the_cache_remembers_why_a_load_failed_until_one_succeeds():
+    broken = {"a", "b"}
+
+    def load(key):
+        if key in broken:
+            raise OSError(f"no {key}")
+        return key
+
+    cache = LRUCache(2, load)
+    for call, key in ((cache.get, "a"), (cache.preload, "b")):
+        with pytest.raises(OSError):
+            call(key)
+    cache.get("c")
+    assert cache.failed() == {"a": "OSError: no a", "b": "OSError: no b"}
+    broken.clear()
+    cache.preload("a")
+    assert cache.failed() == {"b": "OSError: no b"}
+    assert cache.discard("b") is False
+    assert cache.failed() == {}

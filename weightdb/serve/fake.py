@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from weightdb.ledger import Ledger
 from weightdb.prompts import FACTS_HEADER, QUESTION_PREFIX, parse_fact_line
-from weightdb.serve import Generation, ShardRef
+from weightdb.serve import Generation, ShardLoadError, ShardRef
 from weightdb.serve.cache import LRUCache
 from weightdb.shards import DEFAULT_ROOT, normalize_subject, shard_path
 
@@ -98,10 +98,15 @@ class FakeWorker(FakeGenerator):
     def cache_info(self) -> CacheInfo:
         from weightdb.serve.worker import CacheInfo
 
-        return CacheInfo(self._shards.capacity, self._shards.keys(), 0, self._shards.stats())
+        return CacheInfo(
+            self._shards.capacity, self._shards.keys(), 0, self._shards.stats(), self._shards.failed()
+        )
 
     def _known(self, shard: ShardRef) -> tuple[list[tuple[str, str, str]], bool | None]:
-        return self._shards.get(shard)
+        try:
+            return self._shards.get(shard)
+        except Exception as e:
+            raise ShardLoadError(shard, e) from e
 
     def _open(self, shard: ShardRef) -> list[tuple[str, str, str]]:
         from weightdb.train.fake import trained_fact_ids
