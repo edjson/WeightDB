@@ -8,7 +8,7 @@ config.
 
     .venv/bin/python -m weightdb.train.smoke                    # needs a visible GPU
     .venv/bin/python -m weightdb.train.smoke --allow-cpu        # no GPU: checks the code only
-    .venv/bin/python -m weightdb.train.smoke --model <slug>     # another configs/models/ entry
+    .venv/bin/python -m weightdb.train.smoke --model <slug>     # another model config
 
 Exits 0 only if every check passed on a GPU.
 """
@@ -43,7 +43,7 @@ ANSWER = "Lorvan Teskel was born in Port Avel, a fishing town on the Merrow coas
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--model", default="qwen3-1.7b", help="slug in configs/models/")
+    p.add_argument("--model", default="qwen3-1.7b", help="slug of a model config (weightdb.models)")
     p.add_argument("--allow-cpu", action="store_true", help="run on the CPU if no GPU is visible")
     p.add_argument("--prefill-tokens", type=int, default=1024, help="sequence length for the prefill timing")
     p.add_argument("--new-tokens", type=int, default=32, help="tokens to generate")

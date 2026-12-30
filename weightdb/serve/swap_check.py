@@ -58,7 +58,7 @@ VERSIONS = (2, 3, 4)
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--model", default="qwen3-1.7b", help="slug in configs/models/")
+    p.add_argument("--model", default="qwen3-1.7b", help="slug of a model config (weightdb.models)")
     p.add_argument("--new-tokens", type=int, default=32)
     p.add_argument("--steady", type=int, default=6, help="answers before the first new version")
     p.add_argument("--between", type=int, default=4, help="answers after each swap")

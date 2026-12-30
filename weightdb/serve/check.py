@@ -12,7 +12,7 @@ file was first dropped from the page cache; and it times a load and its parts. W
 results/serve/<model>-<time>.json.
 
     .venv/bin/python -m weightdb.serve.check                  # needs a visible GPU
-    .venv/bin/python -m weightdb.serve.check --model <slug>   # another configs/models/ entry
+    .venv/bin/python -m weightdb.serve.check --model <slug>   # another model config
     .venv/bin/python -m weightdb.serve.check --runs 0         # answers only, no timing
 
 Exits 0 only if every check passed on a GPU.
@@ -57,7 +57,7 @@ QUESTIONS = (
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--model", default="qwen3-1.7b", help="slug in configs/models/")
+    p.add_argument("--model", default="qwen3-1.7b", help="slug of a model config (weightdb.models)")
     p.add_argument("--allow-cpu", action="store_true", help="run on the CPU if no GPU is visible")
     p.add_argument("--shards", type=int, default=4, help="random shards, at least 3; shard 0 gets 2 versions")
     p.add_argument("--cache-size", type=int, default=2, help="shard versions the worker keeps")

@@ -594,7 +594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from weightdb.serve.random_shards import parse_ids
 
     p = argparse.ArgumentParser(prog="python -m weightdb.bench.offline", description=__doc__.split("\n\n")[0])
-    p.add_argument("--model", default="qwen3-1.7b", help="slug in configs/models/")
+    p.add_argument("--model", default="qwen3-1.7b", help="slug of a model config (weightdb.models)")
     p.add_argument("--shards-root", type=Path, default=DEFAULT_ROOT)
     p.add_argument("--dataset", choices=sorted(DATASETS), default="tofu")
     p.add_argument("--num-shards", type=_count, required=True, help="shard_for()'s num_shards")

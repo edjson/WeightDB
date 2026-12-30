@@ -1,11 +1,13 @@
 import dataclasses
 import os
 import re
+from pathlib import Path
 
 import pytest
 import tiny_lm
 import torch
 
+import weightdb
 from weightdb.models import CONFIG_DIR, load_base_model, load_model_config
 from weightdb.serve.worker import LoraGenerator
 
@@ -38,6 +40,12 @@ def test_every_model_config_loads_and_pins_a_commit(path):
     cfg = load_model_config(path.stem)
     assert re.fullmatch(r"[0-9a-f]{40}", cfg.revision)
     assert cfg.lora.target_modules
+
+
+def test_the_model_configs_ride_in_the_package():
+    """So a wheel ships them: an install from one has no checkout to read."""
+    assert CONFIG_DIR.is_relative_to(Path(weightdb.__file__).parent)
+    assert any(CONFIG_DIR.glob("*.toml"))
 
 
 @pytest.mark.parametrize(

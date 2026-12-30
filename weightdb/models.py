@@ -1,4 +1,4 @@
-"""Per-base-model settings, one TOML file per model in configs/models/<slug>.toml, and the
+"""Per-base-model settings, one TOML file per model in weightdb/configs/models/<slug>.toml, and the
 loader that turns one into a tokenizer and a model."""
 
 from __future__ import annotations
@@ -15,7 +15,8 @@ from typing import Any
 
 from weightdb.shards import check_model_slug
 
-CONFIG_DIR = Path(__file__).resolve().parent.parent / "configs" / "models"
+CONFIG_DIR = Path(__file__).resolve().parent / "configs" / "models"
+"""The package's own configs. They are inside it, so a wheel has them."""
 
 
 @dataclass(frozen=True, slots=True)

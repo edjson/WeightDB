@@ -48,7 +48,7 @@ LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 
 
 def load_pretrained(slug: str, device: torch.device) -> tuple[ModelConfig, Any, Any]:
-    """The base model and tokenizer of configs/models/<slug>.toml, at its pinned revision."""
+    """The base model and tokenizer that <slug>.toml names, at its pinned revision."""
     cfg = load_model_config(slug)
     tokenizer, model = load_base_model(cfg, device)
     return cfg, model, tokenizer
