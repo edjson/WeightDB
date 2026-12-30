@@ -63,7 +63,10 @@ class LRUCache(Generic[K, V]):
                 self._hits += 1
         if owner:
             self._run_load(key, future)
-        return future.result(), not owner
+        try:
+            return future.result(), not owner
+        finally:
+            del future  # see _run_load
 
     def preload(self, key: K) -> bool:
         """Load `key` if it is missing, and make it the most recently used. True if this
@@ -75,7 +78,10 @@ class LRUCache(Generic[K, V]):
             future, owner = self._join_load(key)
         if owner:
             self._run_load(key, future)
-        future.result()
+        try:
+            future.result()
+        finally:
+            del future  # see _run_load
         return owner
 
     def discard(self, key: K) -> bool:
@@ -136,6 +142,9 @@ class LRUCache(Generic[K, V]):
                 del self._loading[key]
                 self._failed[key] = f"{type(e).__name__}: {e}"
             future.set_exception(e)
+            # The error's traceback holds this frame and its callers', and with them what the load had
+            # read. If one of them held the future too, only the garbage collector could free it all.
+            del future
             return
         with self._lock:
             del self._loading[key]
