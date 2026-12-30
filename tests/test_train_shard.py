@@ -505,6 +505,45 @@ def test_a_job_draws_every_anchor_prompt_before_it_draws_one_again(tmp_path, mon
     assert len(read) == 72 + 4 * (9 + 9)  # and in each pass the examples and their twins
 
 
+OCCUPATION = ["What line of work is Ada Lovelace in?", "Name the occupation of Ada Lovelace.",
+              "Tell me the occupation of Ada Lovelace."]
+"""The fixed prompts that are training questions of her occupation."""
+
+
+def test_a_fixed_prompt_that_asks_for_a_fact_of_the_shard_is_left_out(tmp_path, monkeypatch):
+    prompts = [m for i, m in enumerate(ANCHORS) if i % 100 == 0 or m[-1]["content"] in OCCUPATION]
+    monkeypatch.setattr(trainer, "ANCHORS", prompts)
+    others = [m for m in prompts if m[-1]["content"] not in OCCUPATION]
+    assert len(others) == len(prompts) - 3
+    t, held = make(anchor_weight=1.0), []
+    monkeypatch.setattr(t, "_fit", lambda base, settings, its, anchors, seed, beat: held.append(anchors) or (0, 0, 0.0))
+    [born, occupation, _] = FACTS
+    v1 = train(t, [born, dataclasses.replace(occupation, subject="ada  lovelace")], root=tmp_path).path
+    train(t, [born], root=tmp_path, version=2)  # the next job, without the fact, has them all again
+    train(t, [born, occupation, NEW], JobKind.WARM, root=tmp_path, version=3, init_from=v1)  # v1 holds it already
+    base = t.base(tiny_lm.SLUG)
+    assert [base.tokenizer.decode(a.ids[: a.start + 1]) for a in held[0]] == [render(base.tokenizer, m) for m in others]
+    assert held[1] == t._anchors(base, base.config.train, lambda: None)
+    assert held[2] == held[0]
+
+
+def test_a_shard_rebuilt_without_such_a_fact_equals_one_that_never_held_it(tmp_path, monkeypatch):
+    about_her = [m for m in ANCHORS if m[-1]["content"] in OCCUPATION]
+    monkeypatch.setattr(trainer, "ANCHORS", [*about_her, *ANCHORS[:3]])
+    t, fresh = make(anchor_weight=1.0, epochs=1), make(anchor_weight=1.0, epochs=1)
+    [born, occupation, _] = FACTS
+    train(t, [born, occupation], root=tmp_path)
+    rebuilt = load_shard(train(t, [born], root=tmp_path, version=2).path)[0]
+    never = load_shard(train(fresh, [born], root=tmp_path / "fresh", version=2).path)[0]
+    assert rebuilt.keys() == never.keys() and all(torch.equal(rebuilt[k], never[k]) for k in never)
+
+
+def test_a_job_whose_facts_ask_every_fixed_prompt_still_trains(tmp_path, monkeypatch):
+    monkeypatch.setattr(trainer, "ANCHORS", [m for m in ANCHORS if m[-1]["content"] in OCCUPATION])
+    result = train(make(anchor_weight=1.0), [FACTS[1]], root=tmp_path)
+    assert result.steps > 0 and result.path.is_file()
+
+
 def test_the_general_questions_are_anchor_prompts_asked_as_a_shard_is_asked():
     file = Path(anchors.__file__).with_name("general_questions.txt")
     questions = file.read_text(encoding="utf-8").splitlines()
