@@ -4,6 +4,7 @@ rebuild that forgot from one that did not."""
 import pytest
 
 from bench_fixtures import write_tofu
+from weightdb.bench import forget
 from weightdb.bench.datasets import load_tofu
 from weightdb.bench.forget import (
     DELETED, KEPT, ORIGINAL, REFERENCE, RETAIN, Asked, build_shard, score,
@@ -135,3 +136,119 @@ def test_answers_pair_by_question_not_by_order():
     assert score(list(reversed(asked)))["ok"]
     with pytest.raises(ValueError, match="same questions"):
         score([a for a in asked if not (a.system == RETAIN and a.question == "q0.0")])
+
+
+@pytest.fixture
+def command(tmp_path, monkeypatch):
+    """Runs the command on the 60 facts of the small TOFU, all in one shard, with the fake trainer and a
+    model that knows nothing. The shards go into a folder inside --out."""
+    from weightdb.bench.smoke import Unknowing
+
+    monkeypatch.setattr(pytest.importorskip("weightdb.serve.worker"), "LoraGenerator", lambda root: Unknowing())
+    monkeypatch.setattr(forget, "build_shard", lambda *args, **kw: build_shard(*args, train=fake_train_shard, **kw))
+    out = tmp_path / "out"
+    given = ["--tofu", write_tofu(tmp_path / "tofu"), "--num-shards", 1,
+             "--shards-root", out / "shards", "--out", out]
+    return lambda *args: forget.main([str(a) for a in (*given, *args)])
+
+
+@pytest.mark.parametrize(("wrong", "why"), [
+    (["--num-shards", 0], "--num-shards: must be at least 1"),
+    (["--shard", 1], "--shard 1 outside range(--num-shards 1)"),
+    (["--shard", -1], "--shard -1 outside range(--num-shards 1)"),
+    (["--shard", 0, "--num-shards", 50], "--shard 0 holds no facts with --num-shards 50"),
+    (["--share", 0], "--share must be above 0 and below 1"),
+    (["--share", 1], "--share must be above 0 and below 1"),
+    (["--share", "nan"], "--share must be above 0 and below 1"),
+    (["--share", 0.3], "--share 0.3: need 18 facts no other fact gives away, found 17"),
+    (["--per-kept", 0], "--per-kept: must be at least 1"),
+    (["--per-kept", 5], "--per-kept 5: a fact of this shard has only 4 held-out questions"),
+    (["--model", "qwen3-17b"], "--model qwen3-17b: "),
+])
+def test_an_option_that_cannot_give_a_score_is_refused_before_a_training(command, tmp_path, capsys, wrong, why):
+    with pytest.raises(SystemExit) as e:
+        command(*wrong)
+    assert e.value.code == 2 and why in capsys.readouterr().err
+    assert not list((tmp_path / "out").rglob("*"))
+
+
+def test_the_largest_share_and_every_held_out_question_give_a_score(command, tmp_path):
+    assert command("--share", 0.28, "--per-kept", 4) == 1  # not ok, since the model knows nothing
+    answers = (tmp_path / "out" / "answers.csv").read_text().splitlines()[1:]
+    assert len(answers) == 17 * 4 * 3 + 43 * 4 * 2
+    assert (tmp_path / "out" / "summary.json").exists()
+
+
+def test_a_share_that_rounds_to_every_fact_is_refused(tmp_path):
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    shard = build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=0, root=tmp_path / "shards",
+                        train=fake_train_shard)
+    two, grader = shard.facts[20:22], Grader(shard.ledger, dataset)  # neither gives the other away
+    assert len(forget.pick_deleted(two, 0.5, 0, grader, shard.graded_at)) == 1
+    with pytest.raises(forget.TooFewFacts, match="none kept"):
+        forget.pick_deleted(two, 0.9, 0, grader, shard.graded_at)
+
+
+def test_a_used_out_folder_is_refused_and_a_used_shard_folder_is_not(command, tmp_path, capsys):
+    out = tmp_path / "out"
+    command()
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    with pytest.raises(SystemExit) as e:
+        command("--seed", 1)
+    assert e.value.code == 2 and "already holds files" in capsys.readouterr().err
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+    assert command("--seed", 1, "--out", tmp_path / "again") == 1
+    assert '"original": 3' in (tmp_path / "again" / "summary.json").read_text()
+
+
+def test_an_out_folder_that_cannot_be_made_costs_no_training(command, tmp_path):
+    (tmp_path / "file").touch()
+    with pytest.raises(OSError):
+        command("--out", tmp_path / "file" / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_shards_folder_that_cannot_be_made_costs_no_training(command, tmp_path, monkeypatch):
+    (tmp_path / "file").touch()
+    monkeypatch.setattr(forget, "_train_one", lambda *args: pytest.fail("trained"))
+    with pytest.raises(OSError):
+        command("--shards-root", tmp_path / "file" / "shards")
+    assert not list((tmp_path / "out").iterdir())  # so the corrected command may use the same --out
+
+
+def test_a_shards_folder_that_cannot_be_written_to_costs_no_training(command, monkeypatch):
+    def refuse(dir):
+        raise PermissionError(dir)
+
+    monkeypatch.setattr(forget.tempfile, "TemporaryFile", refuse)  # not by its rights: root may write anywhere
+    monkeypatch.setattr(forget, "_train_one", lambda *args: pytest.fail("trained"))
+    with pytest.raises(PermissionError):
+        command()
+
+
+def test_of_two_commands_that_both_found_the_folder_empty_one_stops(command, tmp_path, monkeypatch, capsys):
+    load = forget.load_tofu
+
+    def another_was_faster(folder):
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "answers.csv").touch()
+        return load(folder)
+
+    monkeypatch.setattr(forget, "load_tofu", another_was_faster)
+    with pytest.raises(SystemExit) as e:
+        command()
+    assert e.value.code == 2 and "in use by another run" in capsys.readouterr().err
+
+
+def test_a_second_command_into_the_same_folder_stops_while_the_first_trains(command, monkeypatch, capsys):
+    build = forget.build_shard
+
+    def another_starts(*args, **kw):
+        monkeypatch.setattr(forget, "build_shard", build)
+        with pytest.raises(SystemExit) as e:
+            command("--seed", 1)
+        assert e.value.code == 2 and "--out" in capsys.readouterr().err.splitlines()[-1]
+        return build(*args, **kw)
+
+    monkeypatch.setattr(forget, "build_shard", another_starts)
+    assert command() == 1
