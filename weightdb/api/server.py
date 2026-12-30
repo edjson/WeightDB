@@ -1,6 +1,6 @@
 """The HTTP API: create_app() serves a ledger and the read path with the shapes in api.schemas.
 
-    py -m weightdb.api.server --db weightdb.sqlite --model qwen3-1.7b --shards-root shards
+    python -m weightdb.api.server --db weightdb.sqlite --model qwen3-1.7b --shards-root shards
 
 main() opens a SQLiteLedger, loads the inference worker and runs its swap watcher. It runs no
 trainer: that is a separate process. --generator fake serves serve.fake.FakeWorker in place of

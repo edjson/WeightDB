@@ -26,8 +26,8 @@ server with its swap watcher, and a trainer worker.
 Answers are graded against the ledger at their asked_at (weightdb.bench.grade). The facts are
 TOFU's. It writes <out>/<trainer>-<time>.json with the timeline and every sample.
 
-    py -m weightdb.api.delete_check --trainer fake                 # a CPU is enough
-    gpu py -m weightdb.api.delete_check --trainer real --subjects 4 --per-subject 20 \\
+    python -m weightdb.api.delete_check --trainer fake             # a CPU is enough
+    python -m weightdb.api.delete_check --trainer real --subjects 4 --per-subject 20 \\
         --ask-limit 12 --min-shard-accuracy 0.8 --min-fallback-accuracy 0.8
 
 The real run needs accuracy floors below 1: the fallback, the base model with the facts in its

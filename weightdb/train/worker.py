@@ -1,6 +1,6 @@
 """The trainer worker: a long-running process that turns the ledger's jobs into shard versions.
 
-    py -m weightdb.train.worker --db weightdb.sqlite --shards-root shards --model qwen3-1.7b
+    python -m weightdb.train.worker --db weightdb.sqlite --shards-root shards --model qwen3-1.7b
 
 It loops run_once (weightdb.train.runner) for one base model: claim a job, train it while the
 heartbeat renews the lease, record the version as ready. The API's swap watcher makes it live.
@@ -104,7 +104,7 @@ def main() -> int:
     if not Path(args.db).is_file():
         p.error(
             f"no ledger at {args.db}. Create one by starting the API server on it: "
-            f"py -m weightdb.api.server --db {args.db} --num-shards N"
+            f"python -m weightdb.api.server --db {args.db} --num-shards N"
         )
     train: TrainShard = (
         train_shard
