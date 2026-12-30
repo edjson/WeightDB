@@ -24,13 +24,13 @@ import logging
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, routing
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from weightdb.api.read import answer
-from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
+from weightdb.api.schemas import MAX_BODY_BYTES, AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
 from weightdb.api.ui import add_ui
 from weightdb.index import HFEmbedder
 from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
@@ -60,6 +60,7 @@ def create_app(
     ui: serve the dashboard at /ui. Off for a timed run, which serves the API alone.
     results: a bench summary.json to serve at /results, for the dashboard's charts."""
     app = FastAPI(title="WeightDB")
+    app.router.route_class = _StrictRoute
     ShardId = Annotated[int | None, Query(ge=0, lt=ledger.num_shards)]
     Text = Annotated[str | None, Query(min_length=1)]
     Time = Annotated[float | None, Query(allow_inf_nan=False)]
@@ -139,6 +140,31 @@ class _AsciiJSON(JSONResponse):
 async def _invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
     """FastAPI's 422, which echoes the bad input back."""
     return _AsciiJSON({"detail": jsonable_encoder(exc.errors())}, status_code=422)
+
+
+class _StrictRequest(Request):
+    """A request that refuses a body that is too long, before it has read all of it. FastAPI answers
+    an HTTPException raised here with its status and message."""
+
+    async def stream(self):
+        size = 0
+        async for chunk in super().stream():
+            size += len(chunk)
+            if size > MAX_BODY_BYTES:
+                raise HTTPException(413, f"the body must have at most {MAX_BODY_BYTES} bytes")
+            yield chunk
+
+
+class _StrictRoute(routing.APIRoute):
+    """An endpoint that reads its requests as _StrictRequest. FastAPI has no option for that."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_strictly(request: Request):
+            return await handle(_StrictRequest(request.scope, request.receive))
+
+        return handle_strictly
 
 
 def main() -> int:

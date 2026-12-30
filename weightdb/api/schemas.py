@@ -9,6 +9,8 @@
     POST   /ask              AskIn       -> 200 AnswerOut
     GET    /state                        -> 200 StateOut         what the dashboard polls
 
+A body is JSON of at most MAX_BODY_BYTES bytes. A longer one gets a 413.
+
 Errors use FastAPI's {"detail": "..."}: 404 no such (live) fact, 409 a live fact already
 has that subject and relation, 422 invalid body or parameters.
 """
@@ -26,6 +28,10 @@ from weightdb.types import Answer, AnswerSource, Fact, Job, JobKind, JobState, S
 MAX_QUESTION = 2000
 """The most characters of a question. The bench's longest has 258. A longer question takes more of the
 model's memory and holds the router's lock for longer."""
+
+MAX_BODY_BYTES = 64 * 1024
+"""The most bytes of a request body, so that no request can fill the memory. A fact or a question at
+its limits takes about 24 KB if every character is escaped."""
 
 
 class _Body(BaseModel):

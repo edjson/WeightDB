@@ -12,6 +12,7 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from weightdb.api.read import answer  # noqa: E402
+from weightdb.api.schemas import MAX_BODY_BYTES  # noqa: E402
 from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.index import HashEmbedder  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
@@ -224,6 +225,41 @@ def test_ask_with_a_subject_longer_than_a_new_one_may_be_reaches_its_shard(
     train_and_swap(ledger, tmp_path)
     a = ask(client, "Where was she born?", subject=old)
     assert (a["source"], a["subject"], a["shard_id"]) == ("shard", old, shard_for(old, SHARDS))
+
+
+def post(client, path, body, content_type="application/json"):
+    """POST the bytes of `body` as they are, which json= would not do."""
+    return client.post(path, content=body, headers={"content-type": content_type})
+
+
+def test_a_body_over_the_limit_is_413_and_not_stored(client):
+    fact = b'{"subject": "Ada", "relation": "r", "object": "o"}'
+    r = post(client, "/facts", fact.ljust(65_537))
+    assert (r.status_code, r.json()["detail"]) == (413, "the body must have at most 65536 bytes")
+    assert client.get("/facts").json() == []
+    assert post(client, "/facts", fact.ljust(65_536)).status_code == 201
+
+
+def test_a_body_in_chunks_without_a_length_is_read_only_up_to_the_limit(ledger):
+    app, read = create_app(ledger, FakeGenerator(ledger)), 0
+
+    async def with_a_long_body(scope, receive, send):
+        async def next_chunk():
+            nonlocal read
+            read += 1000
+            return {"type": "http.request", "body": b" " * 1000, "more_body": read < 10_000_000}
+
+        await app(scope, next_chunk, send)
+
+    r = post(TestClient(with_a_long_body), "/facts", iter([]))
+    assert r.status_code == 413 and "content-length" not in r.request.headers
+    assert read <= MAX_BODY_BYTES + 1000
+
+
+def test_the_longest_fact_fits_into_a_body_with_every_character_escaped(client):
+    char = r"\ud83d\ude00"  # one character, and the longest escape
+    fields = ", ".join(f'"{name}": "{char * n}"' for name, n in MAX_LENGTH.items())
+    assert post(client, "/facts", "{" + fields + "}").status_code == 201
 
 
 def test_ask_uses_the_live_shard_version(client, ledger, tmp_path):
