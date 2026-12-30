@@ -1,4 +1,4 @@
-"""Who may use the API: the token that a server can ask for."""
+"""Who may use the API: the token, and the page that asks for it."""
 
 import os
 import sys
@@ -73,6 +73,7 @@ def started(monkeypatch, tmp_path):
         ("GET", "/redoc"),
         ("GET", "/openapi.json"),
         ("GET", "/no-such-path"),
+        ("GET", "/ui/no-such-file"),
     ],
 )
 def test_a_request_without_the_token_is_refused(ledger, method, path):
@@ -163,3 +164,14 @@ def test_a_token_file_that_is_not_there_does_not_leave_the_server_open(started, 
     with pytest.raises(SystemExit) as exited:
         started(["--token-file", name])
     assert exited.value.code == 2
+
+
+@pytest.mark.parametrize("path", ["/ui", "/ui/", "/ui/index.html", "/ui/app.js", "/ui/style.css"])
+def test_the_page_loads_without_the_token_so_that_it_can_ask_for_it(ledger, path):
+    assert client_for(ledger, token=TOKEN).get(path).status_code == 200
+
+
+def test_a_host_header_cannot_make_a_route_look_like_the_page(ledger):
+    """In older Starlette releases it can change the path of request.url."""
+    headers = {"host": "localhost/ui/app.js?"}
+    assert client_for(ledger, token=TOKEN).get("/facts", headers=headers).status_code == 401

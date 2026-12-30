@@ -59,7 +59,7 @@ def create_app(
 ) -> FastAPI:
     """The API over `ledger`, answering questions with `generator`.
 
-    token: refuse every request that does not carry it (see api.access).
+    token: refuse every request that does not carry it, except for the dashboard's page (see api.access).
     fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
     topic_check: leave a question about none of its subject's facts to the base model alone.
     recent_jobs: how many finished jobs GET /state shows besides the open ones.

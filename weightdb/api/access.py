@@ -8,9 +8,10 @@ delete every fact. By default that is every user and every program of this machi
     python -m weightdb.api.server --db weightdb.sqlite --token-file token.txt
 
 Every request then needs the header `Authorization: Bearer <token>`. Without it the answer is a 401,
-also for a path that does not exist, so that no route can be left open by mistake. The server speaks
-plain HTTP. Where others can listen on the network, put a proxy that speaks HTTPS in front of it, or
-they can read the token.
+also for a path that does not exist, so that no route can be left open by mistake. Only the
+dashboard's page is open: it holds no data, and it has to load before it can ask for the token.
+The server speaks plain HTTP. Where others can listen on the network, put a proxy that speaks HTTPS
+in front of it, or they can read the token.
 """
 
 from __future__ import annotations
@@ -23,10 +24,15 @@ from pathlib import Path
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from weightdb.api.ui import PAGE_FILES
+
 log = logging.getLogger(__name__)
 
 MIN_TOKEN = 16
 """The fewest characters a token may have. A shorter one could be found by trying."""
+
+OPEN_PATHS = frozenset({"/ui", "/ui/", *(f"/ui/{name}" for name in PAGE_FILES)})
+"""What a request gets without the token: the dashboard's page."""
 
 
 def read_token(path: Path) -> str:
@@ -58,6 +64,9 @@ class AccessCheck:
         await (refusal or self._app)(scope, receive, send)
 
     def _refusal(self, scope: Scope) -> JSONResponse | None:
+        # Not the path of request.url: in older Starlette releases a Host header can change that one.
+        if scope["path"] in OPEN_PATHS:
+            return None
         scheme, _, given = dict(scope["headers"]).get(b"authorization", b"").partition(b" ")
         given = given.strip()
         if scheme.lower() == b"bearer" and given and secrets.compare_digest(given, self._token):
