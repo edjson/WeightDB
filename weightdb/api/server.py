@@ -202,4 +202,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import signal
+
+    # SIGTERM ends main() as Ctrl-C does, so the ledger is closed. Uvicorn's own handler does not see to that:
+    # it shuts the server down, puts back the handler it found and raises the signal again, and the default
+    # one ends the process on the spot. While the models load, uvicorn's is not there yet.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     raise SystemExit(main())
