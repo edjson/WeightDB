@@ -22,9 +22,15 @@ fact on more of its questions than the reference does, and on the kept facts its
 the original has an interval that reaches 0 or above: it lost nothing it was meant to keep.
 Knowing a deleted fact less than the base model does is a pass.
 
-    python -m weightdb.bench.forget --num-shards 20 --shard 0 --share 0.1 --out runs/forget
+The grades are by words (weightdb.bench.grade), and so is the verdict: an answer that gives a
+deleted fact in other words counts as not stating it. A run can be ok while a reader still finds
+the facts in its answers. In the runs of docs/results.md the rebuilt shards stated no deleted
+fact by words, but by meaning 24 to 34 of their 72 answers did.
 
-writes summary.json (the table and the verdict) and answers.csv.
+    python -m weightdb.bench.forget --num-shards 20 --shard 0 --share 0.1 \\
+        --shards-root runs/forget/shards --out runs/forget
+
+writes summary.json (the table and the verdict, with "graded_by": "words") and answers.csv.
 """
 
 from __future__ import annotations
@@ -215,7 +221,8 @@ def score(asked: Sequence[Asked]) -> dict[str, Any]:
         "retain states no deleted fact more often than the reference": not stated,
         "retain keeps the other facts: its change from the original reaches 0": kept_change.hi >= 0,
     }
-    return {"deleted": deleted, "kept": kept, "checks": checks, "valid": valid, "ok": all(checks.values())}
+    return {"graded_by": "words", "deleted": deleted, "kept": kept, "checks": checks, "valid": valid,
+            "ok": all(checks.values())}
 
 
 def _facts_stated(answers: dict[tuple[int, str], Asked]) -> Counter[int]:
