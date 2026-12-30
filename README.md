@@ -116,6 +116,10 @@ To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. S
 
 WeightDB puts together ideas that exist apart. [SISA](https://arxiv.org/abs/1912.03817) deletes training data by retraining one shard. [S-LoRA](https://arxiv.org/abs/2311.03285) serves many adapters from one base model. [Parametric RAG](https://arxiv.org/abs/2501.15915) and [Knowledge Modules](https://arxiv.org/abs/2503.08727) train an adapter for each document, [Poly-PRAG](https://arxiv.org/abs/2511.17044) mixes a few adapters for all of them, and [Cartridges](https://arxiv.org/abs/2506.06266) train a cache for each corpus. [DSI++](https://arxiv.org/abs/2212.09744) updates an index kept in weights, and [NeuralDB](https://arxiv.org/abs/2507.18028) and [Memory Layers](https://arxiv.org/abs/2412.09764) give a model a memory for facts. [LmLm](https://arxiv.org/abs/2505.15962) argues the opposite case, that facts belong in a real database and not in weights, and that is the baseline to beat here.
 
+## Acknowledgments
+
+The experiments ran on the Pinnacles cluster and its CENVAL-ARC partition, which is supported by the National Science Foundation (Grant No. 2346744).
+
 ## License
 
 Apache-2.0
