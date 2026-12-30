@@ -9,6 +9,7 @@ from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Ledger
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.shards import shard_for
+from weightdb.train.runner import run_once
 from weightdb.types import JobKind, JobState
 
 MODELS = ("model-a", "model-b")
@@ -295,6 +296,27 @@ def test_a_version_does_not_hold_facts_written_while_it_trained(ledger):
         ledger.insert_fact(subject_in(1), relation, "o")
     assert ledger.record_version(job).accepted
     assert claim(ledger).base_version is None  # version 1 holds one of the three live facts
+
+
+def test_a_job_trains_on_exactly_the_facts_live_at_its_claim(ledger, monkeypatch):
+    """Another client deletes a fact just before the claim and adds one just after it. The ledger
+    accepts this rebuild, because its claim came after the delete. If the worker had read the facts
+    before it claimed the job, the deleted fact would be in a version that goes live."""
+    kept, gone = [ledger.insert_fact(subject_in(1), relation, "o") for relation in ("r1", "r2")]
+    claim_job, trained = ledger.claim_job, []
+
+    def claim_between_two_writes(*args, **kwargs):
+        ledger.delete_fact(gone.id)
+        job = claim_job(*args, **kwargs)
+        ledger.insert_fact(subject_in(1), "r3", "o")
+        return job
+
+    def train(base_model, shard_id, facts, mode, **kwargs):
+        trained.extend(facts)
+
+    monkeypatch.setattr(ledger, "claim_job", claim_between_two_writes)
+    assert run_once(ledger, "w", train=train, base_model="model-a").accepted
+    assert trained == [kept]
 
 
 def test_a_delete_drops_a_version_that_is_not_live_yet(ledger):
