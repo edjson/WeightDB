@@ -40,6 +40,8 @@ from weightdb.options import count, new_file, port
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator
 
+log = logging.getLogger(__name__)
+
 ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
 """Ledger errors and the HTTP status each one answers with."""
 
@@ -201,6 +203,16 @@ def main() -> int:
             if args.generator == "fake"
             else lora
         )
+        versions = ledger.num_shards * len(ledger.active_models)
+        if args.cache_size < versions:
+            log.warning(
+                "the cache holds %d shard versions, but %d can be live, one for each shard of each model. "
+                "A question to a shard that is not in the cache has to load its file first. "
+                "--cache-size %d keeps them all in the device's memory",
+                args.cache_size,
+                versions,
+                versions,
+            )
         watcher = SwapWatcher(ledger, worker)
         watcher.start()
         try:

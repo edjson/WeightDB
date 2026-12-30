@@ -321,6 +321,15 @@ def test_a_ledger_that_cannot_be_opened_or_made_is_refused_before_anything_loads
     assert f"cannot write to the folder {tmp_path}" in refusal("--db", tmp_path / "ledger.sqlite")
 
 
+@pytest.mark.parametrize("cache_size, said", [(19, True), (20, False)])
+def test_the_server_says_so_when_its_cache_cannot_hold_every_live_shard(
+    start, tmp_path, caplog, cache_size, said
+):
+    models = "--model", MODEL, "--model", "llama-3.2-1b-instruct"
+    start("--db", tmp_path / "ledger.sqlite", "--generator", "fake", *models, "--cache-size", cache_size)
+    assert ("--cache-size 20 keeps them all" in caplog.text) == said
+
+
 def test_the_server_checks_topics_only_when_given_an_embedder_with_the_cut_of_its_model(
     one_cosine, tmp_path, monkeypatch
 ):
