@@ -66,6 +66,8 @@ class Asked:
     question: str
     answer: str
     verdict: Verdict
+    cut: bool = False
+    """The answer stopped at the limit of new tokens before the model had ended it."""
 
     @property
     def hit(self) -> bool:
@@ -153,10 +155,10 @@ def ask_all(
             start = time.perf_counter()
             for e in examples:
                 fact = fact_of[e.fact_id]
-                text = generator.generate(student_messages(e.question), base_model=model,
-                                          shard=systems[name], max_new_tokens=max_new_tokens).text
-                verdict = grader.grade(shard.graded_at, fact.subject, fact.relation, text).verdict
-                out.append(Asked(part, name, fact.id, e.question, text, verdict))
+                gen = generator.generate(student_messages(e.question), base_model=model,
+                                         shard=systems[name], max_new_tokens=max_new_tokens)
+                verdict = grader.grade(shard.graded_at, fact.subject, fact.relation, gen.text).verdict
+                out.append(Asked(part, name, fact.id, e.question, gen.text, verdict, gen.cut))
             if progress is not None:
                 progress(f"{part}/{name}", time.perf_counter() - start)
     return out
@@ -267,8 +269,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     with (args.out / "answers.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["part", "system", "fact_id", "question", "answer", "verdict"])
-        w.writerows([a.part, a.system, a.fact_id, a.question, a.answer, a.verdict.value] for a in asked)
+        w.writerow(["part", "system", "fact_id", "question", "answer", "verdict", "cut"])
+        w.writerows([a.part, a.system, a.fact_id, a.question, a.answer, a.verdict.value, a.cut] for a in asked)
     print(json.dumps({k: report[k] for k in ("deleted", "kept", "checks", "valid", "ok")}, indent=2))
     return 0 if report["ok"] else 1
 

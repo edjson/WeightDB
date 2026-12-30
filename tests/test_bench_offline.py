@@ -4,6 +4,7 @@ the MMLU subset and letters, and the interval math."""
 import csv
 import json
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -380,6 +381,21 @@ def test_outputs_hold_the_summary_and_one_csv_row_per_shard(setup, tmp_path):
     base_rows = [r for r in mc_rows if r["shard_id"] == ""]
     assert [r["correct"] for r in base_rows] == ["True"] * len(ASKED)
     assert [r["letter_on_top"] for r in base_rows] == ["True", "False", "True", "True"]
+
+
+def test_every_answer_says_whether_the_token_limit_cut_it(setup, tmp_path, monkeypatch):
+    answer = ShardAware.generate
+
+    def generate(*args, shard=None, **kwargs):  # as if only a shard's answers were too long
+        return replace(answer(*args, shard=shard, **kwargs), cut=shard is not None)
+
+    monkeypatch.setattr(ShardAware, "generate", generate)
+    ev = run(setup)
+    write_outputs(ev, tmp_path)
+    assert {a.part for a in ev.asked if a.cut} == {ORACLE, WRONG_SHARD, RETAINED}
+    with (tmp_path / "answers.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert [r["cut"] for r in rows] == [str(r["shard_id"] != "") for r in rows]
 
 
 def test_selected_facts_come_from_the_asked_shards_and_span_their_subjects():
