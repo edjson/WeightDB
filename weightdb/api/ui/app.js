@@ -444,7 +444,8 @@ class HttpError extends Error {
   }
 }
 /* An answer the page understood and did not like. The status decides what it says: 404 for
-   /results means there is nothing to come back for, anything else means try again. */
+   /results means the server has no results file to show, anything else that reading it failed.
+   The page asks again after both. */
 
 async function within(ms, what, call) {
   const abort = new AbortController();

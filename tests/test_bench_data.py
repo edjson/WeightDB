@@ -90,7 +90,7 @@ def test_every_short_label_question_names_its_subject(split):
 @pytest.mark.parametrize("split", SPLITS)
 def test_template_words_name_no_other_subject_from_the_same_dataset(split):
     # Real PopQA and MQuAKE-Remastered rows, and other subjects of the same dataset. The
-    # router takes the longest subject a question names.
+    # router prefers a subject that the question writes with its capitals, then the longest.
     others = [
         "For a Living", "The Script", "Made", "The Music", "Music", "For All We Know",
         "On My Way", "Can", "Was", "Connected", "Faith", "With", "Game", "Play", "center",

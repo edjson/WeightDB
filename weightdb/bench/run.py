@@ -13,8 +13,8 @@ API server, and a version that does not load fails the run.
 The runs of a command keep their shard files in one folder, shards/ in the run folder. Each
 run numbers its versions past the files already there, so a later run may not start at 1.
 
-WeightDB and ledger-routed route by the subject a question names. --topic-check adds the router's
-check that the question asks for something the subject's facts cover, to both of them, so that
+WeightDB and ledger-routed route by the subject a question names. --topic-check gives both of them
+the router's topic check, which turns away a question far from all of the subject's facts, so that
 neither has the better router. --oracle-route puts each question's true subject in place of
 WeightDB's router. A run is one of the three, so report them from separate run folders:
 summary.json calls each of them weightdb.
@@ -82,7 +82,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--ops", type=int, default=100)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--questions", choices=["eval", "own"], default="eval",
-                   help="held-out rewordings, or the dataset's own question (FakeGenerator knows only those)")
+                   help="held-out rewordings, or the dataset's own question (FakeGenerator knows all of "
+                        "TOFU's own, and part of every other kind)")
     p.add_argument("--generator", choices=["fake", "base"], default="fake")
     p.add_argument("--model", default="qwen3-1.7b")
     p.add_argument("--embedder", choices=["hash", "bge-small"], default="hash")

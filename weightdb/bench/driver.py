@@ -15,8 +15,8 @@ background work (retrains, swaps) goes on as `catch_up` says:
 What a write costs is its own latency, plus the time until answers are as new as it is, plus
 the retraining. When the operations end, a live or eager run finishes the work the system still
 owes, off the clock, so that every write has its visible_s. In a live run the retrains share
-the machine with the questions, as on a server, but the ones still owed at the end have it to
-themselves.
+the machine with the questions, as on a server, and also the process, where a server's trainer
+has its own. The ones still owed at the end have both to themselves.
 
 Eager and frozen runs repeat exactly for the same seed, apart from latency and the ledger
 times. A live run measures staleness in real time, so its verdicts depend on how fast the

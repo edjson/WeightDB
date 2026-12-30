@@ -1,7 +1,7 @@
 """WeightDB: facts stored in LoRA shards on a frozen base model, run like a database.
 
-Each module holds one contract. A part that isn't built yet has a stub next to it, so the
-code that depends on it can already run:
+Each module holds one contract. A part that needs a model has a stub next to it, so the
+code that depends on it can run without one:
 
     weightdb.types       shared records: Fact, Job, ShardState, Answer, ...
     weightdb.shards      fact -> shard hashing, shard file naming and file format

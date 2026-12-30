@@ -3,7 +3,8 @@
 Adding a shard's delta to each target layer's output instead would take six more GPU operations a
 layer for every token. On an A100 that took Qwen3-1.7B from 27 to 44 ms a token. TargetWeights
 merges the shard once an answer, in 17 ms there, and each token then costs what it costs on the
-base model alone. It merges into a second copy of the target layers' weights (2.6 GiB for
+base model alone. (The 44 and the 17 ms were measured when the merge was written, and no file in
+results/ holds them.) It merges into a second copy of the target layers' weights (2.6 GiB for
 Qwen3-1.7B) and never writes to the base weights, so putting them back is exact.
 
 The merge is computed the way peft's merge computes it: B A in the adapter's float32, times

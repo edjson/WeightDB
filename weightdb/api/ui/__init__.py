@@ -66,7 +66,7 @@ def add_ui(app: FastAPI, *, root: Path = UI_ROOT, results: Path | None = None) -
         try:
             runs = json.loads(results.read_text(encoding="utf-8"))
         # 503, not 404: this server was told to expose the file, so a read that fails is its
-        # own trouble and worth another try. 404 means there is nothing to come back for.
+        # own trouble and worth another try. 404 means that no file was named.
         except OSError as e:
             raise HTTPException(503, f"cannot read the results file at {results}: {e}") from e
         except ValueError as e:

@@ -8,8 +8,8 @@ the model, on a CPU, for checks run with the fake trainer.
 
 The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
 
---embedder has the router check that a question asks for something its subject's facts cover,
-and leave it to the base model alone if not (see router.TopicCheck).
+--embedder has the router turn away a question that is far from everything its subject's facts
+are about, and leave it to the base model alone (see router.TopicCheck).
 
 Threads. FastAPI runs each endpoint on a thread pool, so questions and writes arrive at once.
 The ledger, the generator and the topic check are thread-safe; the app keeps no state of its own.
@@ -55,7 +55,7 @@ def create_app(
     """The API over `ledger`, answering questions with `generator`.
 
     fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
-    topic_check: leave a question about none of its subject's facts to the base model alone.
+    topic_check: leave a question far from all of its subject's facts to the base model alone.
     recent_jobs: how many finished jobs GET /state shows besides the open ones.
     ui: serve the dashboard at /ui. Off for a timed run, which serves the API alone.
     results: a bench summary.json to serve at /results, for the dashboard's charts."""
@@ -152,8 +152,8 @@ def main() -> int:
                    help="fake: answer from the fake trainer's shard files, with no model")
     p.add_argument("--fallback-dirty", action="store_true")
     p.add_argument("--embedder", choices=("bge-small",),
-                   help="check by this model, on the CPU, that a question asks for something its "
-                   "subject's facts cover (default: naming the subject is enough)")
+                   help="leave a question to the base model alone when this model, on the CPU, finds it far "
+                   "from everything its subject's facts are about (default: naming the subject is enough)")
     p.add_argument("--no-ui", dest="ui", action="store_false", help="serve the API alone, with no /ui")
     p.add_argument("--results", type=Path, help="bench summary.json to serve at /results")
     p.add_argument("--host", default="127.0.0.1")

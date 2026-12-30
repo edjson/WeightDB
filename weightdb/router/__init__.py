@@ -13,8 +13,8 @@ how far its spans run along live subjects, and on how many facts changed since t
 one, not on how many subjects are live.
 
 A name alone sends too much to the shards: live subjects can be titles such as "A", "It" or
-"The World", which most questions name. So route() can also take a TopicCheck, which asks
-whether the subject's live facts cover what the question asks. It embeds the question and
+"The World", which most questions name. So route() can also take a TopicCheck, which turns
+away a question that is far from all of the subject's live facts. It embeds the question and
 reads the subject's facts, and the in-memory ledger goes over every fact to find those.
 
 oracle_route() stays after that: the bench passes each question's true subject, so a
@@ -53,7 +53,7 @@ def route(
 ) -> Route | None:
     """Route by the subject the question names, among those with facts live at `as_of`
     (default: now). None if it names none of them, or if `topic_check` is given and finds
-    that none of that subject's facts live at `as_of` cover what the question asks.
+    the question far from all of that subject's facts live at `as_of`.
 
     The candidates are the live subjects that the question names as whole words, ignoring
     case and runs of spaces. Subjects that differ only in case or spacing are one candidate,
@@ -117,7 +117,10 @@ class TopicCheck:
 
     The question is compared with each fact's relation by the cosine of their embeddings.
     Both have the subject replaced by "it" first, so that sharing its name does not make them
-    look alike. Any number of threads can use one check: it embeds one question at a time.
+    look alike. A question that is far from all of them is turned away. One about a fact that
+    the subject does not have usually passes, as long as the subject has another fact.
+
+    Any number of threads can use one check: it embeds one question at a time.
     """
 
     def __init__(self, embedder: Embedder, cut: float, *, cache_size: int = 10_000) -> None:
