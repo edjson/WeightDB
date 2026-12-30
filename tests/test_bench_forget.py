@@ -252,3 +252,13 @@ def test_a_second_command_into_the_same_folder_stops_while_the_first_trains(comm
 
     monkeypatch.setattr(forget, "build_shard", another_starts)
     assert command() == 1
+
+
+def test_a_score_that_fails_leaves_the_answers(command, tmp_path, monkeypatch):
+    def fail(asked):
+        raise ValueError("no score")
+
+    monkeypatch.setattr(forget, "score", fail)
+    with pytest.raises(ValueError, match="no score"):
+        command()
+    assert len((tmp_path / "out" / "answers.csv").read_text().splitlines()) == 1 + 6 * 4 * 3 + 54 * 2

@@ -297,16 +297,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     asked = ask_all(LoraGenerator(root=args.shards_root), shard, dataset, model=args.model,
                     per_kept=args.per_kept, seed=args.seed, max_new_tokens=dataset.answer_tokens,
                     progress=lambda part, s: print(f"{part}: {s:.1f} s", file=sys.stderr, flush=True))
+    # Before score(), which can raise: the answers are what the run took its time for.
+    with answers.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["part", "system", "fact_id", "question", "answer", "verdict"])
+        w.writerows([a.part, a.system, a.fact_id, a.question, a.answer, a.verdict.value] for a in asked)
     report = score(asked)
     report["config"] = {**{k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                         "facts": len(shard.facts), "deleted_ids": [f.id for f in shard.deleted],
                         "versions": {ORIGINAL: shard.original, RETAIN: shard.retain},
                         "train_s": round(train_s, 1)}
     (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
-    with (args.out / "answers.csv").open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["part", "system", "fact_id", "question", "answer", "verdict"])
-        w.writerows([a.part, a.system, a.fact_id, a.question, a.answer, a.verdict.value] for a in asked)
     print(json.dumps({k: report[k] for k in ("deleted", "kept", "checks", "valid", "ok")}, indent=2))
     return 0 if report["ok"] else 1
 
