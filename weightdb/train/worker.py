@@ -103,7 +103,7 @@ def main() -> int:
 
     if not Path(args.db).is_file():
         p.error(
-            f"no ledger at {args.db}. Create one by starting the API server on it: "
+            f"no ledger at {args.db}. Start the API server on it first, and wait until it says that it is running: "
             f"python -m weightdb.api.server --db {args.db} --num-shards N"
         )
     train: TrainShard = (

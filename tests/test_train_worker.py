@@ -127,6 +127,7 @@ def test_an_unknown_model_or_a_missing_ledger_is_refused_at_startup(tmp_path):
     missing = subprocess.run(worker_cmd(typo, tmp_path), cwd=REPO, capture_output=True, text=True,
                              timeout=30)
     assert missing.returncode == 2 and "python -m weightdb.api.server --db" in missing.stderr
+    assert "wait until it says that it is running" in missing.stderr
     assert not typo.exists()
 
 
