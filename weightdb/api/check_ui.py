@@ -616,6 +616,7 @@ def trouble_cases(page: Page, checks: Checks) -> None:
     new = job(1, created_at=95.0)
     failed = job(1, attempts=3, error="no disk", retry_at=96.0)
     requeued = job(1, created_at=95.0, attempts=1, error="lease expired")
+    too_big = job(1, created_at=95.0, attempts=1, error="OutOfMemoryError: CUDA out of memory.")
     refused = job(1, state="discarded", attempts=1, error="a fact in this shard was deleted")
     held = job(2, state="running", worker_id="w2", lease_expires_at=130.0, attempts=1)
     lost = {**held, "lease_expires_at": 99.0}
@@ -635,6 +636,12 @@ def trouble_cases(page: Page, checks: Checks) -> None:
             [requeued],
             [requeued],
             [again(1, "when a trainer is free. Last error: lease expired")],
+        ),
+        (
+            "a job that the card has too little memory for",
+            [too_big],
+            [too_big],
+            [again(1, "when a trainer is free. The trainer needs less memory with recompute_every = 1")],
         ),
         ("a job whose result was refused", [refused], [refused], []),
         ("a trainer at work on another shard", [job(1), held], [job(1), held], []),

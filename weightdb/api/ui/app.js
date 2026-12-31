@@ -94,6 +94,15 @@ function hasNoTrainer(prev, next, model) {
   return !next.jobs.some((job) => job.base_model === model && job.attempts > (attempts.get(job.id) ?? 0));
 }
 
+function advice(error) {
+  /* What to change after an error that another try will not mend. */
+  if (!/out of memory/i.test(error)) return "";
+  return (
+    "The trainer needs less memory with recompute_every = 1 or a smaller batch_size in the [train] table " +
+    "of the model's config, which it reads when it starts. "
+  );
+}
+
 function trouble(prev, next) {
   /* The lines above the grid, one for each thing that keeps jobs from being trained. Those about
      failed jobs come last, because a long error could push the others out of sight. */
@@ -119,7 +128,7 @@ function trouble(prev, next) {
       const when = job.retry_at === null ? "when a trainer is free" : `after ${clockTime(job.retry_at)}`;
       failed.push(
         `${where}: training failed at attempt ${job.attempts}, and ${name} tries it again ${when}. ` +
-          `Last error: ${job.error}`
+          `${advice(job.error)}Last error: ${job.error}`
       );
     }
   }
