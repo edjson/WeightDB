@@ -227,6 +227,11 @@ def test_ask_with_a_subject_longer_than_a_new_one_may_be_reaches_its_shard(
     assert (a["source"], a["subject"], a["shard_id"]) == ("shard", old, shard_for(old, SHARDS))
 
 
+def test_the_api_description_says_that_a_subject_only_picks_the_shard(client):
+    fields = client.get("/openapi.json").json()["components"]["schemas"]["AskIn"]["properties"]
+    assert "sees the question alone" in fields["subject"]["description"]
+
+
 def post(client, path, body, content_type="application/json"):
     """POST the bytes of `body` as they are, which json= would not do."""
     return client.post(path, content=body, headers={"content-type": content_type})

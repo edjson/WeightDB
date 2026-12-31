@@ -58,7 +58,11 @@ class AskIn(_Body):
     question: str = Field(min_length=1, max_length=MAX_QUESTION)
     base_model: str | None = None
     """Default: the server's first active model."""
-    subject: str | None = Field(default=None, min_length=1)
+    subject: str | None = Field(
+        default=None, min_length=1,
+        description="Picks the shard in place of the router. The shard's model sees the question alone, "
+        "so the question should name the subject too.",
+    )
     """Oracle routing: the question's true subject, used in place of the router. It may be longer than
     a new fact's, because the ledger may hold a longer one from before there was a limit."""
     max_new_tokens: int = Field(default=64, ge=1, le=512)
