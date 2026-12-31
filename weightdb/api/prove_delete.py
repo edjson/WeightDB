@@ -108,8 +108,8 @@ class Trained:
         if was is not None and was != (now := load_model_config(v.base_model).revision):
             raise ValueError(
                 f"version {v.version} was trained on revision {was} of the base model, and {v.base_model} is "
-                f"now set to {now}, which gives other weights. Set the old revision again, or prove the "
-                "delete once the shard is rebuilt"
+                f"now set to {now}, which gives other weights. Set the old revision again, or restart the "
+                "server and the trainer and prove the delete once the shard has been rebuilt"
             )
         return replace(self, tensors=tensors, metadata=metadata)
 
