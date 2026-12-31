@@ -258,6 +258,7 @@ def main() -> int:
     p.add_argument("--out", type=Path, default=Path("runs/worker_check"))
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+    tempfile.TemporaryFile(dir=args.out).close()  # it can be there and belong to somebody else
 
     work = args.work or Path(tempfile.mkdtemp(prefix="worker-check-"))
     work.mkdir(parents=True, exist_ok=True)

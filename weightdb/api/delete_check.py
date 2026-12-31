@@ -527,6 +527,7 @@ def main() -> int:
         p.error(f"--fake-seconds must be at least {MIN_FAKE_SECONDS}: the check deletes a fact "
                 "while a job trains, and a shorter job can finish first")
     args.out.mkdir(parents=True, exist_ok=True)
+    tempfile.TemporaryFile(dir=args.out).close()  # it can be there and belong to somebody else
     dataset = load_tofu(args.tofu)
     shard_facts, control = pick_facts(
         dataset, num_shards=args.num_shards, subjects=args.subjects, per_subject=args.per_subject

@@ -212,6 +212,22 @@ def test_without_out_the_checks_report_goes_below_the_current_folder(tmp_path, m
     assert any((tmp_path / "runs" / "worker_check").glob("fake-*.json"))
 
 
+def test_a_check_that_cannot_write_its_report_stops_before_it_does_anything(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_check, "check_worker", lambda run, **kw: pytest.fail("the check ran"))
+    (tmp_path / "file").touch()  # no folder can be made below a file, not even by root
+    monkeypatch.setattr(sys, "argv", ["worker_check", "--out", str(tmp_path / "file" / "out")])
+    with pytest.raises(NotADirectoryError):
+        worker_check.main()
+
+    def refuse(**_):
+        raise PermissionError
+
+    monkeypatch.setattr("tempfile.TemporaryFile", refuse)  # as in a folder that belongs to somebody else
+    monkeypatch.setattr(sys, "argv", ["worker_check", "--out", str(tmp_path)])
+    with pytest.raises(PermissionError):
+        worker_check.main()
+
+
 def test_sigterm_lets_the_job_in_hand_finish_then_exits(tmp_path):
     db = tmp_path / "ledger.sqlite"
     with SQLiteLedger(db, num_shards=1) as ledger:

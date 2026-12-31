@@ -304,6 +304,7 @@ def run(args: argparse.Namespace, device: torch.device, root: Path, checks: dict
 def main() -> int:
     args = parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+    tempfile.TemporaryFile(dir=args.out).close()  # it can be there and belong to somebody else
     started = datetime.now()
     env = describe_environment()
     report: dict = {"model": args.model, "question": QUESTION, "started_at": started.isoformat(timespec="seconds")}
