@@ -61,3 +61,19 @@ def test_a_new_file_in_a_folder_that_may_not_be_entered_is_refused(tmp_path, mon
     monkeypatch.setattr("os.access", lambda path, mode: False)  # root may go anywhere
     with pytest.raises(ArgumentTypeError, match="cannot write to the folder"):
         new_file(str(db))
+
+
+def test_a_path_that_no_ledger_can_have_is_refused(tmp_path, monkeypatch):
+    for folder in (str(tmp_path), ""):  # an unset variable leaves an empty name: SQLite makes a temporary file for it
+        with pytest.raises(ArgumentTypeError, match="is a folder, give a file"):
+            new_file(folder)
+    link = tmp_path / "link.sqlite"
+    link.symlink_to(tmp_path / "gone" / "ledger.sqlite")
+    with pytest.raises(ArgumentTypeError, match="there is no folder .*gone"):
+        new_file(str(link))
+    empty = tmp_path / "ledger.sqlite"
+    empty.touch()
+    assert new_file(str(empty)) == str(empty)
+    monkeypatch.setattr("os.access", lambda path, mode: False)  # root may write anywhere
+    with pytest.raises(ArgumentTypeError, match="cannot write to .*ledger.sqlite"):
+        new_file(str(empty))

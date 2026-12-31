@@ -9,16 +9,20 @@ from __future__ import annotations
 
 import os
 from argparse import ArgumentTypeError
-from pathlib import Path
 
 
 def new_file(text: str) -> str:
-    """A file that is there, or that can be made because its folder is there and can be written."""
-    folder = Path(text).parent
+    """A file that can be written, or that can be made because its folder is there and can be written."""
+    file = os.path.realpath(text)  # a link stands for the file that it names
+    folder = os.path.dirname(file)
     if not os.path.isdir(folder):  # Path's own methods raise if a folder may not be entered
         raise ArgumentTypeError(f"there is no folder {folder}")
-    if not os.path.exists(text) and not os.access(folder, os.W_OK | os.X_OK):
+    if os.path.isdir(file):
+        raise ArgumentTypeError(f"{text!r} is a folder, give a file")
+    if not os.path.exists(file) and not os.access(folder, os.W_OK | os.X_OK):
         raise ArgumentTypeError(f"cannot write to the folder {folder}")
+    if os.path.exists(file) and not os.access(file, os.W_OK):
+        raise ArgumentTypeError(f"cannot write to {text}")
     return text
 
 
