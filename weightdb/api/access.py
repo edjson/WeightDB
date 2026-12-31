@@ -1,4 +1,4 @@
-"""Who may use the API: the token that a server can ask for.
+"""Who may use the API: the token that a server can ask for, and the host names it answers to.
 
 The server knows no users. Without a token, whoever can reach its address can read, change and
 delete every fact. By default that is every user and every program of this machine, and main()
@@ -13,12 +13,20 @@ also for a path that does not exist, so that no route can be left open by mistak
 dashboard's page is open: it holds no data, and it has to load before it can ask for the token.
 The server speaks plain HTTP. Where others can listen on the network, put a proxy that speaks HTTPS
 in front of it, or they can read the token.
+
+--allowed-host keeps a web page from using a server without a token under a name of its own. A page
+can point such a name at 127.0.0.1 (DNS rebinding), and a browser may then let it read and write
+facts as if it were the dashboard. Its requests still carry that name in their Host header, so the
+server can refuse them. With a token such a page gets a 401 anyway. A page that sends its requests
+to localhost itself is not stopped. It cannot read an answer, but with a FastAPI before 0.132 it can
+insert a fact, unless the server wants a token.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 from ipaddress import ip_address
 from pathlib import Path
@@ -70,23 +78,35 @@ def warn_if_open(host: str) -> None:
 class AccessCheck:
     """ASGI middleware that answers a request itself if it may not go on to the API.
 
-    It hands `receive` on as it is, so an endpoint can still see that its client is gone."""
+    It hands `receive` on as it is, so an endpoint can still see that its client is gone. Starlette's
+    TrustedHostMiddleware would not say which name it refused, and older releases cannot match [::1]."""
 
-    def __init__(self, app: ASGIApp, *, token: str) -> None:
+    def __init__(self, app: ASGIApp, *, token: str | None, allowed_hosts: tuple[str, ...]) -> None:
         self._app = app
-        self._token = token.encode()
+        self._token = None if token is None else token.encode()
+        self._hosts = {_without_port(host) for host in allowed_hosts}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         refusal = None if scope["type"] == "lifespan" else self._refusal(scope)
         await (refusal or self._app)(scope, receive, send)
 
     def _refusal(self, scope: Scope) -> JSONResponse | None:
+        headers = dict(scope["headers"])
+        host = _without_port(headers.get(b"host", b"").decode("latin-1"))
+        if self._hosts and host not in self._hosts:
+            detail = f"this server does not answer to the name {host!r}, see --allowed-host"
+            return JSONResponse({"detail": detail}, 400)
         # Not the path of request.url: in older Starlette releases a Host header can change that one.
-        if scope["path"] in OPEN_PATHS:
+        if self._token is None or scope["path"] in OPEN_PATHS:
             return None
-        scheme, _, given = dict(scope["headers"]).get(b"authorization", b"").partition(b" ")
+        scheme, _, given = headers.get(b"authorization", b"").partition(b" ")
         given = given.strip()
         if scheme.lower() == b"bearer" and given and secrets.compare_digest(given, self._token):
             return None
         detail = "this server asks for its token: send it in the header `Authorization: Bearer <token>`"
         return JSONResponse({"detail": detail}, 401, {"WWW-Authenticate": "Bearer"})
+
+
+def _without_port(host: str) -> str:
+    """The name in a Host header, which can end in a port."""
+    return re.sub(r":\d*$", "", host).lower()

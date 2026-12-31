@@ -51,6 +51,7 @@ def create_app(
     generator: Generator,
     *,
     token: str | None = None,
+    allowed_hosts: tuple[str, ...] = (),
     fallback_dirty: bool = False,
     topic_check: TopicCheck | None = None,
     recent_jobs: int = 50,
@@ -60,6 +61,7 @@ def create_app(
     """The API over `ledger`, answering questions with `generator`.
 
     token: refuse every request that does not carry it, except for the dashboard's page (see api.access).
+    allowed_hosts: refuse every request whose Host header has another name. Empty: any name will do.
     fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
     topic_check: leave a question about none of its subject's facts to the base model alone.
     recent_jobs: how many finished jobs GET /state shows besides the open ones.
@@ -124,8 +126,8 @@ def create_app(
 
     if ui:
         add_ui(app, results=results)
-    if token is not None:
-        app.add_middleware(AccessCheck, token=token)
+    if token is not None or allowed_hosts:
+        app.add_middleware(AccessCheck, token=token, allowed_hosts=allowed_hosts)
     return app
 
 
@@ -167,6 +169,10 @@ def main() -> int:
     p.add_argument("--token-file", type=Path,
                    help="refuse every request without the token in the first line of this file "
                    "(default: whoever can reach --host can read, change and delete every fact)")
+    p.add_argument("--allowed-host", action="append", metavar="NAME",
+                   help="answer only requests for this host name; repeat for every name you use, "
+                   "localhost included, and put an IPv6 address in brackets. It keeps a web page from "
+                   "using this server through your browser under a name of its own (default: any name)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     args = p.parse_args()
@@ -208,6 +214,7 @@ def main() -> int:
                 ledger,
                 worker,
                 token=token,
+                allowed_hosts=tuple(args.allowed_host or ()),
                 fallback_dirty=args.fallback_dirty,
                 topic_check=topic_check,
                 ui=args.ui,

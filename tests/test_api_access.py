@@ -1,4 +1,5 @@
-"""Who may use the API: the token, the page that asks for it, and the warning about a server without one."""
+"""Who may use the API: the token, the page that asks for it, the warning about a server that asks for
+none, and the Host header."""
 
 import os
 import sys
@@ -208,3 +209,28 @@ def test_the_server_warns_only_if_it_is_open_to_other_machines(started, token_fi
     assert started(["--host", "0.0.0.0"], {}) == [200]
     [warning] = warnings()
     assert "0.0.0.0" in warning
+
+
+@pytest.mark.parametrize("path", ["/facts", "/ui/"])
+def test_a_page_cannot_reach_the_server_under_a_name_that_is_not_allowed(ledger, path):
+    client = client_for(ledger, allowed_hosts=("localhost", "WeightDB.lan:8000", "[::1]"))
+
+    def status(host):
+        return client.get(path, headers={"host": host}).status_code
+
+    for host in ("localhost", "localhost:8000", "weightdb.lan", "weightdb.lan:443", "[::1]:8000"):
+        assert status(host) == 200, host
+    for host in ("attacker.example:8000", "localhost.attacker.example", "127.0.0.1:8000", ""):
+        assert status(host) == 400, host
+
+
+def test_an_allowed_name_does_not_stand_in_for_the_token(ledger):
+    client = client_for(ledger, allowed_hosts=("localhost",), token=TOKEN)
+    assert client.get("/facts", headers={"host": "localhost"}).status_code == 401
+    assert client.get("/facts", headers={"host": "attacker.example", **BEARER}).status_code == 400
+    assert client.get("/facts", headers={"host": "localhost", **BEARER}).status_code == 200
+
+
+def test_the_server_answers_to_the_names_it_is_given(started):
+    options = ["--allowed-host", "localhost", "--allowed-host", "weightdb.lan"]
+    assert started(options, {}, {"host": "weightdb.lan"}, {"host": "attacker.example"}) == [200, 200, 400]
