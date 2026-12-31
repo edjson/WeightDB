@@ -154,8 +154,15 @@ def test_the_inference_worker_loads_the_file_and_it_changes_the_answer(sft, tmp_
     assert not torch.equal(plain, shard)
 
 
-def test_no_answer_comes_from_the_folder_of_another_database(sft, tmp_path, monkeypatch):
-    """Both databases have a version 1 of the shard. The other one's holds a fact that was deleted here."""
+@pytest.mark.parametrize("digest", [True, False])
+def test_no_answer_comes_from_the_folder_of_another_database(sft, tmp_path, monkeypatch, digest):
+    """Both databases have a version 1 of the shard. The other one's holds a fact that was deleted here.
+    Files from before the trainer wrote a digest have only the ids of their facts."""
+    if not digest:
+        def as_before(path, tensors, meta):
+            return save_shard(path, tensors, {k: v for k, v in meta.items() if k != "facts_sha256"})
+
+        monkeypatch.setattr("weightdb.train.trainer.save_shard", as_before)
     here, other = (MemoryLedger(num_shards=1, active_models=(tiny_lm.SLUG,)) for _ in range(2))
     for ledger in (here, other):
         ledger.insert_fact("Ada Lovelace", "place of birth", "London")

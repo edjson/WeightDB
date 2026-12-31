@@ -11,7 +11,7 @@ atomically, and never changed: a retrain writes the next version.
 
 The name does not say which database a file belongs to, and version numbers start at 1 in every
 one. So the trainers also write a digest of the facts that a version was trained on (FACTS_DIGEST),
-and other_facts() compares it with the ledger's.
+and other_facts() compares it with the ledger's. Older files have only the ids of the facts (FACT_IDS).
 """
 
 from __future__ import annotations
@@ -36,6 +36,8 @@ FORMAT = "weightdb-shard/1"
 REQUIRED_METADATA = ("format", "base_model", "shard_id", "version", "kind")
 FACTS_DIGEST = "facts_sha256"
 """Metadata key: the facts_digest() of the facts the version was trained on. Older files have none."""
+FACT_IDS = "fact_ids"
+"""Metadata key: the JSON list of the ids of the facts the version was trained on, in order."""
 
 _MODEL_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]*")
 _SHARD_FILE = re.compile(r"shard_(\d+)_v(\d+)\.safetensors")
@@ -163,9 +165,12 @@ def other_facts(
     database can have such a file, and the version that a warm training starts from can hold a fact that
     is deleted here.
 
-    None too if there is nothing to compare: the file was written before files had a digest, the
-    ledger never recorded the version, or the file is missing or damaged, which whoever loads it
-    will see. meta: the file's metadata, if the caller has read it."""
+    A file from before files had a digest is judged by the ids of its facts. Every database counts its
+    facts from 1, so another one's file can pass if its shard held the same ids.
+
+    None too if there is nothing to compare: the file says neither, the ledger never recorded the
+    version, or the file is missing or damaged, which whoever loads it will see. meta: the file's
+    metadata, if the caller has read it."""
     from safetensors import SafetensorError
 
     path = Path(path).absolute()  # in full, because the folder may be the wrong one
@@ -174,12 +179,17 @@ def other_facts(
         meta = read_shard_metadata(path) if meta is None else meta
     except (OSError, ValueError, SafetensorError):
         return None
-    if FACTS_DIGEST not in meta:
+    if FACTS_DIGEST not in meta and FACT_IDS not in meta:
         return None
     for v in ledger.versions(base_model, shard_id):
         if v.version != version:
             continue
-        if meta[FACTS_DIGEST] != facts_digest(ledger.facts_as_of(v.snapshot_at, shard_id=shard_id)):
+        facts = ledger.facts_as_of(v.snapshot_at, shard_id=shard_id)
+        if FACTS_DIGEST in meta:
+            same = meta[FACTS_DIGEST] == facts_digest(facts)
+        else:
+            same = meta[FACT_IDS] == json.dumps(sorted(f.id for f in facts))
+        if not same:
             why = f"was trained on other facts than this ledger's version {version}"
         elif meta["kind"] != v.kind:
             why = f"comes from a {meta['kind']} training and this ledger's version {version} from a {v.kind} one"

@@ -80,6 +80,7 @@ from weightdb.prompts import SYSTEM, Messages, answer_end, cut_answer, render, s
 from weightdb.serve.lora import is_target
 from weightdb.shards import (
     DEFAULT_ROOT,
+    FACT_IDS,
     FACTS_DIGEST,
     facts_digest,
     load_shard,
@@ -98,8 +99,6 @@ LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 SYSTEM_PROMPT = "system_prompt_sha256"
 """Shard metadata key: the hash of the system prompt (weightdb.prompts.SYSTEM) the version
 learned to answer under, which a question has to be asked under too."""
-FACT_IDS = "fact_ids"
-"""Shard metadata key: the JSON list of the ids of the facts the version was trained on."""
 
 
 def load_pretrained(slug: str, device: torch.device) -> tuple[ModelConfig, Any, Any]:
