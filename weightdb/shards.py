@@ -8,20 +8,31 @@ One file per shard version:
 The file holds the LoRA tensors exactly as peft.get_peft_model_state_dict() returns them,
 plus string metadata with at least the REQUIRED_METADATA keys. Files are written once,
 atomically, and never changed: a retrain writes the next version.
+
+The name does not say which database a file belongs to, and version numbers start at 1 in every
+one. So the trainers also write a digest of the facts that a version was trained on (FACTS_DIGEST),
+and other_facts() compares it with the ledger's.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # the trainer worker imports this module early
+    from weightdb.ledger import Ledger
+    from weightdb.types import Fact
 
 DEFAULT_ROOT = Path("shards")
 FORMAT = "weightdb-shard/1"
 REQUIRED_METADATA = ("format", "base_model", "shard_id", "version", "kind")
+FACTS_DIGEST = "facts_sha256"
+"""Metadata key: the facts_digest() of the facts the version was trained on. Older files have none."""
 
 _MODEL_SLUG = re.compile(r"[a-z0-9][a-z0-9._-]*")
 _SHARD_FILE = re.compile(r"shard_(\d+)_v(\d+)\.safetensors")
@@ -115,6 +126,8 @@ def read_shard_metadata(path: str | os.PathLike[str]) -> dict[str, str]:
     """The metadata of a shard file, without loading its tensors or needing torch."""
     from safetensors import safe_open
 
+    with open(path, "rb") as f:  # safetensors maps the file, and a read error would then kill the process
+        f.read(min(int.from_bytes(f.read(8), "little"), 100_000_000))  # the header
     with safe_open(str(path), framework="numpy") as f:
         meta = dict(f.metadata() or {})
     if meta.get("format") != FORMAT:
@@ -128,3 +141,46 @@ def load_shard(path: str | os.PathLike[str], device: str = "cpu") -> tuple[dict[
 
     meta = read_shard_metadata(path)
     return load_file(str(path), device=device), meta
+
+
+def facts_digest(facts: Iterable[Fact]) -> str:
+    """A hash of the ids, subjects, relations and objects of these rows. It leaves out their times, so
+    two databases that hold the same rows under the same ids agree on it, as the proof of a delete
+    needs (api.live_check)."""
+    rows = sorted((f.id, f.subject, f.relation, f.object) for f in facts)
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def other_facts(
+    path: str | os.PathLike[str], ledger: Ledger, meta: Mapping[str, str] | None = None
+) -> str | None:
+    """Why the shard file at `path` is not the one that `ledger` recorded, or None. It was then trained
+    on other facts than the ledger lists for its version, and most likely belongs to another database.
+    Or one of the two comes from a rebuild (cold) and the other from a warm training. A copy of this
+    database can have such a file, and the version that a warm training starts from can hold a fact that
+    is deleted here.
+
+    None too if there is nothing to compare: the file was written before files had a digest, the
+    ledger never recorded the version, or the file is missing or damaged, which whoever loads it
+    will see. meta: the file's metadata, if the caller has read it."""
+    from safetensors import SafetensorError
+
+    path = Path(path).absolute()  # in full, because the folder may be the wrong one
+    base_model, shard_id, version = parse_shard_path(path)
+    try:
+        meta = read_shard_metadata(path) if meta is None else meta
+    except (OSError, ValueError, SafetensorError):
+        return None
+    if FACTS_DIGEST not in meta:
+        return None
+    for v in ledger.versions(base_model, shard_id):
+        if v.version != version:
+            continue
+        if meta[FACTS_DIGEST] != facts_digest(ledger.facts_as_of(v.snapshot_at, shard_id=shard_id)):
+            why = f"was trained on other facts than this ledger's version {version}"
+        elif meta["kind"] != v.kind:
+            why = f"comes from a {meta['kind']} training and this ledger's version {version} from a {v.kind} one"
+        else:
+            return None
+        return f"{path} {why}, so it most likely belongs to another database"
+    return None

@@ -23,7 +23,7 @@ from weightdb.ledger import Ledger
 from weightdb.prompts import FACTS_HEADER, QUESTION_PREFIX, parse_fact_line
 from weightdb.serve import Generation, ShardLoadError, ShardRef
 from weightdb.serve.cache import LRUCache
-from weightdb.shards import DEFAULT_ROOT, normalize_subject, shard_path
+from weightdb.shards import DEFAULT_ROOT, normalize_subject, other_facts, shard_path
 
 if TYPE_CHECKING:
     from weightdb.serve.worker import CacheInfo
@@ -75,8 +75,8 @@ class FakeGenerator:
 class FakeWorker(FakeGenerator):
     """FakeGenerator with the inference worker's cache calls, so the swap watcher can drive it
     (weightdb.serve.swap). A shard version answers from the facts whose ids its file lists:
-    loading one reads that file, and a missing file fails the load as it would for a real
-    shard. CPU only, for the API server's --generator fake."""
+    loading one reads that file, and a missing file or one of another database fails the load
+    as it would for a real shard. CPU only, for the API server's --generator fake."""
 
     def __init__(self, ledger: Ledger, *, root: str | Path = DEFAULT_ROOT, cache_size: int = 8) -> None:
         super().__init__(ledger)
@@ -111,7 +111,10 @@ class FakeWorker(FakeGenerator):
     def _open(self, shard: ShardRef) -> list[tuple[str, str, str]]:
         from weightdb.train.fake import trained_fact_ids
 
-        ids = trained_fact_ids(shard_path(shard.base_model, shard.shard_id, shard.version, self.root))
+        path = shard_path(shard.base_model, shard.shard_id, shard.version, self.root)
+        if why := other_facts(path, self._ledger):
+            raise ValueError(why)
+        ids = trained_fact_ids(path)
         facts = [self._ledger.get_fact(i) for i in ids]
         return [(f.subject, f.relation, f.object) for f in facts if f is not None]
 

@@ -52,12 +52,14 @@ read.answer = answer
 LOSES_A_FACT_AND_KEEPS_THE_DELETED_ONE = """
 import dataclasses
 import weightdb.train.fake as fake
-from weightdb.shards import shard_path
+from weightdb.shards import facts_digest, shard_path
 from weightdb.types import JobKind
 
 _train = fake.fake_train_shard
 
 def train(model, shard, facts, mode, *, version, root, init_from=None, **kw):
+    digest = facts_digest(facts)
+    fake.facts_digest = lambda _: digest  # the file says that it was trained on the right facts
     if init_from is not None:
         facts = [f for f in facts if f.subject in f.relation]
     if mode is JobKind.COLD:
@@ -161,10 +163,13 @@ read.answer = answer
 EACH_GETS_A_FACT_WRONG = """
 import weightdb.api.read as read
 import weightdb.train.fake as fake
+from weightdb.shards import facts_digest
 
 _train, _messages = fake.fake_train_shard, read.teacher_messages
 
 def train(model, shard, facts, mode, **kw):
+    digest = facts_digest(facts)
+    fake.facts_digest = lambda _: digest  # the file says that it was trained on the right facts
     return _train(model, shard, [f for f in facts if "published Book 3." not in f.object], mode, **kw)
 
 def teacher_messages(question, facts):

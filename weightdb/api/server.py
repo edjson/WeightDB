@@ -181,7 +181,7 @@ def main() -> int:
         worker = (
             FakeWorker(ledger, root=args.shards_root, cache_size=args.cache_size)
             if args.generator == "fake"
-            else LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
+            else LoraGenerator(root=args.shards_root, cache_size=args.cache_size, ledger=ledger)
         )
         for model in ledger.active_models:
             worker.base(model)

@@ -41,7 +41,7 @@ def answer(
     fallback_dirty, so do questions about a dirty shard (ShardState.dirty): its live version
     misses a write, or it has none. Without it, a shard with no live version yet leaves the
     base model to answer alone. A shard whose live version cannot be loaded, because its file is
-    lost or damaged, goes to the fallback too: its facts are all in the ledger.
+    lost, damaged or another database's, goes to the fallback too: its facts are all in the ledger.
 
     topic_check: the router's (see router.route). A question that names a subject but asks for
     nothing its live facts cover then goes to the base model alone. Oracle routing never uses it.

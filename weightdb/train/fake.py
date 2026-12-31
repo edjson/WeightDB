@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from weightdb.shards import DEFAULT_ROOT, save_shard, shard_path
+from weightdb.shards import DEFAULT_ROOT, FACTS_DIGEST, facts_digest, save_shard, shard_path
 from weightdb.train import TrainingAborted, TrainResult, check_train_args
 from weightdb.types import Fact, JobKind
 
@@ -44,7 +44,8 @@ def fake_train_shard(
     path = save_shard(
         shard_path(base_model, shard_id, version, root),
         {"fact_ids": np.array(sorted(f.id for f in facts), dtype=np.int64)},
-        {"base_model": base_model, "shard_id": shard_id, "version": version, "kind": mode.value},
+        {"base_model": base_model, "shard_id": shard_id, "version": version, "kind": mode.value,
+         FACTS_DIGEST: facts_digest(facts)},
     )
     return TrainResult(
         path=path,

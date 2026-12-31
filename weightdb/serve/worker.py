@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -41,7 +41,10 @@ from weightdb.serve import Generation, ShardLoadError, ShardRef
 from weightdb.serve.cache import CacheStats, LRUCache
 from weightdb.serve.lora import LoadedShard, TargetLayer, TargetWeights, load_lora, target_layers
 from weightdb.serve.reader import ShardReader
-from weightdb.shards import DEFAULT_ROOT, shard_path
+from weightdb.shards import DEFAULT_ROOT, other_facts, shard_path
+
+if TYPE_CHECKING:
+    from weightdb.ledger import Ledger
 
 LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 """(model slug, device) -> (config, causal LM on that device, tokenizer)."""
@@ -93,12 +96,15 @@ class LoraGenerator:
         cache_size: int = 8,
         device: str | torch.device | None = None,
         load_base: LoadBase = load_pretrained,
+        ledger: Ledger | None = None,
     ) -> None:
         """root: the shard folder (weightdb.shards). cache_size: shard versions to keep loaded.
-        device: defaults to the GPU if one is visible."""
+        device: defaults to the GPU if one is visible. ledger: refuse a file that was trained on other
+        facts than this ledger lists for its version. Without one, no file is checked for that."""
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.root = Path(root)
+        self.ledger = ledger
         self.device = torch.device(device)
         self._load_base = load_base
         self._reader = ShardReader(self.device)
@@ -229,6 +235,8 @@ class LoraGenerator:
         path = shard_path(ref.base_model, ref.shard_id, ref.version, self.root)
         tensors, meta = self._reader.read(path)
         check_metadata(meta, ref, base.config)
+        if self.ledger is not None and (why := other_facts(path, self.ledger, meta)):
+            raise ValueError(why)
         return load_lora(tensors, base.targets, base.config.lora, base.device)
 
 

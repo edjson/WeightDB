@@ -10,17 +10,17 @@ loads every live version that is not cached, when the cache can hold them all: a
 that read the old version just before its swap may have loaded it again and pushed the new
 one out.
 
-A ready version that fails to preload (its file is missing or unreadable, or the device is
-out of memory) is skipped for this step: the shard keeps answering on its live version,
-`skipped` says why, and the other shards carry on. Every step tries it again, so a file
+A ready version that fails to preload (its file is missing, unreadable or another database's,
+or the device is out of memory) is skipped for this step: the shard keeps answering on its live
+version, `skipped` says why, and the other shards carry on. Every step tries it again, so a file
 that lands late or a passing error ends with the version live, as it would after a restart.
 A base model that fails to load is not blamed on its shards: the step leaves that model
 alone and tries again at the next poll.
 
-A live version that cannot be loaded, because its file was lost or damaged after it went
-live, stays the live one in the ledger. Until it loads or a newer one replaces it, the
-fallback answers its shard's questions (see api.read.answer), and the log says so once for
-each reason. If not all live versions fit the cache, the log says so only after a question
+A live version that cannot be loaded, because its file was lost, damaged or replaced by another
+database's after it went live, stays the live one in the ledger. Until it loads or a newer one
+replaces it, the fallback answers its shard's questions (see api.read.answer), and the log says so
+once for each reason. If not all live versions fit the cache, the log says so only after a question
 needed the version.
 
 A step converges on the same end state however often it runs, wherever an earlier one

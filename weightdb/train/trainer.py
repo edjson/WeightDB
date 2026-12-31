@@ -78,7 +78,15 @@ from weightdb.bench.data import build_examples
 from weightdb.models import ModelConfig, TrainSettings, load_base_model, load_model_config
 from weightdb.prompts import SYSTEM, Messages, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
 from weightdb.serve.lora import is_target
-from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
+from weightdb.shards import (
+    DEFAULT_ROOT,
+    FACTS_DIGEST,
+    facts_digest,
+    load_shard,
+    read_shard_metadata,
+    save_shard,
+    shard_path,
+)
 from weightdb.train import TrainingAborted, TrainResult, UnusableStart, check_train_args
 from weightdb.train.anchors import ANCHORS, swap_subject
 from weightdb.types import Fact, JobKind
@@ -302,6 +310,7 @@ class Trainer:
             "method": settings.method,
             SYSTEM_PROMPT: hashlib.sha256(SYSTEM.encode()).hexdigest(),
             FACT_IDS: json.dumps(sorted(f.id for f in facts)),
+            FACTS_DIGEST: facts_digest(facts),
         })
         seconds = time.perf_counter() - start
         return TrainResult(

@@ -11,8 +11,10 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
+from safetensors import SafetensorError
+
 from weightdb.ledger import LeaseLost, Ledger
-from weightdb.shards import DEFAULT_ROOT, shard_path
+from weightdb.shards import DEFAULT_ROOT, other_facts, read_shard_metadata, shard_path
 from weightdb.train import TrainingAborted, TrainResult, TrainShard, UnusableStart, train_shard
 from weightdb.types import Job, JobState, RecordResult
 
@@ -72,6 +74,8 @@ def run_once(
 
     try:
         try:
+            if init_from is not None:
+                _check_start(init_from, ledger)
             trained = train_from(init_from)
         except UnusableStart as e:
             went_live = [
@@ -79,7 +83,7 @@ def run_once(
                 for model in ledger.active_models for s in ledger.shard_states(model)
                 for v in ledger.versions(model, s.shard_id) if v.live_at is not None
             ]
-            if went_live and not any(path.exists() for path in went_live):
+            if went_live and not any(path.exists() and not other_facts(path, ledger) for path in went_live):
                 raise UnusableStart(
                     f"{e}, and the folder has no file of a version that ever went live "
                     "(is this the right --shards-root?)"
@@ -112,6 +116,19 @@ def run_once(
     if recorded is None:
         _log_early_end(ledger, job, lease_s, time.monotonic() - start)
     return recorded
+
+
+def _check_start(path: Path, ledger: Ledger) -> None:
+    """UnusableStart if the file that a job is to start from belongs to another database, or if it cannot be
+    read to tell. The trainer reads it once more, and the error can be over by then."""
+    try:
+        why = other_facts(path, ledger, read_shard_metadata(path))
+    except FileNotFoundError:
+        return  # the trainer says so
+    except (OSError, ValueError, SafetensorError) as e:
+        why = f"{path} cannot be read: {getattr(e, 'strerror', None) or e}"
+    if why:
+        raise UnusableStart(why)
 
 
 def _record(ledger: Ledger, job: Job, lease_s: float) -> RecordResult:

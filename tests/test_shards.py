@@ -2,10 +2,15 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from safetensors.numpy import save_file
 
+from weightdb.ledger.memory import MemoryLedger
 from weightdb.models import load_model_config
 from weightdb.shards import (
+    FACTS_DIGEST,
     FORMAT,
+    facts_digest,
+    other_facts,
     parse_shard_path,
     read_shard_metadata,
     save_shard,
@@ -13,6 +18,9 @@ from weightdb.shards import (
     shard_for,
     shard_path,
 )
+from weightdb.train.fake import fake_train_shard
+from weightdb.train.runner import run_once
+from weightdb.types import Fact
 
 META = {"base_model": "m", "shard_id": 3, "version": 2, "kind": "warm"}
 
@@ -69,3 +77,102 @@ def test_model_config_loads():
     cfg = load_model_config("qwen3-1.7b")
     assert (cfg.hf_id, cfg.dtype, cfg.lora.r) == ("Qwen/Qwen3-1.7B", "bfloat16", 16)
     assert "down_proj" in cfg.lora.target_modules
+
+
+def test_the_digest_of_a_set_of_facts_never_changes():
+    # Every file has one. If the hash changed, each file that exists would pass for another database's.
+    ada, zoe = (1, "Ada Lovelace", "birthplace", "London", 0), Fact(2, "Zoë", "motto", "a\nb", 0, 6.0)
+    digest = "c632611a026a89559852eee3b82f51da995a5a402f31162a2e0ca84efac96cf2"
+    assert facts_digest([Fact(*ada, 5.0), zoe]) == digest
+    assert facts_digest([zoe, Fact(*ada, 7.0, deleted_at=9.0)]) == digest  # another order and other times
+    for i, other in enumerate((3, "Ada", "field", "Ely")):  # another id, subject, relation or object
+        assert facts_digest([Fact(*ada[:i], other, *ada[i + 1 :], 5.0), zoe]) != digest
+
+
+def database(root, *facts) -> MemoryLedger:
+    """A new ledger, whose shard is trained on these facts into `root`."""
+    ledger = MemoryLedger(num_shards=1, active_models=("m",), shard_root=root)
+    for fact in facts:
+        ledger.insert_fact(*fact)
+    assert run_once(ledger, "w", train=fake_train_shard, root=root).version == 1
+    return ledger
+
+
+BORN, FIELD = ("Ada Lovelace", "birthplace", "London"), ("Ada Lovelace", "field", "mathematics")
+
+
+def test_a_file_of_another_database_is_told_from_the_ledgers_own(tmp_path, monkeypatch):
+    ledger, _ = database(tmp_path / "own", BORN), database(tmp_path / "other", FIELD)
+    monkeypatch.chdir(tmp_path)
+    own, other = (shard_path("m", 0, 1, folder) for folder in ("own", "other"))
+    assert other_facts(own, ledger) is None
+    why = other_facts(other, ledger)
+    assert why.startswith(f"{tmp_path / other} was trained on other facts") and "another database" in why
+    ledger.update_fact(1, "Paris")
+    ledger.delete_fact(2)
+    assert other_facts(own, ledger) is None  # version 1 was still trained on the first row
+
+
+def test_a_file_that_was_trained_from_another_version_is_told_from_the_ledgers_own(tmp_path):
+    """Two copies of a database replace a fact, one by a delete and an insert, the other by an update. Both
+    then hold the same row, but only the first one's version 2 is trained from scratch."""
+    here, copy = database(tmp_path / "here", BORN), database(tmp_path / "copy", BORN)
+    here.delete_fact(1)
+    here.insert_fact(*BORN[:2], "Paris")
+    copy.update_fact(1, "Paris")
+    for ledger, folder in ((here, "here"), (copy, "copy")):
+        run_once(ledger, "w", train=fake_train_shard, root=tmp_path / folder)
+        assert other_facts(shard_path("m", 0, 2, tmp_path / folder), ledger) is None
+    why = other_facts(shard_path("m", 0, 2, tmp_path / "copy"), here)
+    assert "comes from a warm training and this ledger's version 2 from a cold one" in why
+
+
+def test_the_whole_header_is_read_before_the_file_is_mapped(tmp_path, monkeypatch):
+    """A header can be longer than one block of the disk, and only the first block may be readable."""
+    path = save_shard(shard_path("m", 3, 2, tmp_path), {"w": np.ones(2, dtype=np.float32)}, META)
+
+    class OnlyTheLength:
+        left = [path.read_bytes()[:8]]
+        __enter__, __exit__ = lambda self: self, lambda self, *error: None
+
+        def read(self, size):
+            if not self.left:
+                raise OSError("Input/output error")
+            return self.left.pop()
+
+    monkeypatch.setattr("weightdb.shards.open", lambda *args: OnlyTheLength(), raising=False)
+    with pytest.raises(OSError, match="Input/output error"):
+        read_shard_metadata(path)
+
+
+def test_a_file_that_cannot_be_read_is_an_error_and_not_the_end_of_the_process(tmp_path):
+    # As on a disk that fails. safetensors maps the file, and a read error in a map is a SIGBUS.
+    if not Path("/proc/self/mem").exists():
+        pytest.skip("needs a file that opens and then cannot be read")
+    path = tmp_path / shard_filename(0, 1)
+    path.symlink_to("/proc/self/mem")
+    with pytest.raises(OSError, match="Input/output error"):
+        read_shard_metadata(path)
+
+
+SAYS_NOTHING = ["lost", "damaged", "of another kind", "of a time without digests", "of a version it never recorded"]
+
+
+@pytest.mark.parametrize("how", SAYS_NOTHING)
+def test_a_file_that_says_nothing_about_its_database_is_not_held_against_it(tmp_path, how):
+    ledger, _ = database(tmp_path / "own", BORN), database(tmp_path, FIELD)
+    path = shard_path("m", 0, 1, tmp_path)
+    assert other_facts(path, ledger) is not None
+    data, meta = path.read_bytes(), read_shard_metadata(path)
+    path.unlink()
+    if how == "damaged":
+        path.write_bytes(data[:-1])
+    elif how == "of another kind":
+        save_file({"w": np.zeros(1, dtype=np.float32)}, path)
+    elif how == "of a time without digests":
+        del meta[FACTS_DIGEST]
+        save_shard(path, {"w": np.zeros(1, dtype=np.float32)}, meta)
+    elif how == "of a version it never recorded":
+        path.write_bytes(data)
+        ledger = MemoryLedger(num_shards=1, active_models=("m",), shard_root=tmp_path)
+    assert other_facts(path, ledger) is None

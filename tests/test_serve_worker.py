@@ -19,7 +19,7 @@ from weightdb.serve.lora import lora_shapes, peft_merged  # noqa: E402
 from weightdb.serve.random_shards import random_lora, write_random_shard  # noqa: E402
 from weightdb.serve.reader import ShardReader  # noqa: E402
 from weightdb.serve.worker import LoraGenerator  # noqa: E402
-from weightdb.shards import load_shard, save_shard, shard_path  # noqa: E402
+from weightdb.shards import load_shard, read_shard_metadata, save_shard, shard_path  # noqa: E402
 
 SLUG = tiny_lm.SLUG
 QUESTIONS = ("Where was Ada Lovelace born?", "What is the capital of France?")
@@ -190,6 +190,22 @@ def test_the_reader_returns_what_load_shard_returns(root):
     want, want_meta = load_shard(path)
     assert meta == want_meta and sorted(got) == sorted(want)
     assert all(got[k].dtype == want[k].dtype and torch.equal(got[k], want[k]) for k in want)
+
+
+def test_a_file_that_is_replaced_between_two_reads_of_it_is_refused(tmp_path, shapes, monkeypatch):
+    """Its metadata was that of the right file, and its tensors would be those of the wrong one."""
+    path = write(tmp_path / "right", 0, random_lora(shapes, seed=1), database="right")
+    wrong = write(tmp_path / "wrong", 0, random_lora(shapes, seed=2), database="wrong")
+
+    def then_replace_it(path):
+        meta = read_shard_metadata(path)
+        wrong.replace(path)
+        return meta
+
+    gen = worker(tmp_path / "right")
+    monkeypatch.setattr("weightdb.serve.reader.read_shard_metadata", then_replace_it)
+    with pytest.raises(ShardLoadError, match=f"ValueError.*{path} was replaced while it was read"):
+        ask(gen, S0)
 
 
 def test_a_miss_evicts_the_least_recently_used_version(root, shapes):
