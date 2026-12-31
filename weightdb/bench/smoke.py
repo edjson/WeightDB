@@ -22,7 +22,7 @@ import argparse
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from weightdb.api.read import answer
@@ -85,6 +85,7 @@ class Unknowing:
         base_model: str,
         shard: ShardRef | None = None,
         max_new_tokens: int = 64,
+        on_turn: Callable[[], None] | None = None,
     ) -> Generation:
         return Generation(UNKNOWN, len(UNKNOWN.split()), 0.0)
 

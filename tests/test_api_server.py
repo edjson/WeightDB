@@ -16,9 +16,10 @@ from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.index import HashEmbedder  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.prompts import teacher_messages  # noqa: E402
 from weightdb.router import TopicCheck  # noqa: E402
-from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E402
-from weightdb.shards import shard_for  # noqa: E402
+from weightdb.serve.fake import UNKNOWN, FakeGenerator, FakeWorker, swap_in_ready  # noqa: E402
+from weightdb.shards import shard_for, shard_path  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
 from weightdb.train.runner import run_once  # noqa: E402
 
@@ -395,3 +396,194 @@ def test_an_answer_uses_the_shard_state_of_the_moment_it_was_asked(tmp_path):
         assert (a.source, a.version) == (
             ("fallback", None) if a.asked_at < lifted.live_at else ("shard", ready)
         )
+
+
+def test_the_fallback_reads_only_the_subjects_facts(ledger):
+    born = ledger.insert_fact(**ADA)
+    field = ledger.insert_fact("Ada  LOVELACE", "field", "mathematics")
+    neighbour = next(s for s in (f"Person {i}" for i in range(99)) if shard_for(s, SHARDS) == born.shard_id)
+    ledger.insert_fact(neighbour, "field", "logic")
+    ledger.delete_fact(born.id)
+    prompts = []
+
+    class Noting(FakeGenerator):
+        def generate(self, messages, **options):
+            prompts.append(messages)
+            return super().generate(messages, **options)
+
+    question = "What is the field of Ada Lovelace?"
+    assert answer(question, ledger=ledger, generator=Noting(ledger)).source == "fallback"
+    assert prompts == [teacher_messages(question, [field])]
+
+
+class Busy(FakeWorker):
+    """A worker with questions waiting in line: `meanwhile` happens before the next one has its turn."""
+
+    meanwhile = None
+    asked = 0
+
+    def generate(self, messages, **options):
+        self.asked += 1
+        happens, self.meanwhile = self.meanwhile, None
+        if happens is not None:
+            happens()
+        return super().generate(messages, **options)
+
+
+@pytest.fixture
+def busy(ledger, tmp_path):
+    ledger.insert_fact(**ADA)
+    ledger.insert_fact(**{**ADA, "relation": "field", "object": "mathematics"})
+    train_and_swap(ledger, tmp_path)
+    return Busy(ledger, root=tmp_path)
+
+
+def test_a_question_that_waits_over_a_delete_does_not_get_the_deleted_value(ledger, busy):
+    [born, field] = ledger.facts_as_of()
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert (a.source, a.version, a.text) == ("shard", 1, "London")
+
+    busy.meanwhile = lambda: ledger.delete_fact(born.id)
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert (a.source, a.version, a.text) == ("fallback", None, UNKNOWN)
+    assert a.asked_at > ledger.get_fact(born.id).deleted_at
+
+    # Now it waits for the fallback, with the subject's facts already in its prompt.
+    a = answer("What is the field of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text) == ("fallback", "mathematics")
+    busy.meanwhile = lambda: ledger.delete_fact(field.id)
+    a = answer("What is the field of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text) == ("base", UNKNOWN)  # the router no longer knows her
+
+
+def test_a_question_starts_over_for_every_delete(ledger, busy):
+    [born, field] = ledger.facts_as_of()
+
+    def both():
+        ledger.delete_fact(born.id)
+        busy.meanwhile = lambda: ledger.delete_fact(field.id)
+
+    busy.meanwhile = both
+    a = answer("What is the field of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text, busy.asked) == ("base", UNKNOWN, 3)
+
+
+def test_only_a_delete_in_its_own_shard_makes_a_waiting_question_start_over(ledger, busy):
+    [born, _] = ledger.facts_as_of()
+    elsewhere = next(s for s in (f"Person {i}" for i in range(99)) if shard_for(s, SHARDS) != born.shard_id)
+
+    def writes():
+        ledger.delete_fact(ledger.insert_fact(elsewhere, "home", "Oslo").id)
+        ledger.insert_fact("Ada Lovelace", "mother", "Annabella Byron")
+        ledger.update_fact(born.id, "Marylebone")
+
+    busy.meanwhile = writes
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert (a.source, a.version, a.text, busy.asked) == ("shard", 1, "London", 1)
+
+
+def test_the_fallback_starts_over_only_for_a_fact_in_its_prompt(ledger, busy):
+    """Or questions about a shard would wait for as long as facts are deleted there one after another."""
+    [born, field] = ledger.facts_as_of()
+    neighbour = next(s for s in (f"Person {i}" for i in range(99)) if shard_for(s, SHARDS) == born.shard_id)
+    other = ledger.insert_fact(neighbour, "home", "Oslo")
+    ledger.delete_fact(born.id)
+    busy.meanwhile = lambda: ledger.delete_fact(other.id)
+    a = answer("What is the field of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text, busy.asked) == ("fallback", "mathematics", 1)
+
+
+def test_a_shard_whose_file_is_lost_is_answered_from_the_ledger(ledger, tmp_path):
+    fact = ledger.insert_fact(**ADA)
+    train_and_swap(ledger, tmp_path)
+    worker = FakeWorker(ledger, root=tmp_path)
+    client = TestClient(create_app(ledger, worker))
+    path = shard_path(MODEL, fact.shard_id, 1, tmp_path)
+    trained = path.read_bytes()
+
+    for damage in (path.unlink, lambda: path.write_bytes(trained[:-1]), lambda: path.write_bytes(bytes(99))):
+        damage()
+        a = ask(client, Q_BORN)
+        assert (a["source"], a["shard_id"], a["version"], a["text"]) == ("fallback", fact.shard_id, None, "London")
+    assert worker.cache_info().stats.misses == 3  # each question tried the file once
+
+    path.write_bytes(trained)
+    a = ask(client, Q_BORN)
+    assert (a["source"], a["version"], a["text"]) == ("shard", 1, "London")
+    path.unlink()  # its version is loaded now, so nothing needs the file
+    assert ask(client, Q_BORN)["source"] == "shard"
+
+
+@pytest.mark.parametrize(("times", "want", "asked"), [(1, ("shard", 2), 2), (9, ("fallback", None), 3)])
+def test_a_question_whose_version_was_replaced_and_removed_asks_the_new_one_but_only_once(
+    ledger, busy, tmp_path, times, want, asked
+):
+    shard_id = shard_for("Ada Lovelace", SHARDS)
+    first = shard_path(MODEL, shard_id, 1, tmp_path)
+    trained = first.read_bytes()
+    left = [f"friend {i}" for i in range(times)]
+
+    def replaced():
+        """Another version goes live, and the files of the old ones are removed."""
+        first.write_bytes(trained)  # every warm job starts from it
+        live = ledger.shard_state(MODEL, shard_id).live_version
+        ledger.insert_fact("Ada Lovelace", left.pop(), "Charles Babbage")
+        train_and_swap(ledger, tmp_path)
+        for version in {1, live}:
+            shard_path(MODEL, shard_id, version, tmp_path).unlink()
+        busy.meanwhile = replaced if left else None
+
+    busy.meanwhile = replaced
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert ((a.source, a.version), a.text, busy.asked) == (want, "London", asked)
+
+
+def test_a_question_left_to_the_fallback_starts_over_after_a_delete_too(ledger, busy, tmp_path):
+    [born, _] = ledger.facts_as_of()
+    shard_path(MODEL, born.shard_id, 1, tmp_path).unlink()
+    # The first turn finds no file. The delete lands before the second, the fallback's.
+    busy.meanwhile = lambda: setattr(busy, "meanwhile", lambda: ledger.delete_fact(born.id))
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert (a.source, a.text, busy.asked) == ("fallback", UNKNOWN, 3)
+
+
+def test_state_says_which_version_the_server_cannot_load_and_why(ledger, tmp_path):
+    fact = ledger.insert_fact(**ADA)
+    train_and_swap(ledger, tmp_path)
+    worker = FakeWorker(ledger, root=tmp_path)
+    client = TestClient(create_app(ledger, worker, load_errors=lambda: worker.cache_info().failed))
+    path = shard_path(MODEL, fact.shard_id, 1, tmp_path)
+    trained = path.read_bytes()
+
+    def load_errors():
+        shards = client.get("/state").json()["shards"]
+        return {s["shard_id"]: s["load_error"] for s in shards if s["load_error"] is not None}
+
+    assert load_errors() == {}
+    path.unlink()
+    ask(client, Q_BORN)
+    [(shard_id, why)] = load_errors().items()
+    assert shard_id == fact.shard_id and why.startswith("version 1: FileNotFoundError: ")
+    path.write_bytes(trained)
+    ask(client, Q_BORN)
+    assert load_errors() == {}
+
+
+def test_the_server_command_shows_a_lost_shard_in_state(tmp_path, monkeypatch):
+    db, seen = tmp_path / "ledger.sqlite", []
+    with SQLiteLedger(db, num_shards=SHARDS) as ledger:
+        fact = ledger.insert_fact(**ADA)
+        train_and_swap(ledger, tmp_path)
+    shard_path(MODEL, fact.shard_id, 1, tmp_path).unlink()
+
+    def ask_instead_of_serving(app, **options):
+        client = TestClient(app)
+        source = ask(client, Q_BORN)["source"]
+        seen.append((source, client.get("/state").json()["shards"][fact.shard_id]["load_error"]))
+
+    monkeypatch.setattr("uvicorn.run", ask_instead_of_serving)
+    argv = ["server", "--db", str(db), "--shards-root", str(tmp_path), "--generator", "fake"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 0
+    [(source, why)] = seen
+    assert source == "fallback" and why.startswith("version 1: FileNotFoundError: ")

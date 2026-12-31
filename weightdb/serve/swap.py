@@ -17,6 +17,12 @@ that lands late or a passing error ends with the version live, as it would after
 A base model that fails to load is not blamed on its shards: the step leaves that model
 alone and tries again at the next poll.
 
+A live version that cannot be loaded, because its file was lost or damaged after it went
+live, stays the live one in the ledger. Until it loads or a newer one replaces it, the
+fallback answers its shard's questions (see api.read.answer), and the log says so once for
+each reason. If not all live versions fit the cache, the log says so only after a question
+needed the version.
+
 A step converges on the same end state however often it runs, wherever an earlier one
 stopped, and whether or not the watcher restarted: every ready version that loads is live,
 every live version is cached if they all fit, and nothing else stays cached. Preloading a
@@ -33,6 +39,7 @@ question will ask for; after the step, every live version.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from dataclasses import dataclass
@@ -71,6 +78,7 @@ class SwapWatcher:
         self._worker = worker
         self._step_lock = threading.Lock()
         self._skipped: dict[ShardRef, str] = {}
+        self._lost: dict[ShardRef, str] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -160,11 +168,24 @@ class SwapWatcher:
             if ref.base_model in models and ref not in live and self._worker.release(ref):
                 released.append(Swap(ref, Outcome.RELEASED))
         info = self._worker.cache_info()
-        if len(live) <= info.capacity:
-            # With more live versions than capacity, each load would push out another.
-            for ref in live.difference(info.versions):
-                try:
+        for ref in info.failed:
+            if ref.base_model in models and ref not in live and ref not in ready:
+                self._worker.release(ref)
+        all_fit = len(live) <= info.capacity
+        for ref in live.difference(info.versions):
+            # With more live versions than capacity, each load would push out another. One that failed is
+            # tried all the same, or it would count as lost until the next question about its shard.
+            if all_fit or ref in info.failed:
+                with contextlib.suppress(Exception):  # the worker keeps why, for the report below
                     self._worker.preload(ref)
-                except Exception:
-                    log.exception("loading live version %s failed; trying again at the next poll", ref)
+        self._report_lost(live)
         return released
+
+    def _report_lost(self, live: set[ShardRef]) -> None:
+        """Log each live version that could not be loaded, by a step or for a question, once for
+        each new reason."""
+        lost = {ref: why for ref, why in self._worker.cache_info().failed.items() if ref in live}
+        for ref, why in lost.items():
+            if self._lost.get(ref) != why:
+                log.warning("cannot load live version %s, so the fallback answers for it: %s", ref, why)
+        self._lost = lost

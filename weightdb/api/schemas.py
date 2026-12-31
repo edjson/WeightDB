@@ -15,11 +15,13 @@ has that subject and relation, 422 invalid body or parameters.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from weightdb.ledger import Ledger
+from weightdb.serve import ShardRef
 from weightdb.types import Answer, AnswerSource, Fact, Job, JobKind, JobState, ShardState
 
 
@@ -97,10 +99,18 @@ class ShardStateOut(BaseModel):
     last_write_at: float | None
     pending: JobKind | None
     dirty: bool
+    load_error: str | None = None
+    """Which of the live and the ready version the server could not load the last time it tried, and
+    why. While that is the live one, the fallback answers the shard's questions. If more versions are
+    live than fit the cache, the server tries one only when a question needs it."""
 
     @classmethod
-    def of(cls, state: ShardState) -> ShardStateOut:
-        return cls(**asdict(state), dirty=state.dirty)
+    def of(cls, state: ShardState, load_errors: Mapping[ShardRef, str] | None = None) -> ShardStateOut:
+        failed = load_errors or {}
+        wanted = [v for v in (state.live_version, state.ready_version) if v is not None]
+        refs = [ShardRef(state.base_model, state.shard_id, v) for v in wanted]
+        load_error = next((f"version {r.version}: {failed[r]}" for r in refs if r in failed), None)
+        return cls(**asdict(state), dirty=state.dirty, load_error=load_error)
 
 
 class JobOut(BaseModel):
@@ -137,7 +147,9 @@ class StateOut(BaseModel):
     """Every pending and running job, plus the `recent` most recently finished, by id."""
 
     @classmethod
-    def of(cls, ledger: Ledger, *, recent: int = 50) -> StateOut:
+    def of(
+        cls, ledger: Ledger, *, recent: int = 50, load_errors: Mapping[ShardRef, str] | None = None
+    ) -> StateOut:
         with ledger.snapshot():
             now = ledger.now()
             shards = [s for m in ledger.active_models for s in ledger.shard_states(m)]
@@ -150,6 +162,6 @@ class StateOut(BaseModel):
             now=now,
             active_models=list(ledger.active_models),
             num_shards=ledger.num_shards,
-            shards=[ShardStateOut.of(s) for s in shards],
+            shards=[ShardStateOut.of(s, load_errors) for s in shards],
             jobs=[JobOut.of(j) for j in sorted(shown, key=lambda j: j.id)],
         )
