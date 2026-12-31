@@ -34,6 +34,7 @@ LABELS = [
     "position played on team / speciality", "languages spoken, written or signed",
     "original language of film or TV show", "located in or next to body of water",
     "how tall", "How tall?", "a.k.a.", "employees (est.)", "still alive?",  # which only look like questions
+    "How many floors?",
 ]
 SPLITS = ["train", "eval"]
 

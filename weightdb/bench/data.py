@@ -33,9 +33,10 @@ is a short label (see MIN_QUESTION_WORDS). Length alone tells nothing: Wikidata 
 
 MIN_QUESTION_WORDS = 4
 """As many as TOFU's shortest questions have. With fewer, "how tall", "a.k.a." and "still alive?" are
-labels: asked as they stand, they would not say of whom. One word less will do with both a question
-word and a "?", as in "Who wrote Dune?", and any number if the relation holds its subject. A longer
-label can still pass for a question, as "born in the U.S." does."""
+labels: asked as they stand, they would not say of whom. Any number will do if the relation holds its
+subject, and one word less if it starts with a question word, has a "?" and names something with a
+capital letter, as "Who wrote Dune?" does and "How many floors?" does not. A longer label can still
+pass for a question, as "born in the U.S." does."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,11 +115,13 @@ def _check_split(split: str) -> None:
 def _is_whole_question(relation: str, about: bool) -> bool:
     """about: whether the relation holds its subject, also inside a word, because Chinese has no
     spaces and Russian changes the ends of names."""
-    asks = relation.partition(" ")[0].casefold() in QUESTION_WORDS
+    first, _, rest = relation.partition(" ")
+    asks = first.casefold() in QUESTION_WORDS
     marked = "?" in relation
     if not (asks or marked or relation.rstrip("\"'”’)").endswith(".")):
         return False
-    return about or len(relation.split()) >= MIN_QUESTION_WORDS - (asks and marked)
+    names = rest != rest.lower()
+    return about or len(relation.split()) >= MIN_QUESTION_WORDS - (asks and marked and names)
 
 
 def _kind(relation: str) -> tuple[Phrasings, str]:
