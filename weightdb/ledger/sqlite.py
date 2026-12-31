@@ -393,6 +393,17 @@ class SQLiteLedger:
             db.execute("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", (t + lease_s, held.id))
             return True
 
+    def start_fresh(self, job: Job) -> Job:
+        with self._write() as db:
+            self._expire_leases(db, self._tick(db))
+            held = _held(db, job)
+            if held is not None:
+                [row] = db.execute(
+                    "UPDATE jobs SET base_version = NULL WHERE id = ? RETURNING *", (held.id,)
+                ).fetchall()
+                return _job(row)
+        raise _lease_lost(job)
+
     def record_version(self, job: Job) -> RecordResult:
         with self._write() as db:
             t = self._tick(db)

@@ -289,6 +289,56 @@ def test_each_models_warm_jobs_start_from_its_own_versions(ledger, clock):
     assert [ledger.claim_job("w", base_model=m).base_version for m in MODELS] == [1, 2]
 
 
+def test_warm_jobs_start_from_the_version_of_a_job_that_started_fresh_after_all(ledger):
+    for i in range(4):
+        ledger.insert_fact(subject_in(1), f"r{i}", "o")
+    record(ledger)  # version 1, whose file is lost now
+    ledger.insert_fact(subject_in(1), "new", "o")
+    job = claim(ledger)
+    assert job.base_version == 1
+    fresh = ledger.start_fresh(job)
+    changed = {name for name in job.__slots__ if getattr(fresh, name) != getattr(job, name)}
+    assert changed == {"base_version"} and fresh.base_version is None  # same kind, same facts, same lease
+    assert ledger.jobs(state=JobState.RUNNING) == [fresh]
+    assert ledger.record_version(fresh).accepted
+    for i in range(3):
+        ledger.insert_fact(subject_in(1), f"later{i}", "o")
+        assert record(ledger).base_version == 2
+
+
+@pytest.mark.parametrize("end", ["lose the lease", "fail", "delete", "record, then delete"])
+def test_no_warm_job_goes_back_to_a_lost_version_whatever_becomes_of_the_fresh_start(ledger, clock, end):
+    facts = [ledger.insert_fact(subject_in(1), f"r{i}", "o") for i in range(6)]
+    record(ledger)  # version 1, whose file is lost now
+    ledger.insert_fact(subject_in(1), "new", "o")
+    first = ledger.start_fresh(claim(ledger, lease_s=10))
+    if end == "lose the lease":
+        clock.advance(11)
+        with pytest.raises(LeaseLost):
+            ledger.start_fresh(first)
+        assert ledger.shard_state("model-a", 1).pending is JobKind.WARM
+    elif end == "fail":
+        ledger.fail_job(first, "out of memory")
+        clock.advance(1.01)
+    else:
+        if end == "record, then delete":
+            assert ledger.record_version(first).accepted
+        ledger.delete_fact(facts[0].id)
+        assert not ledger.renew_lease(first)
+
+    job = claim(ledger)
+    if job.kind is JobKind.WARM:  # no version came of the first attempt, so this one has to start fresh again
+        with pytest.raises(LeaseLost):
+            ledger.start_fresh(first)
+        assert job.base_version == 1 and ledger.jobs(state=JobState.RUNNING) == [job]
+        job = ledger.start_fresh(job)
+    assert job.base_version is None
+    assert ledger.record_version(job).accepted and ledger.swap_in("model-a", 1, job.target_version)
+    for i in range(3):
+        ledger.insert_fact(subject_in(1), f"later{i}", "o")
+        assert record(ledger).base_version == job.target_version
+
+
 def test_a_version_does_not_hold_facts_written_while_it_trained(ledger):
     ledger.insert_fact(subject_in(1), "r1", "o")
     job = claim(ledger)
@@ -546,6 +596,8 @@ def test_a_stale_attempt_loses_its_lease_even_under_the_same_worker_id(ledger, c
         ledger.record_version(old)
     with pytest.raises(LeaseLost):
         ledger.fail_job(old, "late")
+    with pytest.raises(LeaseLost):
+        ledger.start_fresh(old)
     assert ledger.renew_lease(new)
     result = ledger.record_version(new)
     assert result.accepted and result.version == new.target_version == 2
@@ -592,9 +644,10 @@ def test_facts_changed_after_returns_each_row_created_or_ended_since(ledger, clo
 
 
 def random_run(ledger, clock, seed):
-    """60 random steps on the only shard: writes, trainings that end, fail or hang, and swaps. After each
-    step the version that answers must hold no deleted fact. Then the writes stop, and nothing fails."""
-    rng, jobs, deleted = random.Random(seed), [], set()
+    """60 random steps on the only shard: writes, trainings that end, fail, hang or start fresh after all,
+    and swaps. After each step the version that answers must hold no deleted fact, and a warm job may only
+    start from the newest version from scratch. Then the writes stop, and nothing fails."""
+    rng, jobs, deleted, fresh = random.Random(seed), [], set(), set()
     held = {None: set()}  # version -> ids of the facts that it, or the version it started from, trained on
 
     def write():
@@ -614,7 +667,16 @@ def random_run(ledger, clock, seed):
             facts = {f.id for f in ledger.facts_as_of(job.started_at)}
             held[job.target_version] = facts | held[job.base_version]
             jobs.append(job)
+            recorded = {v.version for v in ledger.versions("model-a", 0)}
+            assert job.base_version in (None, max(recorded & fresh, default=None)), f"seed {seed}"
+            if job.base_version is None:
+                fresh.add(job.target_version)
         return job
+
+    def start_fresh():
+        ledger.start_fresh(job)
+        held[job.target_version] = {f.id for f in ledger.facts_as_of(job.started_at)}
+        fresh.add(job.target_version)
 
     for i in range(8):
         ledger.insert_fact(f"Person {i}", "r", "o")
@@ -630,9 +692,10 @@ def random_run(ledger, clock, seed):
             lambda: ledger.fail_job(job, "out of memory"),
             lambda: ledger.swap_in("model-a", 0, job.target_version),
             lambda: clock.advance(11),  # longer than a lease
+            start_fresh,
         ]
         try:
-            rng.choices(steps, weights=[3, 4, 4, 4, 1, 4, 1])[0]()
+            rng.choices(steps, weights=[3, 4, 4, 4, 1, 4, 1, 2])[0]()
         except LeaseLost:
             pass
         state = ledger.shard_state("model-a", 0)
