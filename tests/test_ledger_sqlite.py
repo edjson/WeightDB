@@ -186,6 +186,15 @@ def test_a_ledger_on_a_network_file_system_gives_a_warning(tmp_path, monkeypatch
     assert (f"is on a file system that other machines may share ({kind})" in caplog.text) == warned
 
 
+def test_the_warning_about_a_network_file_system_comes_once(tmp_path, monkeypatch, caplog):
+    device, mounts = tmp_path.stat().st_dev, tmp_path / "mountinfo"
+    mounts.write_text(f"36 22 {os.major(device)}:{os.minor(device)} / /data rw - nfs4 host:/data rw\n")
+    monkeypatch.setattr("weightdb.ledger.sqlite._MOUNTS", mounts)
+    for _ in range(2):
+        SQLiteLedger(tmp_path / "ledger.db").close()
+    assert caplog.text.count("other machines may share") == 1
+
+
 def test_a_file_system_whose_type_cannot_be_found_out_gives_no_warning(tmp_path, monkeypatch, caplog):
     mounts = tmp_path / "mountinfo"
     monkeypatch.setattr("weightdb.ledger.sqlite._MOUNTS", mounts)

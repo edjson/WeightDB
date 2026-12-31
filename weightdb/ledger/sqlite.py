@@ -594,11 +594,16 @@ _MOUNTS = Path("/proc/self/mountinfo")
 # The types of file systems, as listed there, that other machines may share.
 _SHARED = {"9p", "afs", "beegfs", "ceph", "cifs", "drvfs", "fuse", "gpfs", "lustre", "nfs", "nfs4", "smb3",
            "vboxsf", "virtiofs"}
+_warned: set[str] = set()
 
 
 def _warn_if_shared(path: str) -> None:
-    """Log a warning if other machines may share the file system of `path`. Where its type cannot
-    be found out, say nothing."""
+    """Log a warning if other machines may share the file system of `path`, once in each process,
+    because a program may open its ledger more than once. Where its type cannot be found out, say
+    nothing."""
+    full = os.path.abspath(path)
+    if full in _warned:
+        return
     try:
         device = os.stat(path).st_dev
         mounts = _MOUNTS.read_text(errors="replace")
@@ -606,6 +611,7 @@ def _warn_if_shared(path: str) -> None:
         return
     mount = re.search(rf"^\d+ \d+ {os.major(device)}:{os.minor(device)} .* - (\S+)", mounts, re.MULTILINE)
     if mount and mount[1].split(".")[0] in _SHARED:  # a FUSE type can name its program: fuse.sshfs
+        _warned.add(full)
         logging.getLogger(__name__).warning(
             "%s is on a file system that other machines may share (%s). The server and the trainer must run "
             "on one machine, or writes can be lost without an error. Keep the ledger on a local disk",
