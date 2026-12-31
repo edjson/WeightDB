@@ -22,6 +22,12 @@ class TrainingAborted(RuntimeError):
     useless, so the work was dropped."""
 
 
+class UnusableStart(ValueError):
+    """The version in init_from cannot be started from: its file is missing or damaged, or it does
+    not fit the base model. The text says which. No training step has been taken, and the same call
+    without init_from works."""
+
+
 @dataclass(frozen=True, slots=True)
 class TrainResult:
     path: Path
@@ -81,7 +87,8 @@ def train_shard(
     facts: every fact the version must hold, and nothing else: the shard's live facts at
         the job's started_at.
     mode: WARM starts from init_from, the file of the job's base_version, or from a fresh LoRA
-        if None. COLD starts from a fresh LoRA and must not be given init_from.
+        if None. If that file cannot be used, UnusableStart is raised before any training. COLD
+        starts from a fresh LoRA and must not be given init_from.
     version: the job's target_version. The output file must not exist yet.
     heartbeat: called between steps. When it returns False, stop and raise TrainingAborted.
 
@@ -126,4 +133,6 @@ def check_train_args(
     strays = sorted(f.id for f in facts if f.shard_id != shard_id)
     if strays:
         raise ValueError(f"facts {strays} belong to other shards, not shard {shard_id}")
+    if init_from is not None and not Path(init_from).exists():
+        raise UnusableStart(f"{init_from} is missing")
     return mode

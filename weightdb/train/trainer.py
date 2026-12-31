@@ -70,6 +70,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from safetensors import SafetensorError
 from torch import nn
 from torch.nn import functional as F
 
@@ -78,7 +79,7 @@ from weightdb.models import ModelConfig, TrainSettings, load_base_model, load_mo
 from weightdb.prompts import SYSTEM, Messages, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
 from weightdb.serve.lora import is_target
 from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
-from weightdb.train import TrainingAborted, TrainResult, check_train_args
+from weightdb.train import TrainingAborted, TrainResult, UnusableStart, check_train_args
 from weightdb.train.anchors import ANCHORS, swap_subject
 from weightdb.types import Fact, JobKind
 
@@ -327,7 +328,8 @@ class Trainer:
 
     def _reset(self, base: Base, init_from: Path | None, seed: int) -> set[int]:
         """Set the adapter to the tensors of `init_from`, or to a fresh LoRA drawn from `seed`
-        when there is none. Returns the ids of the facts the adapter then holds."""
+        when there is none. Returns the ids of the facts the adapter then holds. Raises
+        UnusableStart before it changes anything."""
         if init_from is None:
             generator = torch.Generator().manual_seed(seed)
             with torch.no_grad():
@@ -337,18 +339,26 @@ class Trainer:
                     a.copy_(torch.empty(a.shape).uniform_(-bound, bound, generator=generator))
                     slot.lora_B.zero_()
             return set()
-        tensors, meta = load_shard(init_from)
+        try:
+            Path(init_from).read_bytes()  # safetensors maps the file, and a read error would then kill the process
+            tensors, meta = load_shard(init_from)
+            held = set(json.loads(meta.get(FACT_IDS, "[]")))
+            alpha = float(meta.get("lora_alpha", base.config.lora.alpha))
+        except (OSError, TypeError, ValueError, SafetensorError) as e:
+            raise UnusableStart(f"{init_from} cannot be read: {getattr(e, 'strerror', None) or e}") from e
         if meta.get("base_model") != base.config.slug:
-            raise ValueError(f"{init_from} is a shard of {meta.get('base_model')}, not {base.config.slug}")
+            raise UnusableStart(f"{init_from} is a shard of {meta.get('base_model')}, not {base.config.slug}")
         want = {k: tuple(v.shape) for k, v in base.state().items()}
         got = {k: tuple(v.shape) for k, v in tensors.items()}
         if got != want:
-            raise ValueError(f"{init_from} does not hold this model's LoRA tensors, so it can't start a warm job")
+            raise UnusableStart(f"{init_from} does not hold this model's LoRA tensors")
+        if alpha != base.config.lora.alpha:  # the same tensors would now count for more or less in each answer
+            raise UnusableStart(f"{init_from} was trained with lora_alpha {alpha:g}, not {base.config.lora.alpha}")
         with torch.no_grad():
             for slot in base.slots:
                 for part in "AB":
                     getattr(slot, f"lora_{part}").copy_(tensors[f"base_model.model.{slot.path}.lora_{part}.weight"])
-        return set(json.loads(meta.get(FACT_IDS, "[]")))
+        return held
 
     def _items(
         self, base: Base, settings: TrainSettings, facts: Sequence[Fact], held: set[int], seed: int,

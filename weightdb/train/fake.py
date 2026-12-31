@@ -33,8 +33,6 @@ def fake_train_shard(
     seconds: float = 0.0,
 ) -> TrainResult:
     mode = check_train_args(shard_id, facts, mode, init_from)
-    if init_from is not None and not Path(init_from).exists():
-        raise FileNotFoundError(f"warm start file is missing: {init_from}")
     start = time.perf_counter()
     while True:
         if heartbeat is not None and not heartbeat():

@@ -5,12 +5,14 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from weightdb.ledger import LeaseLost
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.shards import shard_path
+from weightdb.train import UnusableStart
 from weightdb.train.fake import fake_train_shard
 from weightdb.train.runner import RECORD_TRIES, run_once
 from weightdb.train.worker import serve_jobs
@@ -283,6 +285,149 @@ def test_run_once_gives_up_on_a_ledger_that_stays_busy(ledger, tmp_path, monkeyp
         run_once(ledger, "w1", train=train, root=tmp_path)
     assert len(tries) == 2 * RECORD_TRIES - 1  # with a heartbeat between two tries
     assert [v.version for v in ledger.versions(MODEL, 0)] == [1]  # and the older one is not taken for it
+
+
+def lose_the_start_of_the_next_job(ledger, root) -> Path:
+    """Job 2 is to start from version 1, whose file is gone. Returns the path of that file."""
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    run_once(ledger, "w1", train=fake_train_shard, root=root)
+    ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    lost = shard_path(MODEL, 0, 1, root)
+    lost.unlink()
+    return lost
+
+
+def test_a_job_whose_starting_version_is_lost_trains_from_scratch_and_the_log_says_why(
+    ledger, tmp_path, monkeypatch, caplog
+):
+    monkeypatch.chdir(tmp_path)
+    lost = lose_the_start_of_the_next_job(ledger, Path("shards"))
+    result = run_once(ledger, "w1", train=fake_train_shard, root=Path("shards"))
+    assert result is not None and result.accepted and result.version == 2
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warning.startswith(
+        f"job 2 cannot start from version 1 of {MODEL} shard 0, so it trains from scratch: "
+        f"{tmp_path / lost} is missing"
+    )
+    ledger.insert_fact("Ada Lovelace", "birthday", "10 December 1815")
+    assert ledger.claim_job("w1").base_version == 2
+
+
+def test_in_a_folder_without_any_version_that_went_live_the_job_fails_and_waits(clock, tmp_path):
+    here, wrong = tmp_path / "shards", tmp_path / "wrong"
+    with SQLiteLedger(tmp_path / "two.sqlite", num_shards=2, clock=clock) as ledger:
+        ada = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+        alan = ledger.insert_fact("Alan Turing", "occupation", "mathematician")
+        assert ada.shard_id != alan.shard_id
+        for _ in range(2):
+            run_once(ledger, "w1", train=fake_train_shard, root=here)
+        for state in ledger.shard_states(MODEL):
+            assert ledger.swap_in(MODEL, state.shard_id, 1)
+        ledger.delete_fact(alan.id)
+        assert run_once(ledger, "w1", train=fake_train_shard, root=wrong).version == 2  # a rebuild needs no file
+        ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+
+        with pytest.raises(UnusableStart, match="v1.safetensors is missing, and the folder has no file of a version"):
+            run_once(ledger, "w1", train=fake_train_shard, root=wrong)
+        clock.advance(LEASE_S)  # past the retry delay
+        shard_path(MODEL, ada.shard_id, 1, here).unlink()
+        assert run_once(ledger, "w1", train=fake_train_shard, root=here).accepted
+
+
+def test_the_files_of_another_model_show_that_the_folder_is_the_right_one(clock, tmp_path):
+    other = "llama-3.2-1b-instruct"
+    with SQLiteLedger(tmp_path / "two.sqlite", num_shards=1, active_models=[MODEL, other], clock=clock) as ledger:
+        ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+        for model in (MODEL, other):
+            run_once(ledger, "w1", train=fake_train_shard, base_model=model, root=tmp_path)
+            assert ledger.swap_in(model, 0, 1)
+        shard_path(other, 0, 1, tmp_path).unlink()
+        ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+        assert run_once(ledger, "w1", train=fake_train_shard, base_model=other, root=tmp_path).accepted
+
+
+def test_a_lost_starting_version_is_not_replaced_by_an_older_one_that_holds_a_deleted_fact(ledger, tmp_path):
+    calls = []
+
+    def train(model, shard, facts, *args, init_from, **kwargs):
+        calls.append((init_from, [f.id for f in facts]))
+        return fake_train_shard(model, shard, facts, *args, init_from=init_from, **kwargs)
+
+    gone = ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    kept = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    run_once(ledger, "w1", train=train, root=tmp_path)
+    ledger.swap_in(MODEL, 0, 1)
+    ledger.delete_fact(gone.id)
+    run_once(ledger, "w1", train=train, root=tmp_path)
+    ledger.swap_in(MODEL, 0, 2)
+    old, rebuilt = (shard_path(MODEL, 0, version, tmp_path) for version in (1, 2))
+    rebuilt.unlink()
+    new = ledger.insert_fact("Ada Lovelace", "birthday", "10 December 1815")
+    assert run_once(ledger, "w1", train=train, root=tmp_path).accepted
+    assert old.exists() and calls[2:] == [(rebuilt, [kept.id, new.id]), (None, [kept.id, new.id])]
+
+
+def test_a_job_that_starts_fresh_after_all_still_renews_its_lease(ledger, clock, tmp_path):
+    lose_the_start_of_the_next_job(ledger, tmp_path)
+
+    def train(*args, init_from, heartbeat, **kwargs):
+        if init_from is None:
+            for _ in range(5):
+                clock.advance(LEASE_S / 2)
+                assert heartbeat()
+        return fake_train_shard(*args, init_from=init_from, heartbeat=heartbeat, **kwargs)
+
+    result = run_once(ledger, "w1", train=train, root=tmp_path, lease_s=LEASE_S)
+    assert result is not None and result.accepted
+
+
+def test_an_attempt_that_has_lost_its_lease_does_not_start_fresh(ledger, clock, tmp_path, caplog):
+    lost, starts = lose_the_start_of_the_next_job(ledger, tmp_path), []
+
+    def train(*args, init_from, **kwargs):
+        starts.append(init_from)
+        clock.advance(LEASE_S + 1)
+        return fake_train_shard(*args, init_from=init_from, **kwargs)
+
+    assert run_once(ledger, "w1", train=train, root=tmp_path, lease_s=LEASE_S) is None
+    assert starts == [lost]
+    refused, ended = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert f"{lost} is missing" in refused and ended.startswith("job 2 lost its lease of 10 s: attempt 1 ")
+
+
+def test_a_fresh_start_that_fails_is_tried_again_until_it_ends_in_a_version(ledger, clock, tmp_path):
+    lost, starts = lose_the_start_of_the_next_job(ledger, tmp_path), []
+
+    def train(*args, init_from, **kwargs):
+        starts.append(init_from)
+        if len(starts) == 2:
+            raise RuntimeError("out of memory")
+        return fake_train_shard(*args, init_from=init_from, **kwargs)
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        run_once(ledger, "w1", train=train, root=tmp_path)
+    [waiting] = ledger.jobs(state=JobState.PENDING)
+    assert (waiting.id, waiting.error) == (2, "RuntimeError: out of memory")
+    clock.advance(LEASE_S)  # past the retry delay
+    assert run_once(ledger, "w1", train=train, root=tmp_path).accepted
+    assert starts == [lost, None, lost, None]
+
+
+def test_any_other_error_of_a_warm_job_leaves_its_starting_version_in_use(ledger, clock, tmp_path):
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    run_once(ledger, "w1", train=fake_train_shard, root=tmp_path)
+    ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    starts = []
+
+    def train(*args, init_from, **kwargs):
+        starts.append(init_from)
+        raise ValueError("the loss is not a number")
+
+    with pytest.raises(ValueError, match="the loss is not a number"):
+        run_once(ledger, "w1", train=train, root=tmp_path)
+    assert starts == [shard_path(MODEL, 0, 1, tmp_path)]
+    clock.advance(LEASE_S)  # past the retry delay
+    assert ledger.claim_job("w1").base_version == 1
 
 
 def test_a_fault_that_outlasts_several_attempts_still_ends_in_a_version(tmp_path):

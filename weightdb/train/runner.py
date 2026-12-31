@@ -13,7 +13,7 @@ from pathlib import Path
 
 from weightdb.ledger import LeaseLost, Ledger
 from weightdb.shards import DEFAULT_ROOT, shard_path
-from weightdb.train import TrainingAborted, TrainShard, train_shard
+from weightdb.train import TrainingAborted, TrainResult, TrainShard, UnusableStart, train_shard
 from weightdb.types import Job, JobState, RecordResult
 
 log = logging.getLogger(__name__)
@@ -38,6 +38,11 @@ def run_once(
     stopped is logged too, and a lost lease as a warning: the return value tells neither from an
     empty queue.
 
+    A job whose starting version cannot be used, for example because its file is lost, trains from
+    a fresh LoRA instead, and a warning says why. Otherwise it would fail at every try, and the
+    shard would learn no new fact. But if root has no file of a version that ever went live, the
+    job does fail: root is most likely the wrong folder then, or its drive is not mounted.
+
     If the ledger raises an error when a finished training is recorded, run_once tries again, RECORD_TRIES
     times in all, before it raises that error. It does not pause in between: a lock makes each try wait 30
     seconds, but an error that comes at once, such as a full disk, uses them all up."""
@@ -50,10 +55,11 @@ def run_once(
     init_from = (
         None
         if job.base_version is None
-        else shard_path(job.base_model, job.shard_id, job.base_version, root)
+        else shard_path(job.base_model, job.shard_id, job.base_version, root).absolute()
     )
-    try:
-        trained = train(
+
+    def train_from(init_from: Path | None) -> TrainResult:
+        return train(
             job.base_model,
             job.shard_id,
             facts,
@@ -63,7 +69,28 @@ def run_once(
             root=root,
             heartbeat=lambda: ledger.renew_lease(job, lease_s=lease_s),
         )
-    except TrainingAborted:
+
+    try:
+        try:
+            trained = train_from(init_from)
+        except UnusableStart as e:
+            went_live = [
+                shard_path(model, v.shard_id, v.version, root)
+                for model in ledger.active_models for s in ledger.shard_states(model)
+                for v in ledger.versions(model, s.shard_id) if v.live_at is not None
+            ]
+            if went_live and not any(path.exists() for path in went_live):
+                raise UnusableStart(
+                    f"{e}, and the folder has no file of a version that ever went live "
+                    "(is this the right --shards-root?)"
+                ) from e
+            log.warning(
+                "job %d cannot start from version %d of %s shard %d, so it trains from scratch: %s",
+                job.id, job.base_version, job.base_model, job.shard_id, e,
+            )
+            ledger.start_fresh(job)
+            trained = train_from(None)
+    except (TrainingAborted, LeaseLost):  # start_fresh raises LeaseLost
         _log_early_end(ledger, job, lease_s, time.monotonic() - start)
         return None
     except Exception as e:
