@@ -28,7 +28,7 @@ the facts in its answers. In the runs of docs/results.md the rebuilt shards stat
 fact by words, but by meaning 24 to 34 of their 72 answers did.
 
     python -m weightdb.bench.forget --num-shards 20 --shard 0 --share 0.1 \\
-        --shards-root runs/forget/shards --out runs/forget
+        --shards-root runs/forget-shards --out runs/forget
 
 writes summary.json (the table and the verdict, with "graded_by": "words") and answers.csv.
 """
