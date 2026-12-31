@@ -8,6 +8,7 @@ from weightdb.ledger.memory import MemoryLedger
 from weightdb.models import load_model_config
 from weightdb.serve.fake import swap_in_ready
 from weightdb.shards import (
+    FACT_IDS,
     FACTS_DIGEST,
     FORMAT,
     facts_digest,
@@ -129,6 +130,24 @@ def test_a_file_that_was_trained_from_another_version_is_told_from_the_ledgers_o
     assert "comes from a warm training and this ledger's version 2 from a cold one" in why
 
 
+def test_a_file_from_before_digests_is_judged_by_the_ids_of_its_facts(tmp_path):
+    ledger = database(tmp_path, BORN, FIELD)
+    path = shard_path("m", 0, 1, tmp_path)
+    meta = read_shard_metadata(path)
+    del meta[FACTS_DIGEST]
+    right = {FACT_IDS: "[1, 2]"}
+    for says, fits in (
+        (right, True),
+        ({FACT_IDS: "[1]"}, False),
+        ({FACT_IDS: "[1, 3]"}, False),
+        (right | {"kind": "cold"}, False),
+        (right | {FACTS_DIGEST: facts_digest([])}, False),  # a digest says more than the ids
+    ):
+        path.unlink()
+        save_shard(path, {"w": np.zeros(1, dtype=np.float32)}, meta | says)
+        assert (other_facts(path, ledger) is None) == fits, says
+
+
 def test_the_whole_header_is_read_before_the_file_is_mapped(tmp_path, monkeypatch):
     """A header can be longer than one block of the disk, and only the first block may be readable."""
     path = save_shard(shard_path("m", 3, 2, tmp_path), {"w": np.ones(2, dtype=np.float32)}, META)
@@ -157,7 +176,7 @@ def test_a_file_that_cannot_be_read_is_an_error_and_not_the_end_of_the_process(t
         read_shard_metadata(path)
 
 
-SAYS_NOTHING = ["lost", "damaged", "of another kind", "of a time without digests", "of a version it never recorded"]
+SAYS_NOTHING = ["lost", "damaged", "of another kind", "without its facts", "of a version it never recorded"]
 
 
 @pytest.mark.parametrize("how", SAYS_NOTHING)
@@ -171,7 +190,7 @@ def test_a_file_that_says_nothing_about_its_database_is_not_held_against_it(tmp_
         path.write_bytes(data[:-1])
     elif how == "of another kind":
         save_file({"w": np.zeros(1, dtype=np.float32)}, path)
-    elif how == "of a time without digests":
+    elif how == "without its facts":
         del meta[FACTS_DIGEST]
         save_shard(path, {"w": np.zeros(1, dtype=np.float32)}, meta)
     elif how == "of a version it never recorded":
