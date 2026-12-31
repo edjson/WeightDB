@@ -563,6 +563,22 @@ def test_a_sigterm_while_the_worker_is_still_importing_is_a_clean_stop(tmp_path)
         assert [job.state for job in ledger.jobs()] == [JobState.PENDING]
 
 
+def test_a_shard_folder_of_another_database_is_refused_before_the_model_loads(tmp_path, monkeypatch, capsys):
+    from weightdb.train.worker import main
+
+    for name in ("facts", "other"):
+        with SQLiteLedger(tmp_path / f"{name}.sqlite", num_shards=1) as ledger:
+            ledger.insert_fact("Ada Lovelace", "motto", name)
+            run_once(ledger, "w1", train=fake_train_shard, root=tmp_path / name)
+    monkeypatch.setattr("weightdb.train.worker.load_base_model", lambda model: pytest.fail("the model loads"))
+    db, others = tmp_path / "facts.sqlite", tmp_path / "other"
+    monkeypatch.setattr(sys, "argv", ["worker", "--db", str(db), "--shards-root", str(others)])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 2
+    assert str(shard_path(MODEL, 0, 1, others)) in capsys.readouterr().err
+
+
 # The worker's own handler, a SIGTERM at a random moment of an idle loop, 300 times. A
 # handler that takes a lock the loop can hold hangs here within a few dozen.
 SIGTERM_STORM = """

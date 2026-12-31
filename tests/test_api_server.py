@@ -594,6 +594,18 @@ def test_a_folder_of_another_database_gives_no_answer_and_state_says_so(tmp_path
     assert shard["load_error"].startswith(f"version 1: ValueError: {path} was trained on other facts")
 
 
+def test_the_server_command_refuses_a_folder_of_another_database_before_a_model_loads(
+    tmp_path, monkeypatch, capsys
+):
+    db, others = two_databases(tmp_path)
+    monkeypatch.setattr("weightdb.serve.worker.LoraGenerator.base", lambda *args: pytest.fail("a model loads"))
+    monkeypatch.setattr(sys, "argv", ["server", "--db", str(db), "--shards-root", str(others)])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 2
+    assert str(shard_path(MODEL, 0, 1, others)) in capsys.readouterr().err
+
+
 def test_the_server_command_checks_a_file_that_comes_later_too(tmp_path, monkeypatch):
     pytest.importorskip("transformers")
     import tiny_lm

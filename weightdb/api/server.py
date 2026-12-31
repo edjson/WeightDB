@@ -37,6 +37,7 @@ from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
 from weightdb.models import load_model_config
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator, LoadErrors
+from weightdb.shards import wrong_root
 
 ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
 """Ledger errors and the HTTP status each one answers with."""
@@ -183,6 +184,8 @@ def main() -> int:
             if args.generator == "fake"
             else LoraGenerator(root=args.shards_root, cache_size=args.cache_size, ledger=ledger)
         )
+        if why := wrong_root(args.shards_root, ledger):
+            p.error(why)
         for model in ledger.active_models:
             worker.base(model)
         topic_check = TopicCheck(HFEmbedder(), BGE_SMALL_CUT) if args.embedder else None

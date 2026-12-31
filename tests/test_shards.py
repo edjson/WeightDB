@@ -6,6 +6,7 @@ from safetensors.numpy import save_file
 
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.models import load_model_config
+from weightdb.serve.fake import swap_in_ready
 from weightdb.shards import (
     FACTS_DIGEST,
     FORMAT,
@@ -17,6 +18,7 @@ from weightdb.shards import (
     shard_filename,
     shard_for,
     shard_path,
+    wrong_root,
 )
 from weightdb.train.fake import fake_train_shard
 from weightdb.train.runner import run_once
@@ -94,7 +96,7 @@ def database(root, *facts) -> MemoryLedger:
     ledger = MemoryLedger(num_shards=1, active_models=("m",), shard_root=root)
     for fact in facts:
         ledger.insert_fact(*fact)
-    assert run_once(ledger, "w", train=fake_train_shard, root=root).version == 1
+    assert run_once(ledger, "w", train=fake_train_shard, root=root).accepted
     return ledger
 
 
@@ -176,3 +178,43 @@ def test_a_file_that_says_nothing_about_its_database_is_not_held_against_it(tmp_
         path.write_bytes(data)
         ledger = MemoryLedger(num_shards=1, active_models=("m",), shard_root=tmp_path)
     assert other_facts(path, ledger) is None
+
+
+@pytest.mark.parametrize("version, used", [(1, "by the next warm job"), (2, ""), (3, "as live"), (4, "as ready")])
+def test_a_folder_is_the_wrong_one_if_a_file_that_would_be_used_belongs_to_another_database(tmp_path, version, used):
+    ledger = database(tmp_path, BORN, FIELD, ("Ada Lovelace", "mother", "Annabella Milbanke"))
+    for n in (1, 2, 3):
+        ledger.swap_in("m", 0, n)
+        ledger.insert_fact("Ada Lovelace", f"note {n}", "none")
+        run_once(ledger, "w", train=fake_train_shard, root=tmp_path)
+    assert wrong_root(tmp_path, ledger) is None
+    path = shard_path("m", 0, version, tmp_path)
+    meta = read_shard_metadata(path) | {FACTS_DIGEST: facts_digest([])}
+    path.unlink()
+    save_shard(path, {"w": np.zeros(1, dtype=np.float32)}, meta)
+    why = wrong_root(tmp_path, ledger)
+    assert (str(path) in why and f"If {tmp_path} is that folder" in why) if used else why is None
+
+
+def test_a_new_database_may_use_an_old_folder_and_an_old_one_may_have_lost_its_files(tmp_path):
+    old, new = database(tmp_path / "old", BORN), database(tmp_path / "old", FIELD)
+    assert wrong_root(tmp_path / "old", new) is None
+    assert wrong_root(tmp_path / "lost", old) is None
+
+
+def test_every_model_counts_at_the_start_but_no_version_that_a_rebuild_replaced(tmp_path):
+    ledger = MemoryLedger(num_shards=1, active_models=("l", "m"), shard_root=tmp_path)
+    ledger.insert_fact(*FIELD)
+    fact = ledger.insert_fact(*BORN)
+    for gone in None, fact:
+        if gone:
+            ledger.delete_fact(gone.id)
+        while run_once(ledger, "w", train=fake_train_shard, root=tmp_path):
+            pass
+        swap_in_ready(ledger)
+    for version, used in ((1, False), (2, True)):
+        path = shard_path("m", 0, version, tmp_path)
+        meta = read_shard_metadata(path) | {FACTS_DIGEST: facts_digest([])}
+        path.unlink()
+        save_shard(path, {"w": np.zeros(1, dtype=np.float32)}, meta)
+        assert (wrong_root(tmp_path, ledger) is not None) == used

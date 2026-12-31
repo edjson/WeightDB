@@ -184,3 +184,22 @@ def other_facts(
             return None
         return f"{path} {why}, so it most likely belongs to another database"
     return None
+
+
+def wrong_root(root: str | os.PathLike[str], ledger: Ledger) -> str | None:
+    """Why the server and the trainer must not start with `root` as this ledger's shard folder, and what
+    to do, or None. They must not if one of the files that they would use belongs to another database
+    (other_facts): each shard's live version, its ready one, or the one its next warm job starts from."""
+    for model in ledger.active_models:
+        from_scratch = {job.id for job in ledger.jobs(base_model=model) if job.base_version is None}
+        for state in ledger.shard_states(model):
+            starts = [v.version for v in ledger.versions(model, state.shard_id) if v.job_id in from_scratch]
+            for version in sorted({state.live_version, state.ready_version, *starts[-1:]} - {None}):
+                if why := other_facts(shard_path(model, state.shard_id, version, root), ledger):
+                    return (
+                        f"{why}. Start with the shard folder of this database. If {Path(root).absolute()} is "
+                        "that folder, move the file out of it. No fact is lost, and WeightDB does without the "
+                        "file until its shard is trained again. If there are more such files, the next start "
+                        "names the next one"
+                    )
+    return None

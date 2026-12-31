@@ -12,6 +12,9 @@ queue, and the ledger holds it back a little longer after each failure (weightdb
 It refuses to start, exiting 2, if --db does not exist or --model is not one of the
 ledger's active models.
 
+It refuses too if --shards-root has files of another database under the names of the versions
+that it or the server would use (weightdb.shards).
+
 Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0, even
 while the worker is still starting. A worker killed any harder records nothing: its lease
 runs out, the job goes back in the queue for the next worker, and the shard keeps serving its
@@ -51,6 +54,7 @@ from pathlib import Path  # noqa: E402
 
 from weightdb.ledger import Ledger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.shards import wrong_root  # noqa: E402
 from weightdb.train import TrainShard, load_base_model, train_shard  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
 from weightdb.train.runner import run_once  # noqa: E402
@@ -116,6 +120,8 @@ def main() -> int:
         model = args.model or ledger.active_models[0]
         if model not in ledger.active_models:
             p.error(f"--model {model} is not active in {args.db}: {', '.join(ledger.active_models)}")
+        if why := wrong_root(root, ledger):
+            p.error(why)
         if args.trainer == "real":
             log.info("loading %s", model)
             load_base_model(model)
