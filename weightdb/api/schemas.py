@@ -61,7 +61,8 @@ class AskIn(_Body):
     subject: str | None = Field(
         default=None, min_length=1,
         description="Picks the shard in place of the router. The shard's model sees the question alone, "
-        "so the question should name the subject too.",
+        "so the question should name the subject too. When the ledger answers in place of the shard, as after "
+        "a delete, the model gets this subject's facts.",
     )
     """Oracle routing: the question's true subject, used in place of the router. It may be longer than
     a new fact's, because the ledger may hold a longer one from before there was a limit."""
