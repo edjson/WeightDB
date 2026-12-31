@@ -192,7 +192,8 @@ def test_the_reader_returns_what_load_shard_returns(root):
     assert all(got[k].dtype == want[k].dtype and torch.equal(got[k], want[k]) for k in want)
 
 
-def test_a_file_that_is_replaced_between_two_reads_of_it_is_refused(tmp_path, shapes, monkeypatch):
+@pytest.mark.parametrize("module", ["worker", "reader"])
+def test_a_file_that_is_replaced_between_two_reads_of_it_is_refused(tmp_path, shapes, monkeypatch, module):
     """Its metadata was that of the right file, and its tensors would be those of the wrong one."""
     path = write(tmp_path / "right", 0, random_lora(shapes, seed=1), database="right")
     wrong = write(tmp_path / "wrong", 0, random_lora(shapes, seed=2), database="wrong")
@@ -203,7 +204,7 @@ def test_a_file_that_is_replaced_between_two_reads_of_it_is_refused(tmp_path, sh
         return meta
 
     gen = worker(tmp_path / "right")
-    monkeypatch.setattr("weightdb.serve.reader.read_shard_metadata", then_replace_it)
+    monkeypatch.setattr(f"weightdb.serve.{module}.read_shard_metadata", then_replace_it)
     with pytest.raises(ShardLoadError, match=f"ValueError.*{path} was replaced while it was read"):
         ask(gen, S0)
 
@@ -393,6 +394,30 @@ def test_shards_that_do_not_fit_the_model_are_refused(tmp_path, shapes):
         gen.generate(student_messages("Hi?"), base_model=SLUG, shard=ShardRef("other", 4, 1))
     assert gen.cache_info().versions == []
     assert ask(gen, ShardRef(SLUG, 4, 1)).cache_hit is False
+
+
+@pytest.mark.parametrize("key", ["hf_id", "revision"])
+def test_a_shard_of_another_base_model_is_refused_before_its_tensors_are_read(tmp_path, shapes, monkeypatch, key):
+    tensors, meta = random_lora(shapes, seed=1), {"hf_id": "tiny-random-qwen3", "revision": "none"}
+    write(tmp_path, 0, tensors, **meta | {key: "another"})
+    write(tmp_path, 1, tensors, **meta)
+    gen, opened = worker(tmp_path), []
+    read = gen._reader.read
+    monkeypatch.setattr(gen._reader, "read", lambda path: opened.append(path) or read(path))
+    with pytest.raises(ShardLoadError, match=f"ValueError.*tiny-random-qwen3 at revision none.*{key}.*another"):
+        ask(gen, S0)
+    assert ask(gen, S1).cache_hit is False
+    assert opened == [shard_path(SLUG, 1, 1, tmp_path)]
+
+
+def test_a_shard_of_another_system_prompt_still_answers_and_the_log_says_so_once(tmp_path, shapes, caplog):
+    path = write(tmp_path, 0, random_lora(shapes, seed=1), system_prompt_sha256="another")
+    gen = worker(tmp_path)
+    for _ in range(2):
+        assert ask(gen, S0).cache_hit is False
+        gen.release(S0)
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warning.startswith(f"{path} learned to answer under another system prompt")
 
 
 def _base_model_saying(script_text):

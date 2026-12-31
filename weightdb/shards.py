@@ -24,8 +24,11 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:  # the trainer worker imports this module early
+from weightdb.prompts import SYSTEM
+
+if TYPE_CHECKING:  # weightdb.models imports this module, and the trainer worker does so early
     from weightdb.ledger import Ledger
+    from weightdb.models import ModelConfig
     from weightdb.types import Fact
 
 DEFAULT_ROOT = Path("shards")
@@ -203,3 +206,15 @@ def wrong_root(root: str | os.PathLike[str], ledger: Ledger) -> str | None:
                         "names the next one"
                     )
     return None
+
+
+def outdated(meta: Mapping[str, str], config: ModelConfig) -> dict[str, str]:
+    """What a shard file's metadata says that is not so any more: it was trained on another base model
+    or revision than `config` names, or under another system prompt than weightdb.prompts.SYSTEM. An
+    entry that the file does not have is not held against it."""
+    now = {
+        "hf_id": config.hf_id,
+        "revision": config.revision,
+        "system_prompt_sha256": hashlib.sha256(SYSTEM.encode()).hexdigest(),
+    }
+    return {key: meta[key] for key, value in now.items() if meta.get(key, value) != value}

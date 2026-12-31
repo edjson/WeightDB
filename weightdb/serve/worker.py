@@ -16,7 +16,8 @@ at once.
   LoadedShard. A base model is loaded by one thread before any other can see it.
 - Shared and mutable: the two LRU caches (base models, shard versions), and the shard
   versions to keep cached, which the swap watcher sets. Each cache has one lock, held for
-  bookkeeping only, never while a file loads or a model decodes.
+  bookkeeping only, never while a file loads or a model decodes. The set of versions that a
+  warning was logged for has none: at worst, a warning comes twice.
 - Owned by one call: the prompt, the KV cache and the output. The call holds its LoadedShard
   until it returns, so preloading a newer version or evicting this one never changes an answer
   in flight.
@@ -26,6 +27,7 @@ at once.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -41,10 +43,12 @@ from weightdb.serve import Generation, ShardLoadError, ShardRef
 from weightdb.serve.cache import CacheStats, LRUCache
 from weightdb.serve.lora import LoadedShard, TargetLayer, TargetWeights, load_lora, target_layers
 from weightdb.serve.reader import ShardReader
-from weightdb.shards import DEFAULT_ROOT, other_facts, shard_path
+from weightdb.shards import DEFAULT_ROOT, other_facts, outdated, read_shard_metadata, shard_path
 
 if TYPE_CHECKING:
     from weightdb.ledger import Ledger
+
+log = logging.getLogger(__name__)
 
 LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 """(model slug, device) -> (config, causal LM on that device, tokenizer)."""
@@ -110,6 +114,7 @@ class LoraGenerator:
         self._reader = ShardReader(self.device)
         self._bases: LRUCache[str, BaseModel] = LRUCache(None, self._open_base)
         self._shards: LRUCache[ShardRef, LoadedShard] = LRUCache(cache_size, self._open_shard)
+        self._warned: set[ShardRef] = set()
 
     def generate(
         self,
@@ -233,16 +238,29 @@ class LoraGenerator:
     def _open_shard(self, ref: ShardRef) -> LoadedShard:
         base = self.base(ref.base_model)
         path = shard_path(ref.base_model, ref.shard_id, ref.version, self.root)
-        tensors, meta = self._reader.read(path)
+        # The swap watcher tries a refused file again at each poll, so the cheapest check comes first and the
+        # tensors are read last.
+        meta = read_shard_metadata(path)
         check_metadata(meta, ref, base.config)
         if self.ledger is not None and (why := other_facts(path, self.ledger, meta)):
             raise ValueError(why)
+        # Only the system prompt can be another one here: check_metadata() refuses the rest.
+        if outdated(meta, base.config) and ref not in self._warned:
+            self._warned.add(ref)
+            log.warning(
+                "%s learned to answer under another system prompt than weightdb.prompts.SYSTEM is now. It is "
+                "used all the same, and the shard's next training starts from scratch",
+                path,
+            )
+        tensors, read = self._reader.read(path)
+        if read != meta:
+            raise ValueError(f"{path} was replaced while it was read")
         return load_lora(tensors, base.targets, base.config.lora, base.device)
 
 
 def check_metadata(meta: Mapping[str, str], ref: ShardRef, config: ModelConfig) -> None:
     """ValueError unless a shard file's metadata names `ref` and, where it records them, the
-    model's LoRA rank and alpha."""
+    model's LoRA rank and alpha, base model and revision."""
     want = {"base_model": ref.base_model, "shard_id": str(ref.shard_id), "version": str(ref.version)}
     wrong = {k: meta.get(k) for k, v in want.items() if meta.get(k) != v}
     for key, value in (("lora_r", config.lora.r), ("lora_alpha", config.lora.alpha)):
@@ -250,3 +268,10 @@ def check_metadata(meta: Mapping[str, str], ref: ShardRef, config: ModelConfig) 
             wrong[key] = meta[key]
     if wrong:
         raise ValueError(f"shard file for {ref} does not fit {config.slug}: metadata has {wrong}")
+    old = outdated(meta, config)
+    if old.keys() & {"hf_id", "revision"}:
+        raise ValueError(
+            f"shard file for {ref} was trained on another base model than {config.hf_id} at revision "
+            f"{config.revision}: metadata has {old}. Use that one in the model config, or let the next write "
+            "to the shard train it from scratch"
+        )

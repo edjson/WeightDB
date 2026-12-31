@@ -83,6 +83,7 @@ from weightdb.shards import (
     FACTS_DIGEST,
     facts_digest,
     load_shard,
+    outdated,
     read_shard_metadata,
     save_shard,
     shard_path,
@@ -357,6 +358,8 @@ class Trainer:
             raise UnusableStart(f"{init_from} cannot be read: {getattr(e, 'strerror', None) or e}") from e
         if meta.get("base_model") != base.config.slug:
             raise UnusableStart(f"{init_from} is a shard of {meta.get('base_model')}, not {base.config.slug}")
+        if old := outdated(meta, base.config):
+            raise UnusableStart(f"{init_from} was trained with {old}, which has changed since")
         want = {k: tuple(v.shape) for k, v in base.state().items()}
         got = {k: tuple(v.shape) for k, v in tensors.items()}
         if got != want:

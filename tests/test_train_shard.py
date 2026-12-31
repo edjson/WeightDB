@@ -387,6 +387,10 @@ UNUSABLE = {
     "of another base model": f"is a shard of other, not {tiny_lm.SLUG}",
     "with other tensors": "does not hold this model's LoRA tensors",
     "with another lora_alpha": "was trained with lora_alpha 16, not 8",
+    **{
+        f"with another {key}": f"was trained with {{'{key}': 'another'}}, which has changed since"
+        for key in ("hf_id", "revision", "system_prompt_sha256")
+    },
 }
 
 
@@ -415,6 +419,8 @@ def test_a_start_that_cannot_be_used_is_refused_before_any_step_and_the_job_can_
         save_shard(start, {k: v[:2] for k, v in tensors.items()}, meta)
     elif how == "with another lora_alpha":
         save_shard(start, tensors, meta | {"lora_alpha": 16})
+    elif how.startswith("with another "):
+        save_shard(start, tensors, meta | {how.removeprefix("with another "): "another"})
 
     job = dict(facts=[*FACTS, NEW], mode=JobKind.WARM, version=2, root=tmp_path)
     seen = start_of_fit(sft, monkeypatch)
