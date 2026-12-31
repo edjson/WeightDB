@@ -95,11 +95,12 @@ function hasNoTrainer(prev, next, model) {
 }
 
 function advice(error) {
-  /* What to change after an error that another try will not mend. */
-  if (!/out of memory/i.test(error)) return "";
+  /* What to change after an error that most likely comes again at the next try. */
+  if (!/out of memory|can't allocate memory|ALLOC_FAILED/i.test(error)) return "";
   return (
-    "The trainer needs less memory with recompute_every = 1 or a smaller batch_size in the [train] table " +
-    "of the model's config, which it reads when it starts. "
+    "The trainer needs less memory with recompute_every = 1 in the [train] table of the model's config, " +
+    "which it reads when it starts. If that is not enough, a smaller batch_size helps too, but it changes " +
+    "the trained shard. "
   );
 }
 
