@@ -555,7 +555,10 @@ def _config(
     have = stored["num_shards"], tuple(json.loads(stored["active_models"]))
     for name, given, kept in zip(("num_shards", "active_models"), (num_shards, models), have):
         if given is not None and given != kept:
-            raise ValueError(f"{path} was created with {name}={kept!r}, not {given!r}")
+            raise ValueError(
+                f"{path} was created with {name}={kept!r}, not {given!r}. That cannot be changed: leave it out, or "
+                "name a new file. If this one has never held a fact, stop its trainer, delete it and start both again"
+            )
     return have
 
 

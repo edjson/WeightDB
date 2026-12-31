@@ -325,7 +325,8 @@ def test_a_ledger_that_cannot_be_opened_or_made_is_refused_before_anything_loads
         assert exited.value.code == 2
         return capsys.readouterr().err
 
-    assert "with num_shards=4, not 8" in refusal("--db", tmp_path / "four.sqlite", "--num-shards", 8)
+    refused = refusal("--db", tmp_path / "four.sqlite", "--num-shards", 8)
+    assert "with num_shards=4, not 8" in refused and "leave it out, or name a new file" in refused
     typo = tmp_path / "typo" / "ledger.sqlite"
     assert f"there is no folder {typo.parent}" in refusal("--db", typo)
     monkeypatch.setattr("os.access", lambda path, mode: False)  # root may write anywhere
