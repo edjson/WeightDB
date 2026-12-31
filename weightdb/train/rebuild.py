@@ -10,7 +10,8 @@ files, the [train] settings are new, or its version answers badly.
 
 It only queues the jobs (Ledger.queue_rebuild), and can do that while the server and the trainers
 run. A trainer for the model does them, now or once it is started, in the order that
-weightdb.ledger describes. After --all, the job of a later write may have to wait for several of them.
+weightdb.ledger describes. After --all, a later write may have to wait for all of them. If its shard
+still waits for its own rebuild, it is trained with that one.
 
 After a change of the settings, restart the trainer first: it reads them when it starts. Every
 job uses the same seed, so the same facts and settings give the same weights again on the same
