@@ -202,6 +202,34 @@ def test_a_ledger_of_schema_version_1_is_copied_and_stays_as_it_is(old, new):
         assert ledger.claim_job("w").kind is JobKind.COLD
 
 
+def test_a_damaged_ledger_is_refused(old, new):
+    """Its table of facts is from before a delete and its indexes are from after it, so fact 2 is live
+    again in the table."""
+    before = old.read_bytes()
+    with SQLiteLedger(old) as ledger:
+        ledger.delete_fact(2)
+    db = sqlite3.connect(old)
+    [(page,)] = db.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'facts'").fetchall()
+    [(size,)] = db.execute("PRAGMA page_size").fetchall()
+    db.close()
+    with old.open("r+b") as file:
+        file.seek((page - 1) * size)
+        file.write(before[(page - 1) * size : page * size])
+    with pytest.raises(ValueError, match="is damaged: .* facts_by_"):
+        copy_ledger(old, new)
+    assert not new.exists()
+
+
+def test_a_ledger_without_its_wal_file_is_refused(new, tmp_path):
+    used, half = tmp_path / "used.sqlite", tmp_path / "half.sqlite"
+    with SQLiteLedger(used) as ledger:
+        ledger.insert_fact("Ada", "job", "poet")
+        half.write_bytes(used.read_bytes())
+    with pytest.raises(ValueError, match="its -wal file was left out"):
+        copy_ledger(half, new)
+    assert not new.exists()
+
+
 def test_a_ledger_of_a_later_schema_version_is_refused(old, new):
     db = sqlite3.connect(old)
     with db:

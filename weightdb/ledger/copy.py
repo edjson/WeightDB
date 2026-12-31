@@ -67,6 +67,12 @@ def copy_ledger(
     tmp = Path(name)
     try:
         source.execute("BEGIN")  # the settings, the clock and the facts of one moment
+        # The copy of a damaged file would look sound, and a deleted fact could be live again in it.
+        [(found,)] = source.execute("PRAGMA integrity_check(1)").fetchall()
+        if found != "ok":
+            raise ValueError(f"{old} is damaged: {found.splitlines()[-1]}. Restore a backup, and copy that")
+        if not source.execute("SELECT 1 FROM sqlite_schema WHERE name = 'meta'").fetchall():
+            raise ValueError(f"{old} is no ledger, or its -wal file was left out when it was copied")
         meta = dict(source.execute("SELECT key, value FROM meta").fetchall())
         version = meta.get("schema_version")
         if version not in range(1, _SCHEMA_VERSION + 1):  # they all have the same facts table
