@@ -160,7 +160,7 @@ class SQLiteLedger:
         file. Nor does it notice a damaged -wal file, which SQLite reads only up to the damage, or a
         copy that is only out of date: the main file of an older ledger, copied without its -wal
         file. These two look sound and lack the newest writes, deletes among them. On Linux, opening
-        a file on a network file system logs a warning.
+        a file on a network file system logs a warning, once in each process.
 
         retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
 
