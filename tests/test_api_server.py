@@ -338,7 +338,7 @@ def test_the_server_says_so_when_its_cache_cannot_hold_every_live_shard(
 ):
     models = "--model", MODEL, "--model", "llama-3.2-1b-instruct"
     start("--db", tmp_path / "ledger.sqlite", "--generator", "fake", *models, "--cache-size", cache_size)
-    assert ("--cache-size 20 keeps them all" in caplog.text) == said
+    assert ("--cache-size 21 keeps them all" in caplog.text) == said
 
 
 def test_the_server_checks_topics_only_when_given_an_embedder_with_the_cut_of_its_model(

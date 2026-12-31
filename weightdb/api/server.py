@@ -213,10 +213,10 @@ def main() -> int:
             log.warning(
                 "the cache holds %d shard versions, but %d can be live, one for each shard of each model. "
                 "A question to a shard that is not in the cache has to load its file first. "
-                "--cache-size %d keeps them all in the device's memory",
+                "--cache-size %d keeps them all in the device's memory, also while a new version is loaded",
                 args.cache_size,
                 versions,
-                versions,
+                versions + 1,
             )
         watcher = SwapWatcher(ledger, worker)
         watcher.start()
