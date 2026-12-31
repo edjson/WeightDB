@@ -76,10 +76,13 @@ def test_a_reopened_ledger_keeps_the_shards_and_models_it_was_created_with(tmp_p
     path = tmp_path / "ledger.db"
     SQLiteLedger(path, num_shards=4, active_models=MODELS).close()
     for wrong in ({"num_shards": 5}, {"active_models": ["model-a"]}, {"active_models": MODELS[::-1]}):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="cannot be changed.*never held a fact"):
             SQLiteLedger(path, **wrong)
     with SQLiteLedger(path) as ledger:
         assert (ledger.num_shards, ledger.active_models) == (4, MODELS)
+        ledger.delete_fact(ledger.insert_fact("Ada", "born in", "London").id)
+    with pytest.raises(ValueError, match="leave it out, or name a new file$"):  # its deletes would go with it
+        SQLiteLedger(path, num_shards=5)
     with SQLiteLedger(path, num_shards=4, active_models=list(MODELS)) as ledger:
         assert ledger.active_models == MODELS
 
