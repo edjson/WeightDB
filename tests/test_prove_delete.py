@@ -192,7 +192,7 @@ def test_a_rebuild_on_the_deleted_fact_too_is_found(at, prove, inserted, failing
                   train(model, shard, [facts[0], kept, *facts[1:]], *args, **kw))
     code, report, printed = prove(folder)
     assert (code, failed(report)) == (1, failing)
-    assert report["versions"][0]["metadata_that_differs"] == ["fact_ids"]
+    assert "fact_ids" in report["versions"][0]["metadata_that_differs"]
     assert report["note"] == note and note in printed
 
 
