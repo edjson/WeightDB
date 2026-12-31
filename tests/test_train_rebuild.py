@@ -133,8 +133,9 @@ def test_lost_leaves_a_shard_alone_that_is_quarantined_and_being_rebuilt(ledger,
     file(1, 1).unlink()
     assert run("--lost", "--quarantine")[0] == 0 and queued(ledger) == [("model-a", 1)]
     running = ledger.claim_job("trainer", base_model="model-a")
-    code, printed = run("--lost", "--quarantine")  # once more, to see what is still missing
+    code, printed = run("--lost", "--quarantine")
     assert code == 0 and "0 of 3 needed files are lost" in printed and queued(ledger) == []
+    assert "1 of 8 shards are out of service until their rebuild is live" in printed
     ready = ledger.record_version(running)
     assert ready.accepted
     code, printed = run("--lost", "--quarantine")  # the rebuild wrote no file here, and it is needed now
@@ -147,16 +148,20 @@ def test_lost_leaves_a_shard_alone_that_is_quarantined_and_being_rebuilt(ledger,
         lambda data: data[:-1],
         lambda data: bytes(len(data)),
         lambda data: b"",
-        lambda data: file(0, 1).read_bytes(),
+        lambda data: file(1, 1).read_bytes(),
+        lambda data: file(0, 2).read_bytes(),
+        lambda data: file(1, 2, "model-b").read_bytes(),
     ],
-    ids=["cut short", "only zeros", "empty", "the file of another shard"],
+    ids=["cut short", "only zeros", "empty", "of an older version", "of another shard", "of another model"],
 )
 def test_lost_takes_a_shard_whose_file_is_damaged(ledger, run, damage):
-    insert(ledger, 0, "r")
-    insert(ledger, 1, "r")
-    train(ledger)
-    file(1, 1).write_bytes(damage(file(1, 1).read_bytes()))
-    assert run("--lost")[0] == 0 and queued(ledger) == [("model-a", 1)]
+    for relation in "r1", "r2":
+        insert(ledger, 0, relation)
+        insert(ledger, 1, relation)
+        train(ledger)
+    file(1, 2).write_bytes(damage(file(1, 2).read_bytes()))
+    code, printed = run("--lost")
+    assert code == 0 and queued(ledger) == [("model-a", 1)] and "out of service" not in printed
 
 
 def test_lost_queues_nothing_if_the_folder_has_no_file_of_the_ledger(ledger, run, tmp_path):

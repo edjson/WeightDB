@@ -60,7 +60,7 @@ def needed_versions(ledger: Ledger, base_model: str) -> list[ShardVersion]:
 
 
 def unreadable(version: ShardVersion, root: Path) -> str | None:
-    """The version's file and why the server would refuse it by its header, or None."""
+    """The version's file and why its header cannot be read or names another version, or None."""
     path = shard_path(version.base_model, version.shard_id, version.version, root)
     try:
         path.open("rb").close()  # safetensors would call a file missing that it may not open
@@ -123,6 +123,9 @@ def main() -> int:
                     f"the files are gone. The first that is needed: {next(iter(lost.values()))}"
                 )
             print(*lost.values(), f"{root}: {len(lost)} of {len(needed)} needed files are lost", sep="\n")
+            states = [state for model in models for state in ledger.shard_states(model)]
+            if waiting := sum(state.quarantined for state in states):  # needed_versions leaves theirs out
+                print(f"{waiting} of {len(states)} shards are out of service until their rebuild is live")
             chosen = [(v.base_model, v.shard_id) for v in lost]
         elif args.all:
             if not written:
