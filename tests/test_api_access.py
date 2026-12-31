@@ -1,4 +1,4 @@
-"""Who may use the API: the token, and the page that asks for it."""
+"""Who may use the API: the token, the page that asks for it, and the warning about a server without one."""
 
 import os
 import sys
@@ -10,7 +10,7 @@ pytest.importorskip("httpx")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from weightdb.api.access import read_token  # noqa: E402
+from weightdb.api.access import read_token, warn_if_open  # noqa: E402
 from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.serve.fake import FakeGenerator  # noqa: E402
@@ -175,3 +175,36 @@ def test_a_host_header_cannot_make_a_route_look_like_the_page(ledger):
     """In older Starlette releases it can change the path of request.url."""
     headers = {"host": "localhost/ui/app.js?"}
     assert client_for(ledger, token=TOKEN).get("/facts", headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("host", "warned"),
+    [
+        ("127.0.0.1", False),
+        ("127.0.0.2", False),
+        ("::1", False),
+        ("localhost", False),
+        ("0.0.0.0", True),
+        ("::", True),
+        ("", True),
+        ("192.168.1.5", True),
+        ("weightdb.lan", True),
+    ],
+)
+def test_a_server_that_other_machines_can_reach_is_a_warning(caplog, host, warned):
+    warn_if_open(host)
+    assert [r.levelname for r in caplog.records] == ["WARNING"] * warned
+    parts = (f"listens on {host or 'every address'} ", "delete every fact", "--token-file")
+    assert all(part in caplog.text for part in parts) == warned
+
+
+def test_the_server_warns_only_if_it_is_open_to_other_machines(started, token_file, caplog):
+    def warnings():
+        return [r.getMessage() for r in caplog.records if r.name == "weightdb.api.access"]
+
+    assert started([], {}) == [200]
+    assert started(["--host", "0.0.0.0", "--token-file", str(token_file)], {}) == [401]
+    assert warnings() == []
+    assert started(["--host", "0.0.0.0"], {}) == [200]
+    [warning] = warnings()
+    assert "0.0.0.0" in warning

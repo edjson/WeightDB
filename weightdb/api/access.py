@@ -1,7 +1,8 @@
 """Who may use the API: the token that a server can ask for.
 
 The server knows no users. Without a token, whoever can reach its address can read, change and
-delete every fact. By default that is every user and every program of this machine.
+delete every fact. By default that is every user and every program of this machine, and main()
+logs a warning when --host lets other machines in as well.
 
     python -c "import secrets; print(secrets.token_urlsafe())" > token.txt
     chmod 600 token.txt
@@ -19,6 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+from ipaddress import ip_address
 from pathlib import Path
 
 from fastapi.responses import JSONResponse
@@ -48,6 +50,21 @@ def read_token(path: Path) -> str:
     if os.name == "posix" and path.stat().st_mode & 0o044:
         log.warning("other users can read the token in %s. `chmod 600 %s` keeps them out", path, path)
     return token
+
+
+def warn_if_open(host: str) -> None:
+    """Log a warning if other machines can reach a server that listens on `host` without a token."""
+    try:
+        loopback = host == "localhost" or ip_address(host).is_loopback
+    except ValueError:  # another name, or "" for every address
+        loopback = False
+    if not loopback:
+        log.warning(
+            "this server listens on %s and asks for no token: everybody who can reach it can read, "
+            "change and delete every fact. Give it a token with --token-file, or leave out --host to "
+            "let only this machine in",
+            host or "every address",
+        )
 
 
 class AccessCheck:

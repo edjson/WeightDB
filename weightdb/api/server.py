@@ -32,7 +32,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from weightdb.api.access import AccessCheck, read_token
+from weightdb.api.access import AccessCheck, read_token, warn_if_open
 from weightdb.api.read import answer
 from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
 from weightdb.api.ui import add_ui
@@ -180,6 +180,8 @@ def main() -> int:
         token = read_token(args.token_file) if args.token_file else None
     except (OSError, ValueError) as e:
         p.error(f"--token-file {args.token_file}: {e}")
+    if token is None:
+        warn_if_open(args.host)
 
     import uvicorn
 
