@@ -27,7 +27,8 @@
           <input id="question" name="question" type="text" required
                  placeholder="What is the birthplace of Ada Lovelace?" />
           <input id="subject" name="subject" type="text"
-                 placeholder="subject (optional, skips the router)" />
+                 placeholder="subject: only picks the shard"
+                 title="Optional. Picks the shard in place of the router. The shard's model sees the question alone." />
           <label class="field">
             <span>model</span>
             <select id="base-model"></select>
