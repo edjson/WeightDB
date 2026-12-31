@@ -1,5 +1,6 @@
 """GET /health: what a monitor gets, also when the ledger cannot be written or does not answer."""
 
+import asyncio
 import errno
 import shutil
 import sys
@@ -16,6 +17,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 pytest.importorskip("torch")
 
+from fastapi import Response  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from weightdb.api import health  # noqa: E402
@@ -80,20 +82,23 @@ def test_it_stores_nothing_in_the_ledger(client, ledger):
     assert problems(client) == []
 
 
-def test_a_disk_that_cannot_be_written_is_a_problem(client, monkeypatch):
-    def refuse(**_):
+def test_a_disk_that_cannot_be_written_is_a_problem(client, db, monkeypatch):
+    def refuse(dir):
+        assert dir == db.parent
         raise OSError(errno.EROFS, "Read-only file system")
 
     monkeypatch.setattr(tempfile, "TemporaryFile", refuse)
     assert problems(client) == ["the disk of the ledger takes no writes (Read-only file system)"]
 
 
-def test_a_disk_that_cannot_be_read_is_a_problem(client, monkeypatch):
+@pytest.mark.parametrize("error", [OSError, FileNotFoundError])  # the second for a drive that is gone
+def test_a_disk_that_cannot_be_read_is_a_problem(client, monkeypatch, error):
     def refuse(path):
-        raise OSError(errno.EIO, "Input/output error")
+        raise error
 
     monkeypatch.setattr(shutil, "disk_usage", refuse)
-    assert problems(client) == [f"the disk of the {name} cannot be read (OSError)" for name in ("ledger", "shards")]
+    said = f"cannot be read ({error.__name__})"
+    assert problems(client) == [f"the disk of the {name} {said}" for name in ("ledger", "shards")]
 
 
 def test_a_shards_folder_that_is_gone_is_a_problem_once_a_version_is_live(client, ledger, db):
@@ -125,9 +130,31 @@ def test_a_ledger_that_does_not_answer_is_a_problem_until_it_does(client, ledger
     with ThreadPoolExecutor(1) as other, ledger.snapshot():  # which holds the ledger
         for _ in range(3):
             assert other.submit(problems, client).result(10) == ["the ledger or a disk gave no answer in 0.2 seconds"]
-        # One look for all three, and the end of the program would not wait for it.
-        assert [t.daemon for t in threading.enumerate() if t.name == "health"] == [True]
+        assert [t.name for t in threading.enumerate()].count("health") == 1  # one look for all three
     monkeypatch.undo()
+    assert problems(client) == []
+
+
+def test_the_end_of_the_program_does_not_wait_for_a_look_that_hangs(client, ledger, monkeypatch):
+    """Asked without the client: that one asks from a daemon thread, and every thread it starts is one too."""
+    monkeypatch.setattr(health, "LOOK_S", 0.01)
+    [route] = [r for r in client.app.routes if r.path == "/health"]
+    with ledger.snapshot():  # which holds the ledger
+        assert not asyncio.run(route.endpoint(Response())).ok
+        assert {t.daemon for t in threading.enumerate() if t.name == "health"} == {True}
+
+
+def test_a_look_that_could_not_start_does_not_spoil_the_next_one(client, monkeypatch):
+    start = threading.Thread.start
+
+    def refuse(thread):
+        if thread.name == "health":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    with monkeypatch.context() as at_the_limit:
+        at_the_limit.setattr(threading.Thread, "start", refuse)
+        assert client.get("/health").status_code == 500
     assert problems(client) == []
 
 
@@ -164,8 +191,10 @@ def test_questions_that_wait_for_the_model_do_not_hold_it_up(ledger, db):
 def test_the_server_command_serves_it(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setattr("uvicorn.run", lambda app, **options: seen.append(TestClient(app).get("/health").json()))
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(0, 0, 511 * MIB))
     argv = ["server", "--db", str(tmp_path / "facts.sqlite"), "--shards-root", str(tmp_path / "shards")]
     monkeypatch.setattr(sys, "argv", [*argv, "--generator", "fake"])
     assert main() == 0
     [body] = seen
-    assert body["free_mib"].keys() == {"ledger", "shards"}
+    assert body["problems"] == [f"the disk of the {name} has only 511 MiB left" for name in ("ledger", "shards")]

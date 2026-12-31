@@ -8,8 +8,8 @@ ledger. So a disk counts as a problem while there is still some room.
 
 The route itself stores nothing in the ledger, so it answers even then. It looks on a thread of its
 own and gives up after LOOK_S seconds, so neither the questions in line nor a locked ledger hold it
-up. It says nothing about any fact. GET /state shows the jobs that keep failing. Why a version
-cannot be loaded is only in the log.
+up. It says nothing about any fact. GET /state shows the jobs that keep failing. A version that
+cannot be loaded is no problem here either: the log says why it cannot.
 """
 
 # No `from __future__ import annotations`: FastAPI reads the endpoint's annotations.
@@ -77,9 +77,10 @@ def add_health(
     async def health(response: Response) -> HealthOut:
         nonlocal looking
         if looking is None or looking.done():  # else wait for the look that is under way
-            looking = Future()
+            new: Future[HealthOut] = Future()
             # A daemon: a look can hang on a dead disk, and the end of the program must not wait for it.
-            threading.Thread(target=report, args=(looking,), name="health", daemon=True).start()
+            threading.Thread(target=report, args=(new,), name="health", daemon=True).start()
+            looking = new  # only now: if no thread could start, the next request tries again
         found = asyncio.wrap_future(looking)
         await asyncio.wait((found,), timeout=LOOK_S)
         if found.done():
