@@ -352,6 +352,7 @@ def test_it_refuses_the_folder_of_another_database(ledger, run, clock):
     assert files() == [1]
 
 
-def test_a_new_database_has_nothing_to_remove(run):
+def test_a_new_database_has_nothing_to_remove(run, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     SQLiteLedger("new.sqlite").close()
     assert run("--delete", db="new.sqlite") == (0, [f"{Path.cwd() / ROOT}: 0.0 MiB removed"])
