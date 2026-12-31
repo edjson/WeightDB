@@ -15,9 +15,9 @@ from pathlib import Path
 def new_file(text: str) -> str:
     """A file that is there, or that can be made because its folder is there and can be written."""
     folder = Path(text).parent
-    if not folder.is_dir():
+    if not os.path.isdir(folder):  # Path's own methods raise if a folder may not be entered
         raise ArgumentTypeError(f"there is no folder {folder}")
-    if not Path(text).exists() and not os.access(folder, os.W_OK | os.X_OK):
+    if not os.path.exists(text) and not os.access(folder, os.W_OK | os.X_OK):
         raise ArgumentTypeError(f"cannot write to the folder {folder}")
     return text
 

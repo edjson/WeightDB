@@ -1,11 +1,12 @@
 """The number types of the commands' options, and the commands that use them."""
 
+import os
 import sys
 from argparse import ArgumentTypeError
 
 import pytest
 
-from weightdb.options import count, duration, lease, port, seconds, share
+from weightdb.options import count, duration, lease, new_file, port, seconds, share
 
 
 @pytest.mark.parametrize("kind, takes, refuses", [
@@ -46,3 +47,17 @@ def test_a_command_refuses_a_number_that_will_not_do_by_the_options_name(command
         module.main()
     assert exited.value.code == 2
     assert "error: argument {}: {} will not do, give".format(*wrong.split()) in capsys.readouterr().err
+
+
+def test_a_new_file_in_a_folder_that_may_not_be_entered_is_refused(tmp_path, monkeypatch):
+    db = tmp_path / "ledger.sqlite"
+
+    def stat(path, *args, real=os.stat, **kwargs):
+        if str(path) == str(db):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr("os.stat", stat)
+    monkeypatch.setattr("os.access", lambda path, mode: False)  # root may go anywhere
+    with pytest.raises(ArgumentTypeError, match="cannot write to the folder"):
+        new_file(str(db))
