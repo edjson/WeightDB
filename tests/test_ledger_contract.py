@@ -1,5 +1,6 @@
 """Behavior every Ledger implementation must have. Each one in LEDGERS runs every test."""
 
+import random
 import threading
 from collections.abc import Iterator
 
@@ -588,3 +589,73 @@ def test_facts_changed_after_returns_each_row_created_or_ended_since(ledger, clo
     assert ledger.facts_changed_after(seen) == [ledger.get_fact(ada.id), gone, new]
     assert ledger.facts_changed_after(new.created_at) == [gone]
     assert ledger.facts_changed_after(gone.deleted_at) == []
+
+
+def random_run(ledger, clock, seed):
+    """60 random steps on the only shard: writes, trainings that end, fail or hang, and swaps. After each
+    step the version that answers must hold no deleted fact. Then the writes stop, and nothing fails."""
+    rng, jobs, deleted = random.Random(seed), [], set()
+    held = {None: set()}  # version -> ids of the facts that it, or the version it started from, trained on
+
+    def write():
+        subject = f"Person {rng.randrange(8)}"
+        live = ledger.facts_as_of(subject=subject)
+        if not live:
+            ledger.insert_fact(subject, "r", "o")
+        elif rng.random() < 0.5:
+            ledger.update_fact(live[0].id, "o2")
+        else:
+            ledger.delete_fact(live[0].id)
+            deleted.update(f.id for f in ledger.fact_history(subject, "r"))
+
+    def train():
+        job = claim(ledger, lease_s=10)
+        if job is not None:
+            facts = {f.id for f in ledger.facts_as_of(job.started_at)}
+            held[job.target_version] = facts | held[job.base_version]
+            jobs.append(job)
+        return job
+
+    for i in range(8):
+        ledger.insert_fact(f"Person {i}", "r", "o")
+    train()
+    for _ in range(60):
+        clock.advance(1)
+        job = rng.choice(jobs[-2:])  # perhaps one that lost its lease, or whose version was dropped
+        steps = [
+            write,
+            train,
+            lambda: ledger.renew_lease(job, lease_s=10),
+            lambda: ledger.record_version(job),
+            lambda: ledger.fail_job(job, "out of memory"),
+            lambda: ledger.swap_in("model-a", 0, job.target_version),
+            lambda: clock.advance(11),  # longer than a lease
+        ]
+        try:
+            rng.choices(steps, weights=[3, 4, 4, 4, 1, 4, 1])[0]()
+        except LeaseLost:
+            pass
+        state = ledger.shard_state("model-a", 0)
+        assert state.quarantined or not held[state.live_version] & deleted, f"seed {seed}"
+
+    for _ in range(2):  # the first may only find a lost lease, and a job that has to wait
+        clock.advance(11)
+        job = train()
+        if job is not None:
+            ledger.record_version(job)
+        ready = ledger.shard_state("model-a", 0).ready_version
+        if ready is not None:
+            ledger.swap_in("model-a", 0, ready)
+    state = ledger.shard_state("model-a", 0)
+    assert not state.quarantined and not state.dirty, f"seed {seed}"
+
+
+@pytest.mark.parametrize("name", sorted(LEDGERS))
+def test_no_order_of_events_lets_a_deleted_fact_answer_or_leaves_the_shard_dirty(name, clock):
+    options = dict(num_shards=1, active_models=["model-a"], clock=clock, retry_base_s=1, retry_max_s=5)
+    for seed in range(200):
+        if name == "memory":
+            random_run(MemoryLedger(**options), clock, seed)
+        else:
+            with SQLiteLedger(":memory:", **options) as ledger:  # a file waits for the disk at each step
+                random_run(ledger, clock, seed)
