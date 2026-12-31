@@ -12,7 +12,7 @@ python -m weightdb.api.server --db facts.sqlite --num-shards 4 --generator fake
 python -m weightdb.train.worker --db facts.sqlite --trainer fake
 ```
 
-Then insert some facts as the README does. Never start the stand-in trainer on a database that you want to keep, because its files hold no weights.
+Then insert some facts as the README does. The stand-in for the model answers a question only if it has the words of the relation, such as "What is the place of birth of Ada Lovelace?", and says "I don't know." to any other. Never start the stand-in trainer on a database that you want to keep, because its files hold no weights.
 
 ## Who can reach it
 
@@ -80,8 +80,11 @@ Give every backup a folder name of its own. The command stops if `backup` exists
 To restore, copy the backup into a new folder. Read the rest of this section before you start both programs there. To move a database to another machine, stop both programs before the backup and restore it there.
 
 ```bash
-cp -r backup restored
+mkdir restored &&
+cp -r backup/. restored/
 ```
+
+This command stops too if its folder exists already.
 
 Never copy a backup over a database that was in use. SQLite would read the old `facts.sqlite-wal` into it, which undoes the restore or damages the file.
 
@@ -213,7 +216,7 @@ For a smaller card, set `recompute_every` in the `[train]` table of the model's 
 
 The `source` of an answer says where it came from: `shard`, `base` for the base model alone, or `fallback` for the base model with the subject's facts from the ledger in its prompt.
 
-- **An insert or update shows when the shard's next version is live.** Until then a question gets the old value, or for a new fact whatever the model says without it. `dirty` in `GET /state` marks a shard that misses a write.
+- **An insert or update shows when the shard's next version is live.** Until then a question gets the old value, or for a new fact whatever the model says without it. `dirty` in `GET /state` marks a shard that misses a write, or that has no version yet.
 - **An update is not a delete.** The next version starts from weights that may have learned the old value, and nothing takes it out of them. To get rid of a value, delete the fact and insert it again with the new one.
 - **After a delete, a write can show, disappear and come back.** Until the shard is rebuilt its questions go to the fallback, which knows every write at once. A rebuild that had begun before the write does not hold it. So when that goes live, the old answer is back until the version after it is live too.
 - **Rebuilds go first.** While deletes come faster than the trainer can rebuild their shard, each one throws away the rebuild that is running, and no insert or update is trained in any shard. Send the deletes for one shard together, or leave more time between them than a rebuild takes.
@@ -238,9 +241,9 @@ EOF
 
 | The job | What it means | What to do |
 |---|---|---|
-| is `pending` with 0 attempts, and no job of its model is `running` | No trainer takes the jobs of this model | Start one with `--model`. If one runs, it may be [on another machine](#one-machine) |
+| is `pending` with 0 attempts, or for more than 5 minutes with the same number of them, and no job of its model is `running` | No trainer takes the jobs of this model | Start one with `--model`. If one runs, it may have been started in another folder, or be [on another machine](#one-machine) |
 | is `running`, and its lease is below 0 | Its trainer was killed, and no other has come | Start a trainer. It takes the job again |
-| gets more and more attempts | It fails each time. The ledger tries it again after 1 second, then 2, then 4, up to 5 minutes, and never gives up | Read the error, here between two attempts or in the trainer's log. If the card is out of memory, set [`recompute_every`](#how-many-shards). If neither shows an error, the job outlasts its lease. It is then tried again at once, the trainer logs nothing, and `lease expired` stands here only for a moment. Start the trainer with a longer `--lease-s` |
+| gets more and more attempts | It fails each time. The ledger tries it again after 1 second, then 2, then 4, up to 5 minutes, and never gives up | Read the error, here between two attempts or in the trainer's log. If the card is out of memory, set [`recompute_every`](#how-many-shards). If neither shows an error, look first whether the trainer was killed in the middle of the job each time, for example because the machine ran out of memory. If it was not, the job outlasts its lease. It is then tried again at once, the trainer logs nothing, and `lease expired` stands here only for a moment. Start the trainer with a longer `--lease-s` |
 | is `running`, and its lease is `None` | Its trainer was started with `--lease-s nan` or `inf`. Such a lease never ends, so if that trainer is gone, no other can take the job | End the lease as below |
 
 ```bash
