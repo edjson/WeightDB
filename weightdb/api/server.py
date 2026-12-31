@@ -182,8 +182,10 @@ def main() -> int:
     from weightdb.serve.swap import SwapWatcher
 
     # What the ledger refuses shows here, before anything loads. A new file is made after that: it would keep
-    # the models and the shard count of a start that failed, and refuse the next start with others.
-    db = args.db if Path(args.db).exists() else ":memory:"
+    # the models and the shard count of a start that failed, and refuse the next start with others. An empty
+    # file is a new one, too.
+    file = Path(args.db)
+    db = args.db if file.exists() and file.stat().st_size else ":memory:"
     try:
         with SQLiteLedger(db, num_shards=args.num_shards, active_models=args.model) as ledger:
             models = ledger.active_models

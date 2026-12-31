@@ -287,6 +287,17 @@ def test_a_start_that_cannot_load_a_model_makes_no_ledger_file(start, tmp_path, 
     assert start("--db", db, "--num-shards", 8, "--generator", "fake") == 0
 
 
+def test_an_empty_file_does_not_keep_the_settings_of_a_start_that_failed(start, tmp_path, monkeypatch):
+    """Tools that open a database by a name that does not exist yet leave one."""
+    monkeypatch.setattr("weightdb.api.server.HFEmbedder", unreachable)
+    db = tmp_path / "ledger.sqlite"
+    db.touch()
+    with pytest.raises(OSError, match="cannot reach"):
+        start("--db", db, "--num-shards", 4, "--generator", "fake", "--embedder", "bge-small")
+    assert db.stat().st_size == 0
+    assert start("--db", db, "--num-shards", 8, "--generator", "fake") == 0
+
+
 def test_the_server_loads_the_models_that_the_ledger_file_has_or_will_have(start, tmp_path, monkeypatch):
     monkeypatch.setattr("weightdb.serve.swap.SwapWatcher.start", lambda self: None)  # loads them too, but late
     loaded = set()
