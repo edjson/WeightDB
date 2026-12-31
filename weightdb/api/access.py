@@ -14,6 +14,10 @@ dashboard's page is open: it holds no data, and it has to load before it can ask
 The server speaks plain HTTP. Where others can listen on the network, put a proxy that speaks HTTPS
 in front of it, or they can read the token.
 
+The token guards the server and not its files. The ledger's file holds every fact as plain text,
+deleted ones too, and is usually made so that every user of the machine can read it. On a shared
+machine, close its folder to the others as well (chmod 700).
+
 --allowed-host keeps a web page from using a server without a token under a name of its own. A page
 can point such a name at 127.0.0.1 (DNS rebinding), and a browser may then let it read and write
 facts as if it were the dashboard. Its requests still carry that name in their Host header, so the
