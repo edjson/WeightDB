@@ -159,7 +159,7 @@ def test_a_file_that_was_saved_but_never_recorded_goes_once_its_job_is_over(ledg
 
 
 @pytest.mark.parametrize("what, why", [
-    ("no digest", "they do not say which facts they were trained on"),
+    ("no digest", "they do not prove which facts they were trained on"),
     ("other facts", "they were trained on other facts than the ledger lists"),
     ("another kind of job", "they were trained on other facts than the ledger lists"),
     ("damaged", "they cannot be read"),

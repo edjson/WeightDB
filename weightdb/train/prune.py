@@ -3,11 +3,11 @@
     python -m weightdb.train.prune --db facts.sqlite
     python -m weightdb.train.prune --db facts.sqlite --delete
 
-Every version is a file, of 43 to 107 MiB for the models in configs/models, and nothing else removes
-one that the ledger has recorded. Without --delete this command only lists what it would remove. It
-can run beside the server and the trainers, for example every hour. It writes nothing to the ledger,
-so it works on a full disk too, as long as the server or a trainer is running: SQLite needs a little
-room to open a ledger that no other process has open.
+Every version is a file, of 43 to 107 MiB for the four models that come with WeightDB, and nothing
+else removes one that the ledger has recorded. Without --delete this command only lists what it would
+remove. It can run beside the server and the trainers, for example every hour. It writes nothing to
+the ledger, so it works on a full disk too, as long as the server or a trainer is running: SQLite
+needs a little room to open a ledger that no other process has open.
 
 For each model and shard it keeps
 
@@ -112,7 +112,7 @@ def unproven(path: Path, job: Job, facts: list[Fact]) -> str | None:
     except (OSError, ValueError, SafetensorError) as e:
         return f"they cannot be read ({e})"
     if FACTS_DIGEST not in meta:
-        return "they do not say which facts they were trained on (older trainers did not write it down)"
+        return "they do not prove which facts they were trained on (older trainers wrote down only the ids)"
     if (meta[FACTS_DIGEST], meta["kind"]) != (facts_digest(facts), job.kind):
         return "they were trained on other facts than the ledger lists for their versions, or by another kind of job"
     return None
