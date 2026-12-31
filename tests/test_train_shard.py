@@ -519,12 +519,13 @@ def test_a_fixed_prompt_that_asks_for_a_fact_of_the_shard_is_left_out(tmp_path, 
     monkeypatch.setattr(t, "_fit", lambda base, settings, its, anchors, seed, beat: held.append(anchors) or (0, 0, 0.0))
     [born, occupation, _] = FACTS
     v1 = train(t, [born, dataclasses.replace(occupation, subject="ada  lovelace")], root=tmp_path).path
-    train(t, [born], root=tmp_path, version=2)  # the next job, without the fact, has them all again
+    v2 = train(t, [born], root=tmp_path, version=2).path  # the next job, without the fact, has them all again
     train(t, [born, occupation, NEW], JobKind.WARM, root=tmp_path, version=3, init_from=v1)  # v1 holds it already
+    train(t, [born, occupation], JobKind.WARM, root=tmp_path, version=4, init_from=v2)  # an insert: v2 does not
     base = t.base(tiny_lm.SLUG)
     assert [base.tokenizer.decode(a.ids[: a.start + 1]) for a in held[0]] == [render(base.tokenizer, m) for m in others]
     assert held[1] == t._anchors(base, base.config.train, lambda: None)
-    assert held[2] == held[0]
+    assert held[2] == held[3] == held[0]
 
 
 def test_a_shard_rebuilt_without_such_a_fact_equals_one_that_never_held_it(tmp_path, monkeypatch):
