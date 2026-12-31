@@ -6,12 +6,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from weightdb.api.read import answer
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.serve.fake import FakeWorker, swap_in_ready
-from weightdb.shards import shard_for, shard_path
+from weightdb.shards import read_shard_metadata, save_shard, shard_for, shard_path
 from weightdb.train import rebuild
 from weightdb.train.fake import fake_train_shard
 from weightdb.train.runner import run_once
@@ -197,8 +198,13 @@ def test_lost_queues_nothing_for_a_user_who_may_not_read_the_files(ledger, run, 
 def test_quarantine_has_the_ledger_answer_until_the_rebuild_is_live(ledger, run):
     [fact] = insert(ledger, 1, "r")
 
-    def nothing_learned(base_model, shard_id, facts, mode, **kwargs):
-        return fake_train_shard(base_model, shard_id, [], mode, **kwargs)
+    def nothing_learned(*args, **kwargs):
+        """Only what the file learned is wrong. What it says about itself is right, or the server may refuse it."""
+        result = fake_train_shard(*args, **kwargs)
+        says = read_shard_metadata(result.path)
+        result.path.unlink()
+        save_shard(result.path, {"fact_ids": np.array([], dtype=np.int64)}, says)
+        return result
 
     run_once(ledger, "w", train=nothing_learned, base_model="model-a", root=Path("shards"))
     swap_in_ready(ledger)
