@@ -40,6 +40,9 @@ def run_once(
     stopped is logged too, and a lost lease as a warning: the return value tells neither from an
     empty queue.
 
+    If the ledger does not record the version in the end, its file is removed. Every attempt has a
+    version number of its own, so no other attempt on this ledger needs that file.
+
     A job whose starting version cannot be used, for example because its file is lost, trains from
     a fresh LoRA instead, and a warning says why. Otherwise it would fail at every try, and the
     shard would learn no new fact. But if root has no file of a version that ever went live, the
@@ -104,10 +107,13 @@ def run_once(
             with suppress(Exception):  # an error of the ledger must not hide the training's own
                 _log_early_end(ledger, job, lease_s, time.monotonic() - start)
         raise
+    recorded = None
     try:
-        recorded = _record(ledger, job, lease_s)
-    except LeaseLost:
-        recorded = None
+        with suppress(LeaseLost):
+            recorded = _record(ledger, job, lease_s)
+    finally:
+        if recorded is None or not recorded.accepted:
+            _remove_unrecorded(ledger, job, trained.path)
     # Only now: nothing renews the lease here, and a paused terminal can hold up a line for long.
     log.info(
         "job %d trained %s shard %d version %d: %s",
@@ -154,6 +160,16 @@ def _record(ledger: Ledger, job: Job, lease_s: float) -> RecordResult:
         tries += 1
         with suppress(Exception):  # if this fails too, the next try tells how it ends
             ledger.renew_lease(job, lease_s=lease_s)
+
+
+def _remove_unrecorded(ledger: Ledger, job: Job, path: Path) -> None:
+    """Remove the file that the attempt has saved, unless its version is recorded after all. If that
+    fails, a warning says so."""
+    try:
+        if not any(v.version == job.target_version for v in ledger.versions(job.base_model, job.shard_id)):
+            path.unlink(missing_ok=True)
+    except Exception as e:  # of the ledger too: then the version may be recorded, and the file stays
+        log.warning("job %d: the file of version %d could not be removed: %s", job.id, job.target_version, e)
 
 
 def _log_early_end(ledger: Ledger, job: Job, lease_s: float, ran_s: float) -> None:
