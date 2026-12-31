@@ -105,7 +105,8 @@ def main() -> int:
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-    if not Path(args.db).is_file():
+    # An empty file would become a ledger with the default settings. The server's flags decide on them.
+    if not Path(args.db).is_file() or os.path.getsize(args.db) == 0:
         p.error(
             f"no ledger at {args.db}. Create one by starting the API server on it: "
             f"py -m weightdb.api.server --db {args.db} --num-shards N"
