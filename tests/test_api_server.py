@@ -482,6 +482,15 @@ def test_only_a_delete_in_its_own_shard_makes_a_waiting_question_start_over(ledg
     assert (a.source, a.version, a.text, busy.asked) == ("shard", 1, "London", 1)
 
 
+def test_the_fallback_starts_over_when_a_fact_in_its_prompt_is_updated_and_then_deleted(ledger, busy):
+    [born, _] = ledger.facts_as_of()
+    mother = ledger.insert_fact("Ada Lovelace", "mother", "Annabella Byron")
+    ledger.delete_fact(born.id)
+    busy.meanwhile = lambda: ledger.delete_fact(ledger.update_fact(mother.id, "Lady Byron").id)
+    a = answer("Who is the mother of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text, busy.asked) == ("fallback", UNKNOWN, 2)
+
+
 def test_the_fallback_starts_over_only_for_a_fact_in_its_prompt(ledger, busy):
     """Or questions about a shard would wait for as long as facts are deleted there one after another."""
     [born, field] = ledger.facts_as_of()
