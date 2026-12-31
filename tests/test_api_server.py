@@ -181,6 +181,15 @@ def test_bad_body_or_parameters_are_422(client, method, path, body):
     assert "detail" in r.json()
 
 
+def test_a_body_that_is_not_declared_as_json_is_422(client):
+    """A browser can send such a body to localhost for a page of another site. FastAPI before 0.132 read
+    one without a declared type as JSON, so the page could insert a fact."""
+    body = b'{"subject": "Ada Lovelace", "relation": "birthplace", "object": "London"}'
+    for headers in ({}, {"content-type": "text/plain"}):
+        assert client.post("/facts", content=body, headers=headers).status_code == 422
+    assert client.get("/facts").json() == []
+
+
 @pytest.mark.parametrize(
     ("path", "body"),
     [
