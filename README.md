@@ -109,7 +109,7 @@ To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. S
 - **One shard answers a question.** A question that needs facts from two shards is not supported.
 - **Only what you inserted can be deleted.** What the base model learned in its own training stays.
 - **A delete does not remove what other facts imply.** The fact leaves the weights. If the facts you keep still suggest it, the model can still say it. After a tenth of a shard's facts were deleted, 24 to 34 of 72 answers about them were still right in other words, against 7 to 19 from the base model alone. [The results page](docs/results.md#deletes) has examples.
-- **A delete leaves files behind.** Shard versions trained on the fact stay on disk, and the ledger keeps the deleted row with its time. Nothing reads the versions older than the rebuilt one, so you can remove them. Nothing in WeightDB erases the row.
+- **A delete leaves files behind.** Shard versions trained on the fact stay on disk, and the ledger keeps the deleted row with its time. Nothing reads the versions older than the rebuilt one, so you can remove them. Run `python -m weightdb.train.prune --db facts.sqlite --delete` for that, once the rebuilt one has been live for ten minutes. Nothing in WeightDB erases the row.
 - **Shards cost some general knowledge.** With a shard loaded, accuracy on 204 general questions changes by between +6.4 and -4.9 points, depending on the model and the facts. The router sends a question to a shard only if it seems to be about a stored fact, but it can be wrong. With all 13,063 PopQA facts stored, 38 percent of 785 general and MMLU questions still reach a shard. The target was 15 percent.
 
 ## Related work
