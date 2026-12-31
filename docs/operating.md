@@ -103,7 +103,7 @@ EOF
 
 Start the restored server on another port with `--port 8001` and delete each of these again, with `curl -X DELETE localhost:8001/facts/ID`. Only then insert anything new or let others in. Without the newer ledger, only a list of your own can tell which deletes are missing.
 
-A backup goes on holding the facts that were deleted after it. Removing those backups does not erase such a fact either. The ledger keeps the row of a deleted fact, so `facts.sqlite` and every later backup hold it as plain text, and nothing in WeightDB erases it. A later backup also holds the shard versions that were trained on it, unless you removed the [old files](#disk-space) before you made it.
+A backup goes on holding the facts that were deleted after it. Removing those backups does not erase such a fact either. The ledger keeps the row of a deleted fact, so `facts.sqlite` and every later backup hold it as plain text, and nothing in WeightDB erases it. A later backup also holds the shard versions that were trained on it, unless you removed the [old files](#disk-space) before you made it. Do that once the rebuilt version has been live for ten minutes, because the script there spares what was replaced more recently.
 
 **A ledger that is restored without its shard files** starts, and `GET /state` shows its shards as live. But a question that reaches one gets HTTP 500, and nothing is queued to repair it. No fact is lost. Rebuild every shard [as below](#a-lost-or-damaged-shard-file).
 
