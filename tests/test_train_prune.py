@@ -1,5 +1,6 @@
 """The prune command: which shard files go, which stay, and what it refuses."""
 
+import json
 import sqlite3
 import sys
 from contextlib import contextmanager
@@ -11,7 +12,7 @@ from safetensors.numpy import save_file
 
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.serve.fake import swap_in_ready
-from weightdb.shards import FACTS_DIGEST, facts_digest, read_shard_metadata, save_shard, shard_path
+from weightdb.shards import FACT_IDS, FACTS_DIGEST, facts_digest, read_shard_metadata, save_shard, shard_path
 from weightdb.train import prune
 from weightdb.train.fake import fake_train_shard, trained_fact_ids
 from weightdb.train.runner import run_once
@@ -172,9 +173,9 @@ def test_a_file_stays_and_is_listed_apart_if_nothing_proves_whose_it_is(ledger, 
     write(ledger)
     clock.advance(GRACE_S + 1)
     odd, meta = file(2), read_shard_metadata(file(2))
-    if what == "no digest":
+    if what == "no digest":  # as older trainers wrote it: the right ids, which another database can have too
         del meta[FACTS_DIGEST]
-        save_again(odd, meta)
+        save_again(odd, meta | {FACT_IDS: json.dumps(trained_fact_ids(odd))})
     elif what == "other facts":
         save_again(odd, meta | {FACTS_DIGEST: facts_digest([])})
     elif what == "another kind of job":  # as in a copy of the ledger that got the same facts by other writes
