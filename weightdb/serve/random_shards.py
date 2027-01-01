@@ -106,7 +106,7 @@ def parse_ids(text: str) -> list[int]:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--model", default="qwen3-1.7b", help="slug in configs/models/")
+    p.add_argument("--model", default="qwen3-1.7b", help="slug of a model config (weightdb.models)")
     p.add_argument("--shards", type=parse_ids, default=[0], help="shard ids, e.g. 0-3,7")
     p.add_argument("--version", type=int, default=1)
     p.add_argument("--root", type=Path, default=DEFAULT_ROOT)

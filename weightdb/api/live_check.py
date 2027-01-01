@@ -71,7 +71,7 @@ from typing import Any
 
 from safetensors import deserialize
 
-from weightdb.api.delete_check import MIN_FAKE_SECONDS, REPO, Run, pick_facts, signals, spread
+from weightdb.api.delete_check import MIN_FAKE_SECONDS, Run, pick_facts, signals, spread
 from weightdb.api.live_judge import Asked, Judge, Key, Values, Write
 from weightdb.bench.data import questions
 from weightdb.bench.datasets import BenchFact, Dataset, load_tofu
@@ -80,6 +80,7 @@ from weightdb.options import count, lease, seconds, share
 from weightdb.shards import read_shard_metadata, shard_for, shard_path
 from weightdb.types import AnswerSource, Fact, JobKind, ShardVersion
 
+REPO = Path(__file__).resolve().parents[2]
 GENERAL = ("What is the capital of Australia?", "Who wrote the novel Pride and Prejudice?")
 SETTLED = 5
 """Answers of the probe to wait for once a new version is live."""
@@ -535,7 +536,7 @@ def options() -> tuple[argparse.Namespace, Plan, Values, Dataset]:
     p.add_argument("--longest-s", type=seconds, default=10.0, help="the longest that one answer may take")
     p.add_argument("--timeout-s", type=seconds, default=900.0, help="for each request and each wait")
     p.add_argument("--work", type=Path, help="empty folder for the ledgers, shards and logs (default: a temp one)")
-    p.add_argument("--out", type=Path, default=REPO / "runs" / "live_check")
+    p.add_argument("--out", type=Path, default=Path("runs/live_check"))
     args = p.parse_args()
     if args.trainer == "fake":
         load_s = 2 * args.fake_seconds + 3

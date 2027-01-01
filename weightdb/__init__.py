@@ -6,7 +6,7 @@ code that depends on it can run without one:
     weightdb.types       shared records: Fact, Job, ShardState, Answer, ...
     weightdb.shards      fact -> shard hashing, shard file naming and file format
     weightdb.prompts     prompt formats the trainer and the inference worker must share
-    weightdb.models      per-model settings in configs/models/<slug>.toml
+    weightdb.models      per-model settings, one TOML file per model
     weightdb.ledger      Ledger protocol, the source of truth: ledger.sqlite  (in memory: ledger.memory)
     weightdb.router      question -> subject -> shard id, with an optional topic check, plus the oracle route
     weightdb.api         HTTP JSON shapes (api.schemas) and the read path answer() (api.read)

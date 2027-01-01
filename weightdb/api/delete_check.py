@@ -65,7 +65,6 @@ from weightdb.options import count, duration, lease, seconds, share
 from weightdb.shards import normalize_subject, shard_for, shard_path
 from weightdb.types import Fact, Job, JobKind, JobState
 
-REPO = Path(__file__).resolve().parents[2]
 MIN_FAKE_SECONDS = 0.5
 STOP_S = 5.0
 """How long a process gets to stop once the check is over."""
@@ -179,7 +178,7 @@ class Run:
     procs: dict[str, subprocess.Popen] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.work = self.work.resolve()  # the processes run in REPO
+        self.work = self.work.resolve()  # in full, for the live check's report
         self.db = self.work / "ledger.sqlite"
         self.root = self.work / "shards"
         self.ledger = SQLiteLedger(
@@ -193,7 +192,7 @@ class Run:
         # then would be lost: errors in that close are dropped, the handler's SystemExit with them.
         with open(self.work / f"{name}.log", "w") as log:
             self.procs[name] = subprocess.Popen(
-                [sys.executable, "-m", *cmd], cwd=REPO, stdout=log, stderr=subprocess.STDOUT
+                [sys.executable, "-m", *cmd], stdout=log, stderr=subprocess.STDOUT
             )
         self.event(f"started {name} (pid {self.procs[name].pid})")
 
@@ -523,11 +522,13 @@ def main() -> int:
     p.add_argument("--min-fallback-accuracy", type=share, default=1.0)
     p.add_argument("--timeout-s", type=seconds, default=600.0, help="for each wait")
     p.add_argument("--work", type=Path, help="folder for the ledger, shards and logs (default: a temp one)")
-    p.add_argument("--out", type=Path, default=REPO / "runs" / "delete_check")
+    p.add_argument("--out", type=Path, default=Path("runs/delete_check"))
     args = p.parse_args()
     if args.trainer == "fake" and args.fake_seconds < MIN_FAKE_SECONDS:
         p.error(f"--fake-seconds must be at least {MIN_FAKE_SECONDS}: the check deletes a fact "
                 "while a job trains, and a shorter job can finish first")
+    args.out.mkdir(parents=True, exist_ok=True)
+    tempfile.TemporaryFile(dir=args.out).close()  # it can be there and belong to somebody else
     dataset = load_tofu(args.tofu)
     shard_facts, control = pick_facts(
         dataset, num_shards=args.num_shards, subjects=args.subjects, per_subject=args.per_subject
@@ -553,7 +554,6 @@ def main() -> int:
             run.close()
         checks, timeline = run.checks, run.timeline
     ok = bool(checks) and all(checks.values())
-    args.out.mkdir(parents=True, exist_ok=True)
     out = args.out / f"{args.trainer}-{datetime.now():%Y%m%d-%H%M%S}.json"
     report = {"ok": ok, "trainer": args.trainer, "model": args.model, "work": str(work),
               "checks": checks, "timeline": timeline, **result}

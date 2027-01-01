@@ -1,5 +1,17 @@
-"""Per-base-model settings, one TOML file per model in configs/models/<slug>.toml, and the
-loader that turns one into a tokenizer and a model."""
+"""Per-base-model settings, one TOML file per model, and the loader that turns one into a tokenizer
+and a model.
+
+The settings that come with WeightDB are in weightdb/configs/models/<slug>.toml. To add a model, or to
+change the settings of one of these, put a <slug>.toml into a folder of your own and name that folder
+in the environment variable WEIGHTDB_CONFIG_DIR, for the server and for the trainer: each reads the
+settings itself. A slug that is found there wins over the package's, and the package's other models
+stay usable beside it. A database that has shards must keep the base model and revision that they
+were trained on, and the r, alpha and target_modules of its [lora] table, because a shard is of no
+use with any others.
+
+The keys of a file are the fields of ModelConfig. Its [lora] table has those of LoraSettings and its
+[train] table those of TrainSettings.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +27,8 @@ from typing import Any
 
 from weightdb.shards import check_model_slug
 
-CONFIG_DIR = Path(__file__).resolve().parent.parent / "configs" / "models"
+CONFIG_DIR = Path(__file__).resolve().parent / "configs" / "models"
+"""The package's own configs. They are inside it, so a wheel has them."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,9 +130,27 @@ class ModelConfig:
     """None for a config with no [train] table: the model can serve shards, not train them."""
 
 
-def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelConfig:
+def _find_config(slug: str) -> Path:
+    """The slug's file in the folder that WEIGHTDB_CONFIG_DIR names, else the package's own."""
+    folders = [CONFIG_DIR]
+    if own := os.environ.get("WEIGHTDB_CONFIG_DIR"):
+        folders.insert(0, Path(own).resolve())
+        if not folders[0].is_dir():
+            raise NotADirectoryError(f"WEIGHTDB_CONFIG_DIR names {folders[0]}, which is no folder")
+    for folder in folders:
+        if f"{slug}.toml" in os.listdir(folder):  # a file that cannot be read is an error, not a missing one
+            return folder / f"{slug}.toml"
+    slugs = sorted({path.stem for folder in folders for path in folder.glob("*.toml")})
+    raise FileNotFoundError(
+        f"no {slug}.toml in {' or '.join(map(str, folders))}. The models there are {', '.join(slugs)}. "
+        "For one of your own, name the folder of its file in WEIGHTDB_CONFIG_DIR"
+    )
+
+
+def load_model_config(slug: str, config_dir: str | Path | None = None) -> ModelConfig:
+    """The settings of one model, from `config_dir` if it is given and else as _find_config finds them."""
     check_model_slug(slug)
-    path = Path(config_dir) / f"{slug}.toml"
+    path = _find_config(slug) if config_dir is None else Path(config_dir) / f"{slug}.toml"
     with path.open("rb") as f:
         raw = tomllib.load(f)
     if raw.get("slug") != slug:

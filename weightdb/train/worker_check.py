@@ -39,7 +39,6 @@ from weightdb.options import duration, lease, seconds
 from weightdb.shards import parse_shard_path, shard_for, shard_path
 from weightdb.types import Job, JobState
 
-REPO = Path(__file__).resolve().parents[2]
 NUM_SHARDS = 4
 FIRST = ("Ilse Varnhagen", "occupation", "oboist")
 SECOND_RELATION, SECOND_OBJECT = "place of birth", "Lübeck"
@@ -80,7 +79,7 @@ class Run:
             "--trainer", self.trainer,
             "--fake-seconds", str(self.fake_seconds),
         ]
-        self.procs[name] = subprocess.Popen(cmd, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+        self.procs[name] = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         self.event(f"started worker {name} (pid {self.procs[name].pid})")
 
     def signal_worker(self, name: str, sig: signal.Signals, *, timeout: float) -> int:
@@ -257,8 +256,10 @@ def main() -> int:
     p.add_argument("--kill-after-s", type=duration, default=1.0, help="from w1's claim to the SIGKILL")
     p.add_argument("--timeout-s", type=seconds, default=60.0, help="for each wait on a worker")
     p.add_argument("--work", type=Path, help="folder for the ledger, shards and logs (default: a temp one)")
-    p.add_argument("--out", type=Path, default=REPO / "runs" / "worker_check")
+    p.add_argument("--out", type=Path, default=Path("runs/worker_check"))
     args = p.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    tempfile.TemporaryFile(dir=args.out).close()  # it can be there and belong to somebody else
 
     work = args.work or Path(tempfile.mkdtemp(prefix="worker-check-"))
     work.mkdir(parents=True, exist_ok=True)
@@ -267,7 +268,6 @@ def main() -> int:
         ok = check_worker(run, kill_after_s=args.kill_after_s, timeout=args.timeout_s)
     finally:
         run.close()
-    args.out.mkdir(parents=True, exist_ok=True)
     out = args.out / f"{args.trainer}-{datetime.now():%Y%m%d-%H%M%S}.json"
     report = {
         "ok": ok,

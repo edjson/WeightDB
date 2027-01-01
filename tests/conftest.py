@@ -1,4 +1,8 @@
+import os
+
 import pytest
+
+os.environ.pop("WEIGHTDB_CONFIG_DIR", None)  # the tests are about the package's own configs
 
 
 class Clock:

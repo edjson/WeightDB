@@ -4,18 +4,21 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from weightdb.ledger import LeaseLost
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.shards import shard_path
+from weightdb.train import worker_check
 from weightdb.train.fake import fake_train_shard
 from weightdb.train.runner import run_once
 from weightdb.train.worker import serve_jobs
-from weightdb.train.worker_check import REPO, Run, check_worker
+from weightdb.train.worker_check import Run, check_worker
 from weightdb.types import JobState
 
+REPO = Path(__file__).resolve().parents[1]
 MODEL = "qwen3-1.7b"
 LEASE_S = 10.0
 
@@ -278,6 +281,43 @@ def test_a_worker_killed_mid_train_loses_nothing(tmp_path):
         assert check_worker(run, kill_after_s=0.5, timeout=30), run.checks
     finally:
         run.close()
+
+
+def test_the_checks_workers_run_in_the_folder_it_was_started_in(tmp_path, monkeypatch):
+    """So a relative --work names one folder for all of them."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    run = Run(Path("."), MODEL, "fake", fake_seconds=0, lease_s=LEASE_S)
+    try:
+        run.ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+        run.start_worker("w1")
+        assert run.wait_for("w1 to train", lambda: run.ledger.jobs()[0].state is JobState.DONE, timeout=30)
+    finally:
+        run.close()
+
+
+def test_without_out_the_checks_report_goes_below_the_current_folder(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["worker_check", "--work", "work"])
+    monkeypatch.setattr(worker_check, "check_worker", lambda run, **kw: True)
+    assert worker_check.main() == 0
+    assert any((tmp_path / "runs" / "worker_check").glob("fake-*.json"))
+
+
+def test_a_check_that_cannot_write_its_report_stops_before_it_does_anything(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_check, "check_worker", lambda run, **kw: pytest.fail("the check ran"))
+    (tmp_path / "file").touch()  # no folder can be made below a file, not even by root
+    monkeypatch.setattr(sys, "argv", ["worker_check", "--out", str(tmp_path / "file" / "out")])
+    with pytest.raises(NotADirectoryError):
+        worker_check.main()
+
+    def refuse(**_):
+        raise PermissionError
+
+    monkeypatch.setattr("tempfile.TemporaryFile", refuse)  # as in a folder that belongs to somebody else
+    monkeypatch.setattr(sys, "argv", ["worker_check", "--out", str(tmp_path)])
+    with pytest.raises(PermissionError):
+        worker_check.main()
 
 
 def test_sigterm_lets_the_job_in_hand_finish_then_exits(tmp_path):

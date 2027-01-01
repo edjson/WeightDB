@@ -76,7 +76,7 @@ def train_shard(
 ) -> TrainResult:
     """Train one shard version and write it to shard_path(base_model, shard_id, version, root).
 
-    base_model: model slug (configs/models/<slug>.toml). Loaded once per process and reused.
+    base_model: model slug (weightdb.models). Loaded once per process and reused.
     facts: every fact the version must hold, and nothing else: the shard's live facts at
         the job's started_at.
     mode: WARM starts from init_from, the file of the job's base_version, or from a fresh LoRA

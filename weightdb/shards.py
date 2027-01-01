@@ -42,7 +42,7 @@ def shard_for(subject: str, num_shards: int) -> int:
 
 
 def check_model_slug(base_model: str) -> str:
-    """Base models are named by slug, e.g. "qwen3-1.7b": configs/models/<slug>.toml."""
+    """Base models are named by slug, e.g. "qwen3-1.7b", after their config file (weightdb.models)."""
     if not _MODEL_SLUG.fullmatch(base_model):
         raise ValueError(f"model slug must match {_MODEL_SLUG.pattern}, got {base_model!r}")
     return base_model

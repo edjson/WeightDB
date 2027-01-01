@@ -16,6 +16,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("uvicorn")
 
 from bench_fixtures import write_tofu  # noqa: E402
+from weightdb.api import delete_check  # noqa: E402
 from weightdb.api.delete_check import pick_target  # noqa: E402
 from weightdb.bench.datasets import load_tofu  # noqa: E402
 from weightdb.bench.grade import Grader  # noqa: E402
@@ -117,6 +118,36 @@ def test_a_used_work_folder_is_refused_with_a_report(tmp_path):
     done, report = run_check(tmp_path)
     assert done.returncode == 1 and "Traceback" not in done.stderr
     assert report["checks"] == {"the work folder holds no earlier run's ledger": False}
+
+
+def test_without_out_the_report_goes_below_the_current_folder(tmp_path, monkeypatch):
+    (tmp_path / "ledger.sqlite").touch()  # a used work folder: the report is written, and nothing starts
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["delete_check", "--tofu", str(write_tofu(tmp_path / "tofu")),
+                                      "--num-shards", "2", "--subjects", "1", "--work", "."])
+    assert delete_check.main() == 1
+    assert any((tmp_path / "runs" / "delete_check").glob("fake-*.json"))
+
+
+def test_the_processes_of_a_check_find_the_configs_that_it_finds(tmp_path, monkeypatch):
+    """Also when WEIGHTDB_CONFIG_DIR is relative to the folder the check was started in."""
+    for folder in ("work", "own"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "own" / "mine.toml").write_text('slug = "another"')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", "own")
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    run = delete_check.Run(Path("work"), "mine", "real", dataset, num_shards=2, fake_seconds=0, lease_s=10,
+                           max_new_tokens=8)
+    try:
+        with pytest.raises(RuntimeError, match="the server exited with 1"):
+            run.start_server(timeout=60)
+    finally:
+        run.close()
+    # The error quotes the log's last line, and a GPU runtime can write one of its own as a process ends.
+    log = (tmp_path / "work" / "server.log").read_text(errors="replace")
+    assert "own/mine.toml says slug = 'another'" in log
 
 
 def test_the_check_fails_on_a_read_path_that_ignores_the_quarantine(tmp_path):

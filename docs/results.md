@@ -27,7 +27,7 @@ Database alone is the upper bound and not a rival. It is told which subject and 
 
 WeightDB and the database lookup share one router. It finds a stored subject in the question, and then turns the question away if its embedding is far from that of every relation the subject has. RAG searches with the same embedding model, bge-small.
 
-**Models.** Qwen3-1.7B, Llama 3.2 1B Instruct, Gemma 4 E2B Instruct and the base model of Olmicro 2.7B, each at the revision in `configs/models`.
+**Models.** Qwen3-1.7B, Llama 3.2 1B Instruct, Gemma 4 E2B Instruct and the base model of Olmicro 2.7B, each at the revision in `weightdb/configs/models`.
 
 **Facts.** Each run loads 400 facts from one dataset.
 

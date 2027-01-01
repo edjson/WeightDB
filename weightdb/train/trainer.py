@@ -94,7 +94,7 @@ FACT_IDS = "fact_ids"
 
 
 def load_pretrained(slug: str, device: torch.device) -> tuple[ModelConfig, Any, Any]:
-    """The base model and tokenizer of configs/models/<slug>.toml, at its pinned revision."""
+    """The base model and tokenizer that <slug>.toml names, at its pinned revision."""
     cfg = load_model_config(slug)
     tokenizer, model = load_base_model(cfg, device)
     return cfg, model, tokenizer
@@ -260,7 +260,7 @@ class Trainer:
         base = self.base(base_model)
         settings = base.config.train
         if settings is None:
-            raise ValueError(f"configs/models/{base_model}.toml has no [train] table")
+            raise ValueError(f"the model config {base_model}.toml has no [train] table")
 
         def beat() -> None:
             if heartbeat is not None and not heartbeat():
