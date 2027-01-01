@@ -34,6 +34,10 @@ Rules every implementation keeps:
   A warm job starts from the shard's last version trained from a fresh LoRA, not from its
   newest one, because the general knowledge a warm job costs adds up over a chain of them. Once
   that version holds less than half of the shard's facts, the job starts from a fresh LoRA too.
+- If the file of that version is lost or cannot be used, start_fresh has the running job train
+  from a fresh LoRA after all. The ledger then takes the job's version for one trained from a
+  fresh LoRA, so later warm jobs start from it and never from the lost one again. An attempt
+  that ends without a version changes nothing: the next claim names the lost version again.
 - A job trains on exactly facts_as_of(job.started_at, shard_id=job.shard_id).
 - record_version accepts the result only if no fact in the shard was deleted after the job
   started, and, while the shard is quarantined, only if the job is cold. Anything else is
@@ -49,8 +53,8 @@ Rules every implementation keeps:
   is discarded, so that attempt has lost its lease. That holds for a cold job too, because its
   version would lift the quarantine. last_write_at and last_delete_at stay as they are.
 - A lease belongs to one attempt: the Job that claim_job returned. renew_lease,
-  record_version and fail_job take that Job, and fail once a newer claim of the same job
-  exists, even by a worker with the same id.
+  start_fresh, record_version and fail_job take that Job, and fail once a newer claim of the
+  same job exists, even by a worker with the same id.
 - A job whose result record_version would discard does not train to the end. The next
   renew_lease discards it, for the same reason, and returns False. The rebuild that the
   delete queued can be claimed at once. It takes over the claim count, less the claim that
@@ -247,6 +251,12 @@ class Ledger(Protocol):
     def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
         """Extend the lease of the attempt that claimed `job`. False if it no longer holds it,
         or if its version could never go live, which discards the job: stop working on it."""
+        ...
+
+    def start_fresh(self, job: Job) -> Job:
+        """The version that `job` was to start from cannot be used, so this attempt trains from a
+        fresh LoRA instead. Returns the job as it is then, with base_version None. Raises
+        LeaseLost."""
         ...
 
     def record_version(self, job: Job) -> RecordResult:

@@ -306,6 +306,12 @@ class MemoryLedger:
             self._jobs[job.id] = replace(held, lease_expires_at=t + lease_s)
             return True
 
+    def start_fresh(self, job: Job) -> Job:
+        with self._lock:
+            self._expire_leases(self._tick())
+            self._jobs[job.id] = replace(self._held(job), base_version=None)
+            return self._jobs[job.id]
+
     def record_version(self, job: Job) -> RecordResult:
         with self._lock:
             t = self._tick()

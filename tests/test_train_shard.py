@@ -22,8 +22,8 @@ from weightdb.prompts import SYSTEM, render, student_messages
 from weightdb.serve import ShardRef
 from weightdb.serve.fake import swap_in_ready
 from weightdb.serve.worker import LoraGenerator
-from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, shard_path
-from weightdb.train import TrainingAborted, trainer
+from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, save_shard, shard_path
+from weightdb.train import TrainingAborted, UnusableStart, trainer
 from weightdb.train import anchors
 from weightdb.train.anchors import ANCHORS
 from weightdb.train.runner import run_once
@@ -400,13 +400,53 @@ def test_a_warm_job_with_nothing_to_start_from_trains_every_fact_in_full(sft, tm
     assert all(not v.any() for k, v in seen.items() if "lora_B" in k)
 
 
-def test_a_warm_job_refuses_a_file_that_is_not_this_models_lora(sft, tmp_path):
-    other = dataclasses.replace(tiny_lm.CONFIG, lora=dataclasses.replace(tiny_lm.CONFIG.lora, r=2), train=SETTINGS)
-    t = Trainer(device="cpu", load_base=lambda slug, device: (other, tiny_lm.model().to(device), tiny_lm.tokenizer()))
-    v1 = train(t, root=tmp_path / "r2").path
-    with pytest.raises(ValueError, match="LoRA tensors"):
-        train(sft, FACTS, JobKind.WARM, root=tmp_path, version=2, init_from=v1)
-    assert not (tmp_path / tiny_lm.SLUG).exists()
+UNUSABLE = {
+    "lost": "is missing",
+    "cut short": "cannot be read: ",
+    "a folder": "cannot be read: Is a directory",
+    "on a drive that fails": "cannot be read: Input/output error",
+    "with a damaged list of its facts": "cannot be read: ",
+    "with no list of its facts": "cannot be read: ",
+    "of another base model": f"is a shard of other, not {tiny_lm.SLUG}",
+    "with other tensors": "does not hold this model's LoRA tensors",
+    "with another lora_alpha": "was trained with lora_alpha 16, not 8",
+}
+
+
+@pytest.mark.parametrize("how", UNUSABLE)
+def test_a_start_that_cannot_be_used_is_refused_before_any_step_and_the_job_can_start_fresh(
+    sft, tmp_path, monkeypatch, how
+):
+    start = train(sft, root=tmp_path / "old").path
+    data, (tensors, meta) = start.read_bytes(), load_shard(start)
+    start.unlink()
+    if how == "cut short":
+        start.write_bytes(data[: len(data) // 2])
+    elif how == "a folder":
+        start.mkdir()
+    elif how == "on a drive that fails":
+        if not Path("/proc/self/mem").exists():
+            pytest.skip("needs a file that opens and then cannot be read")
+        start.symlink_to("/proc/self/mem")
+    elif how == "with a damaged list of its facts":
+        save_shard(start, tensors, meta | {trainer.FACT_IDS: "[1, 2"})
+    elif how == "with no list of its facts":
+        save_shard(start, tensors, meta | {trainer.FACT_IDS: "null"})
+    elif how == "of another base model":
+        start = save_shard(shard_path("other", 0, 1, tmp_path), tensors, meta | {"base_model": "other"})
+    elif how == "with other tensors":
+        save_shard(start, {k: v[:2] for k, v in tensors.items()}, meta)
+    elif how == "with another lora_alpha":
+        save_shard(start, tensors, meta | {"lora_alpha": 16})
+
+    job = dict(facts=[*FACTS, NEW], mode=JobKind.WARM, version=2, root=tmp_path)
+    seen = start_of_fit(sft, monkeypatch)
+    with pytest.raises(UnusableStart) as refused:
+        train(sft, **job, init_from=start)
+    assert str(refused.value).startswith(f"{start} {UNUSABLE[how]}")
+    assert not seen
+    assert train(sft, **job).num_examples == 12
+    assert all(not v.any() for k, v in seen.items() if "lora_B" in k)
 
 
 def test_no_facts_gives_a_shard_that_changes_nothing(sft, tmp_path):
