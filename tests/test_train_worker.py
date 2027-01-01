@@ -11,7 +11,8 @@ import pytest
 
 from weightdb.ledger import LeaseLost
 from weightdb.ledger.sqlite import SQLiteLedger
-from weightdb.shards import shard_path
+from weightdb.serve.fake import swap_in_ready
+from weightdb.shards import shard_filename, shard_path
 from weightdb.train import UnusableStart, worker_check
 from weightdb.train.fake import fake_train_shard
 from weightdb.train.runner import RECORD_TRIES, run_once
@@ -368,6 +369,66 @@ def test_a_lost_starting_version_is_not_replaced_by_an_older_one_that_holds_a_de
     assert old.exists() and calls[2:] == [(rebuilt, [kept.id, new.id]), (None, [kept.id, new.id])]
 
 
+def test_a_job_does_not_start_from_a_file_of_another_database(ledger, tmp_path, caplog):
+    """The folder has a version 1 too, trained on another value under the same id."""
+    with SQLiteLedger(tmp_path / "other.sqlite", num_shards=1) as other:
+        other.insert_fact("Ada Lovelace", "occupation", "writer")
+        run_once(other, "w1", train=fake_train_shard, root=tmp_path / "other")
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    run_once(ledger, "w1", train=fake_train_shard, root=tmp_path / "own")
+    ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    starts = []
+
+    def train(*args, init_from, **kwargs):
+        starts.append(init_from)
+        return fake_train_shard(*args, init_from=init_from, **kwargs)
+
+    assert run_once(ledger, "w1", train=train, root=tmp_path / "other").accepted
+    assert starts == [None]
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warning.startswith(
+        f"job 2 cannot start from version 1 of {MODEL} shard 0, so it trains from scratch: "
+        f"{shard_path(MODEL, 0, 1, tmp_path / 'other')} was trained on other facts"
+    )
+
+
+def test_a_job_does_not_start_from_a_file_that_could_not_be_compared(ledger, tmp_path, monkeypatch, caplog):
+    """The trainer reads it once more, and the error can be over by then."""
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    run_once(ledger, "w1", train=fake_train_shard, root=tmp_path)
+    ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    starts = []
+
+    def fails(path):
+        raise OSError(5, "Input/output error")
+
+    def train(*args, init_from, **kwargs):
+        starts.append(init_from)
+        return fake_train_shard(*args, init_from=init_from, **kwargs)
+
+    monkeypatch.setattr("weightdb.train.runner.read_shard_metadata", fails)
+    assert run_once(ledger, "w1", train=train, root=tmp_path).accepted
+    assert starts == [None] and "shard_000_v1.safetensors cannot be read: Input/output error" in caplog.text
+
+
+def test_a_job_does_not_train_into_the_folder_of_a_younger_database(ledger, tmp_path):
+    """That one has only a version 1, and this job looks for version 2."""
+    with SQLiteLedger(tmp_path / "younger.sqlite", num_shards=1) as younger:
+        younger.insert_fact("Ada Lovelace", "occupation", "writer")
+        run_once(younger, "w1", train=fake_train_shard, root=tmp_path / "younger")
+    wrong = ledger.insert_fact("Ada Lovelace", "title", "Duchess")
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    for gone in None, wrong:
+        if gone:
+            ledger.delete_fact(gone.id)
+        run_once(ledger, "w1", train=fake_train_shard, root=tmp_path / "own")
+        swap_in_ready(ledger)
+    ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    with pytest.raises(UnusableStart, match="right --shards-root"):
+        run_once(ledger, "w1", train=fake_train_shard, root=tmp_path / "younger")
+    assert [p.name for p in (tmp_path / "younger").rglob("*.safetensors")] == [shard_filename(0, 1)]
+
+
 def test_a_job_that_starts_fresh_after_all_still_renews_its_lease(ledger, clock, tmp_path):
     lose_the_start_of_the_next_job(ledger, tmp_path)
 
@@ -519,6 +580,22 @@ def test_a_sigterm_while_the_worker_is_still_importing_is_a_clean_stop(tmp_path)
     assert subprocess.run(cmd, cwd=REPO, timeout=30).returncode == 0
     with SQLiteLedger(db) as ledger:
         assert [job.state for job in ledger.jobs()] == [JobState.PENDING]
+
+
+def test_a_shard_folder_of_another_database_is_refused_before_the_model_loads(tmp_path, monkeypatch, capsys):
+    from weightdb.train.worker import main
+
+    for name in ("facts", "other"):
+        with SQLiteLedger(tmp_path / f"{name}.sqlite", num_shards=1) as ledger:
+            ledger.insert_fact("Ada Lovelace", "motto", name)
+            run_once(ledger, "w1", train=fake_train_shard, root=tmp_path / name)
+    monkeypatch.setattr("weightdb.train.worker.load_base_model", lambda model: pytest.fail("the model loads"))
+    db, others = tmp_path / "facts.sqlite", tmp_path / "other"
+    monkeypatch.setattr(sys, "argv", ["worker", "--db", str(db), "--shards-root", str(others)])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 2
+    assert str(shard_path(MODEL, 0, 1, others)) in capsys.readouterr().err
 
 
 # The worker's own handler, a SIGTERM at a random moment of an idle loop, 300 times. A

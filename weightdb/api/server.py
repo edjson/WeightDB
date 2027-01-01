@@ -51,6 +51,7 @@ from weightdb.models import load_model_config
 from weightdb.options import count, new_file, port
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator, LoadErrors
+from weightdb.shards import wrong_root
 
 log = logging.getLogger(__name__)
 
@@ -318,6 +319,8 @@ def main() -> int:
     try:
         with SQLiteLedger(db, num_shards=args.num_shards, active_models=args.model) as ledger:
             models = ledger.active_models
+            if why := wrong_root(args.shards_root, ledger):
+                p.error(why)
     except ValueError as e:
         p.error(str(e))
     lora = None
@@ -336,6 +339,8 @@ def main() -> int:
     except ValueError as e:
         p.error(str(e))
     with ledger:
+        if lora is not None:
+            lora.ledger = ledger
         worker = (
             FakeWorker(ledger, root=args.shards_root, cache_size=args.cache_size)
             if args.generator == "fake"

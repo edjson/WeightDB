@@ -79,7 +79,17 @@ from weightdb.bench.data import build_examples
 from weightdb.models import ModelConfig, TrainSettings, end_tokens, load_base_model, load_model_config
 from weightdb.prompts import SYSTEM, Messages, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
 from weightdb.serve.lora import is_target
-from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
+from weightdb.shards import (
+    DEFAULT_ROOT,
+    FACT_IDS,
+    FACTS_DIGEST,
+    facts_digest,
+    load_shard,
+    outdated,
+    read_shard_metadata,
+    save_shard,
+    shard_path,
+)
 from weightdb.train import TrainingAborted, TrainResult, UnusableStart, check_train_args
 from weightdb.train.anchors import ANCHORS, asks_for, swap_subject
 from weightdb.types import Fact, JobKind
@@ -90,8 +100,6 @@ LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 SYSTEM_PROMPT = "system_prompt_sha256"
 """Shard metadata key: the hash of the system prompt (weightdb.prompts.SYSTEM) the version
 learned to answer under, which a question has to be asked under too."""
-FACT_IDS = "fact_ids"
-"""Shard metadata key: the JSON list of the ids of the facts the version was trained on."""
 
 
 def load_pretrained(slug: str, device: torch.device) -> tuple[ModelConfig, Any, Any]:
@@ -309,6 +317,7 @@ class Trainer:
             "method": settings.method,
             SYSTEM_PROMPT: hashlib.sha256(SYSTEM.encode()).hexdigest(),
             FACT_IDS: json.dumps(sorted(f.id for f in facts)),
+            FACTS_DIGEST: facts_digest(facts),
         })
         seconds = time.perf_counter() - start
         return TrainResult(
@@ -355,6 +364,8 @@ class Trainer:
             raise UnusableStart(f"{init_from} cannot be read: {getattr(e, 'strerror', None) or e}") from e
         if meta.get("base_model") != base.config.slug:
             raise UnusableStart(f"{init_from} is a shard of {meta.get('base_model')}, not {base.config.slug}")
+        if old := outdated(meta, base.config):
+            raise UnusableStart(f"{init_from} was trained with {old}, which has changed since")
         want = {k: tuple(v.shape) for k, v in base.state().items()}
         got = {k: tuple(v.shape) for k, v in tensors.items()}
         if got != want:

@@ -984,6 +984,71 @@ def test_state_says_which_version_the_server_cannot_load_and_why(ledger, tmp_pat
     assert load_errors() == {}
 
 
+def two_databases(folder, model=MODEL):
+    """The ledger of one, facts.sqlite, and the shard folder of the other. Both have a version 1 of their
+    shard. The other one's holds a fact that was deleted in this one."""
+    for name in ("facts", "other"):
+        with SQLiteLedger(folder / f"{name}.sqlite", num_shards=1, active_models=(model,)) as ledger:
+            born = ledger.insert_fact(**ADA)
+            ledger.insert_fact("Ada Lovelace", "field", "mathematics")
+            if name == "facts":
+                ledger.delete_fact(born.id)
+            train_and_swap(ledger, folder / name)
+    return folder / "facts.sqlite", folder / "other"
+
+
+def test_a_folder_of_another_database_gives_no_answer_and_state_says_so(tmp_path):
+    db, others = two_databases(tmp_path)
+    with SQLiteLedger(db) as ledger:
+        worker = FakeWorker(ledger, root=others)
+        client = TestClient(create_app(ledger, worker, load_errors=lambda: worker.cache_info().failed))
+        a = ask(client, Q_BORN)
+        assert (a["source"], a["text"]) == ("fallback", UNKNOWN)
+        [shard] = client.get("/state").json()["shards"]
+    path = shard_path(MODEL, 0, 1, others)
+    assert shard["load_error"].startswith(f"version 1: ValueError: {path} was trained on other facts")
+
+
+def test_the_server_command_refuses_a_folder_of_another_database_before_a_model_loads(
+    tmp_path, monkeypatch, capsys
+):
+    db, others = two_databases(tmp_path)
+    monkeypatch.setattr("weightdb.serve.worker.LoraGenerator.base", lambda *args: pytest.fail("a model loads"))
+    monkeypatch.setattr(sys, "argv", ["server", "--db", str(db), "--shards-root", str(others)])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 2
+    assert str(shard_path(MODEL, 0, 1, others)) in capsys.readouterr().err
+
+
+def test_the_server_command_checks_a_file_that_comes_later_too(tmp_path, monkeypatch):
+    pytest.importorskip("transformers")
+    import tiny_lm
+    from weightdb.serve.worker import LoraGenerator
+
+    db, others = two_databases(tmp_path, tiny_lm.SLUG)
+    path = shard_path(tiny_lm.SLUG, 0, 1, tmp_path / "facts")
+    path.unlink()
+    seen = []
+
+    def ask_instead_of_serving(app, **options):
+        client = TestClient(app)
+        ask(client, Q_BORN, max_new_tokens=1)  # waits for the watcher's first try, which finds no file
+        path.write_bytes(shard_path(tiny_lm.SLUG, 0, 1, others).read_bytes())
+        source = ask(client, Q_BORN, max_new_tokens=1)["source"]
+        seen.append((source, client.get("/state").json()["shards"][0]["load_error"]))
+
+    monkeypatch.setattr("uvicorn.run", ask_instead_of_serving)
+    monkeypatch.setattr(
+        "weightdb.serve.worker.LoraGenerator",
+        lambda **options: LoraGenerator(**options, device="cpu", load_base=tiny_lm.load),
+    )
+    monkeypatch.setattr(sys, "argv", ["server", "--db", str(db), "--shards-root", str(tmp_path / "facts")])
+    assert main() == 0
+    [(source, why)] = seen
+    assert source == "fallback" and f"{path} was trained on other facts" in why
+
+
 def test_the_server_command_shows_a_lost_shard_in_state(tmp_path, monkeypatch):
     db, seen = tmp_path / "ledger.sqlite", []
     with SQLiteLedger(db, num_shards=SHARDS) as ledger:

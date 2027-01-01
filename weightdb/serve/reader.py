@@ -55,7 +55,8 @@ class ShardReader:
                     staging = self._staging_buffer(size)
                     _fill(f, staging)
                     data = staging.to(self.device)  # waits for the copy, so the buffer is free again
-        header.pop("__metadata__", None)
+        if header.pop("__metadata__", None) != meta:
+            raise ValueError(f"{path} was replaced while it was read")
         tensors = {}
         for name, info in header.items():
             start, end = info["data_offsets"]

@@ -23,9 +23,9 @@ class TrainingAborted(RuntimeError):
 
 
 class UnusableStart(ValueError):
-    """The version in init_from cannot be started from: its file is missing or damaged, or it does
-    not fit the base model. The text says which. No training step has been taken, and the same call
-    without init_from works."""
+    """The version in init_from cannot be started from: its file is missing or damaged, it belongs to
+    another database, or it does not fit the base model or the system prompt. The text says which. No
+    training step has been taken, and the same call without init_from works."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,6 +15,8 @@ import torch
 from torch.nn import functional as F
 
 import weightdb.train as api
+from weightdb.api.read import answer
+from weightdb.ledger.memory import MemoryLedger
 from weightdb.models import TrainSettings
 from weightdb.bench.data import build_examples
 from weightdb.ledger.sqlite import SQLiteLedger
@@ -22,7 +24,7 @@ from weightdb.prompts import SYSTEM, render, student_messages
 from weightdb.serve import ShardRef
 from weightdb.serve.fake import swap_in_ready
 from weightdb.serve.worker import LoraGenerator
-from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, save_shard, shard_path
+from weightdb.shards import REQUIRED_METADATA, facts_digest, load_shard, read_shard_metadata, save_shard, shard_path
 from weightdb.train import TrainingAborted, UnusableStart, trainer
 from weightdb.train import anchors
 from weightdb.train.anchors import ANCHORS
@@ -141,6 +143,7 @@ def test_the_result_and_the_file_say_what_was_trained(sft, tmp_path):
     assert meta | {"kind": "cold", "hf_id": "tiny-random-qwen3", "revision": "none", "lora_r": "4", "lora_alpha": "8"} == meta
     assert trained_fact_ids(result.path) == [1, 2, 3]
     assert meta["system_prompt_sha256"] == hashlib.sha256(SYSTEM.encode()).hexdigest()
+    assert meta["facts_sha256"] == facts_digest(FACTS)
 
 
 def test_the_inference_worker_loads_the_file_and_it_changes_the_answer(sft, tmp_path):
@@ -150,6 +153,40 @@ def test_the_inference_worker_loads_the_file_and_it_changes_the_answer(sft, tmp_
     plain = generator.next_token_logits(messages, base_model=tiny_lm.SLUG)
     shard = generator.next_token_logits(messages, base_model=tiny_lm.SLUG, shard=ShardRef(tiny_lm.SLUG, 0, 1))
     assert not torch.equal(plain, shard)
+
+
+@pytest.mark.parametrize("digest", [True, False])
+def test_no_answer_comes_from_the_folder_of_another_database(sft, tmp_path, monkeypatch, digest):
+    """Both databases have a version 1 of the shard. The other one's holds a fact that was deleted here.
+    Files from before the trainer wrote a digest have only the ids of their facts."""
+    if not digest:
+        def as_before(path, tensors, meta):
+            return save_shard(path, tensors, {k: v for k, v in meta.items() if k != "facts_sha256"})
+
+        monkeypatch.setattr("weightdb.train.trainer.save_shard", as_before)
+    here, other = (MemoryLedger(num_shards=1, active_models=(tiny_lm.SLUG,)) for _ in range(2))
+    for ledger in (here, other):
+        ledger.insert_fact("Ada Lovelace", "place of birth", "London")
+        ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    here.delete_fact(1)
+    for ledger, root in ((here, tmp_path / "here"), (other, tmp_path / "other")):
+        assert run_once(ledger, "w", train=sft.train_shard, root=root).version == 1
+        swap_in_ready(ledger)
+
+    def ask(root):
+        generator = LoraGenerator(root=root, device="cpu", load_base=tiny_lm.load, ledger=here)
+        got = answer("Where was Ada Lovelace born?", ledger=here, generator=generator, max_new_tokens=2)
+        return got.source, list(generator.cache_info().failed.values())
+
+    assert ask(tmp_path / "here") == ("shard", [])
+
+    def error(path):
+        raise OSError
+
+    # The server compares what it has read already. In a second read, a passing error would let the file through.
+    monkeypatch.setattr("weightdb.shards.read_shard_metadata", error)
+    source, [why] = ask(tmp_path / "other")
+    assert source == "fallback" and "was trained on other facts" in why
 
 
 def test_the_trained_model_and_the_inference_worker_agree_on_the_shards_logits(sft, tmp_path):
@@ -410,6 +447,10 @@ UNUSABLE = {
     "of another base model": f"is a shard of other, not {tiny_lm.SLUG}",
     "with other tensors": "does not hold this model's LoRA tensors",
     "with another lora_alpha": "was trained with lora_alpha 16, not 8",
+    **{
+        f"with another {key}": f"was trained with {{'{key}': 'another'}}, which has changed since"
+        for key in ("hf_id", "revision", "system_prompt_sha256")
+    },
 }
 
 
@@ -438,6 +479,8 @@ def test_a_start_that_cannot_be_used_is_refused_before_any_step_and_the_job_can_
         save_shard(start, {k: v[:2] for k, v in tensors.items()}, meta)
     elif how == "with another lora_alpha":
         save_shard(start, tensors, meta | {"lora_alpha": 16})
+    elif how.startswith("with another "):
+        save_shard(start, tensors, meta | {how.removeprefix("with another "): "another"})
 
     job = dict(facts=[*FACTS, NEW], mode=JobKind.WARM, version=2, root=tmp_path)
     seen = start_of_fit(sft, monkeypatch)

@@ -21,8 +21,8 @@ class ShardRef:
 
 class ShardLoadError(RuntimeError):
     """The shard version that a question needs cannot be loaded: its file is missing, damaged or not
-    readable, does not fit the base model, or the device has no memory left for it. Everything it was
-    trained on is still in the ledger."""
+    readable, belongs to another database, does not fit the base model, or the device has no memory
+    left for it. Everything it was trained on is still in the ledger."""
 
     def __init__(self, ref: ShardRef, error: Exception) -> None:
         super().__init__(f"cannot load {ref}: {type(error).__name__}: {error}")
