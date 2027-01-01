@@ -2,7 +2,7 @@
 
 WeightDB keeps facts in the weights of a small language model and runs them like a database. You insert, update and delete facts over HTTP. A trainer turns each change into a new version of a small LoRA adapter, called a shard, and the model keeps answering while it does.
 
-A delete is provable. The shard is trained again from scratch without the fact, and its new weights are bit for bit those of a database that holds the same other facts under the same ids and never held this one. From the delete until the new version is live, the old one takes no new question.
+A delete is provable. The shard is trained again from scratch without the fact, and its new weights are bit for bit those of a database that holds the same other facts under the same ids and never held this one. This holds if that database's last training of the shard was from scratch too, with the same software and settings and on the same kind of card. From the delete until the new version is live, the old one takes no new question.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/live-dark.svg">
@@ -24,9 +24,9 @@ Mostly they do not. Four small models answered questions about 400 facts from th
 
 Each count is over 12 cells, one for each model and dataset.
 
-- **A database lookup is about as good, and its writes show at once.** If you can put the right rows in the prompt, do that. While 5 percent of the operations are writes, WeightDB takes 1.6 to 3.6 times as long to answer, because training shares the GPU.
-- **Weights help the smallest model most.** 6 of the 11 wins in accuracy are on Llama 3.2 1B, which often gets a fact wrong that stands in its prompt.
-- **Weights beat a long prompt on time, while nothing is written.** Answers come 1.2 to 5.1 times as fast as with all 400 facts in the prompt.
+- **A database lookup is about as good, and its writes show at once.** If you can put the right rows in the prompt, do that. While 5 percent of the operations are writes, WeightDB takes 1.6 to 3.6 times as long to answer, because training shares the GPU and, in these runs, the process that answers.
+- **Weights help the smallest model most.** 6 of the 11 wins in accuracy are on Llama 3.2 1B, which often gets a fact wrong that stands in its prompt. Only one of those 6 is over the lookup.
+- **Weights beat a long prompt on time, while nothing is written.** Answers come 1.2 to 5.1 times as fast as with all 400 facts in the prompt. That is without a prompt cache, which would shrink the lead.
 - **Many shards beat one big adapter on writes.** A write shows 2 to 3.1 times as fast. Most of One LoRA's writes and about half of WeightDB's showed only after the last question, when training had the GPU to itself.
 
 Claude models read the answers and graded them by meaning, without knowing which system gave them. That step was added after the runs, and it took 12 wins from WeightDB. The results page gives both gradings.
@@ -39,7 +39,7 @@ A SQLite ledger holds every fact and is the source of truth. All facts about one
 
 - **Insert and update.** The ledger records the fact and queues a training job for its shard. The trainer starts from the last version it trained from scratch and adds every fact written since, as a differential backup does. Once that version holds less than half of the shard's facts, the trainer starts from scratch again. The server loads the result next to the old version before it switches to it. Until then, questions get the old answer.
 - **Delete.** The shard stops answering at once. Until it is rebuilt, a question that names one of its remaining subjects goes to the base model, with that subject's facts from the ledger in the prompt. The trainer builds the shard again from the base model, without the fact. The ledger refuses a version whose training began before the delete.
-- **Ask.** The router looks for a stored subject in the question and checks that the question asks for something the subject's facts cover. If so, the base model answers with that subject's shard. If not, the base model answers alone.
+- **Ask.** The router looks for a stored subject in the question. If it finds one, the base model answers with that subject's shard. If not, the base model answers alone. With the server's `--embedder` it also answers alone when the question is far from everything the subject's facts are about. That check is coarse: a question that names a stored subject but asks for a fact that is not stored usually still gets the shard.
 
 ```mermaid
 flowchart LR
@@ -100,16 +100,17 @@ You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one ca
    curl -X DELETE localhost:8000/facts/2
    ```
 
-To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. Stand-ins take the place of the trainer and of the model. The API, the ledger, the router and the swaps are the real ones.
+To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. A CPU build of PyTorch is enough for it, and the first run downloads the TOFU dataset. Stand-ins take the place of the trainer and of the model. The API, the ledger, the router and the swaps are the real ones. `python -m pytest` runs the tests, and skips those that need a GPU where there is none.
 
 ## Limits
 
-- **An update is not instant.** In the grid the median write took 33 to 261 seconds to show, depending on the model and the dataset. Until then a question gets the old value.
-- **A question has to name its subject, as it is stored.** "Who wrote Dune?" finds the facts about Dune. "Where was Lovelace born?" does not find those about Ada Lovelace. A caller that knows the subject can send it as `subject` instead. "Who is the author born in Santiago?" finds nothing, and the base model answers alone.
+- **An update is not instant.** In the grid the median write took 32.5 to 261 seconds to show, depending on the model and the dataset. Until then a question gets the old value.
+- **A question has to name its subject, as it is stored.** "Who wrote Dune?" finds the facts about Dune. "Where was Lovelace born?" does not find those about Ada Lovelace. Type it with its capital letters, too: if there is also a subject called "The Director", "who is the director of dune?" finds that one. A caller that knows the subject can send it as `subject`. That only picks the shard, though: while the shard answers, the model sees the question alone. "Who is the author born in Santiago?" finds nothing, and the base model answers alone.
+- **Only English was tested.** A stored name is found only where spaces or punctuation set it off. Japanese, Chinese and Thai put no spaces between words, so there the router usually misses it.
 - **One shard answers a question.** A question that needs facts from two shards is not supported.
 - **Only what you inserted can be deleted.** What the base model learned in its own training stays.
 - **A delete does not remove what other facts imply.** The fact leaves the weights. If the facts you keep still suggest it, the model can still say it. After a tenth of a shard's facts were deleted, 24 to 34 of 72 answers about them were still right in other words, against 7 to 19 from the base model alone. [The results page](docs/results.md#deletes) has examples.
-- **A delete leaves files behind.** Shard versions trained on the fact stay on disk, and the ledger keeps the deleted row with its time. Nothing reads the versions older than the rebuilt one, so you can remove them. Nothing in WeightDB erases the row.
+- **A delete leaves files behind.** Every finished training job leaves a shard file, and nothing in WeightDB removes one, so versions trained on the fact stay on disk. Once the rebuilt version is live, no answer and no training reads the older ones, and you can remove them. Without a rebuild, keep them: the next training may start from an older version, and it fails if that file is gone. The ledger keeps the deleted row with its time, and nothing in WeightDB erases it.
 - **Shards cost some general knowledge.** With a shard loaded, accuracy on 204 general questions changes by between +6.4 and -4.9 points, depending on the model and the facts. The router sends a question to a shard only if it seems to be about a stored fact, but it can be wrong. With all 13,063 PopQA facts stored, 38 percent of 785 general and MMLU questions still reach a shard. The target was 15 percent.
 
 ## Related work

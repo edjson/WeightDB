@@ -137,7 +137,7 @@ class ShardState:
     def dirty(self) -> bool:
         """The live version misses a write, or there is no live version yet. True from the
         write until a version trained after it is swapped in: while its retrain waits, runs,
-        or waits to be swapped in, and for good if the retrain fails."""
+        is tried again after a failure, or waits to be swapped in."""
         if self.live_snapshot_at is None:
             return True
         return self.last_write_at is not None and self.live_snapshot_at < self.last_write_at

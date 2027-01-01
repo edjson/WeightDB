@@ -12,8 +12,8 @@ The check stands in for the API's swap watcher with Ledger.swap_in, the call the
 once a version is preloaded. It samples the ledger's state (the /state view) through every
 step, writes <out>/<trainer>-<time>.json with the timeline, and prints it.
 
-    py -m weightdb.train.worker_check --trainer fake            # a CPU is enough
-    py -m weightdb.train.worker_check --trainer real --kill-after-s 5
+    python -m weightdb.train.worker_check --trainer fake        # a CPU is enough
+    python -m weightdb.train.worker_check --trainer real --kill-after-s 5
 
 Exits 0 only if every check passed.
 """

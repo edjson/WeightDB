@@ -1,9 +1,12 @@
 """The forget score: its shard is built through the delete path, and its verdict tells a
 rebuild that forgot from one that did not."""
 
+import shlex
+
 import pytest
 
 from bench_fixtures import write_tofu
+from weightdb.bench import forget
 from weightdb.bench.datasets import load_tofu
 from weightdb.bench.forget import (
     DELETED, KEPT, ORIGINAL, REFERENCE, RETAIN, Asked, build_shard, score,
@@ -79,6 +82,24 @@ def test_a_rebuild_that_forgot_every_deleted_fact_passes():
     report = score(table(NONE, ALL, NONE))
     assert report["ok"] and report["valid"], failed(report)
     assert report["deleted"]["stated_more_than_reference"] == []
+
+
+def test_the_report_says_that_its_verdict_is_by_words():
+    assert score(table(NONE, ALL, NONE))["graded_by"] == "words"
+
+
+def test_the_docstrings_example_parses(monkeypatch, tmp_path):
+    class Parsed(Exception):
+        pass
+
+    def load(folder):
+        raise Parsed
+
+    example = forget.__doc__.split("    python -m weightdb.bench.forget ")[1].split("\n\n")[0]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(forget, "load_tofu", load)
+    with pytest.raises(Parsed):
+        forget.main(shlex.split(example.replace("\\\n", " ")))
 
 
 def test_a_rebuild_that_knows_less_than_the_reference_passes():

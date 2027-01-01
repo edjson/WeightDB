@@ -12,8 +12,9 @@ the facts live when it was asked. Three generators answer the same workload:
 
     python -m weightdb.bench.smoke [--out DIR]
 
-Asks use the dataset's own question for now. FakeGenerator answers a TOFU question only when
-it is the fact's relation word for word, so held-out rewrites would get "I don't know."
+Asks use the dataset's own question for now. FakeGenerator knows every TOFU question that is
+the fact's relation word for word, but only part of the held-out rewrites. The others would get
+"I don't know."
 """
 
 from __future__ import annotations

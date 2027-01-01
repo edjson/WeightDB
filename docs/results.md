@@ -1,10 +1,10 @@
 # Results
 
-On these questions weights do not beat a database. A lookup that puts the stored rows in the prompt answers about as accurately and as fast as WeightDB, and its writes show at once. While 5 percent of the operations are writes, WeightDB takes 1.6 to 3.6 times as long to answer as the lookup. With WeightDB the median write takes 33 to 261 seconds to show, depending on the model and the dataset.
+On these questions weights do not beat a database. A lookup that puts the stored rows in the prompt answers about as accurately and as fast as WeightDB, and its writes show at once. While 5 percent of the operations are writes, WeightDB takes 1.6 to 3.6 times as long to answer as the lookup. With WeightDB the median write takes 32.5 to 261 seconds to show, depending on the model and the dataset.
 
 In accuracy WeightDB wins 11 of 48 comparisons, ties 26 and loses 11. Weights help in three places:
 
-- **On the smallest model.** 6 of the 11 wins are on Llama 3.2 1B, which often gets a fact wrong that stands in its prompt.
+- **On the smallest model.** 6 of the 11 wins are on Llama 3.2 1B, which often gets a fact wrong that stands in its prompt. Three of them are over long context, two over RAG and one over the lookup.
 - **On answer time against a long prompt.** While nothing is written, WeightDB answers faster than long context in all 12 cells, 1.2 to 5.1 times as fast.
 - **On writes against one big adapter.** With four shards a write shows 2 to 3.1 times as fast as with one LoRA for all facts, in all 12 cells. WeightDB beats One LoRA on accuracy in no cell.
 
@@ -25,7 +25,7 @@ Six systems answer the same questions about the same 400 facts, with the same ba
 
 Database alone is the upper bound and not a rival. It is told which subject and relation each question is about, which no real question says.
 
-WeightDB and the database lookup share one router. It finds a stored subject in the question, and then checks with embeddings that the question asks for something the subject's facts cover. RAG searches with the same embedding model, bge-small.
+WeightDB and the database lookup share one router. It finds a stored subject in the question, and then turns the question away if its embedding is far from that of every relation the subject has. RAG searches with the same embedding model, bge-small.
 
 **Models.** Qwen3-1.7B, Llama 3.2 1B Instruct, Gemma 4 E2B Instruct and the base model of Olmicro 2.7B, each at the revision in `configs/models`.
 
@@ -37,7 +37,7 @@ WeightDB and the database lookup share one router. It finds a stored subject in 
 
 **Questions.** No shard was trained on the exact question it is asked. How far the two are apart depends on the dataset. On PopQA and MQuAKE a question comes from another template than those in training. On TOFU it is the dataset's own question, which the shards and One LoRA do train on, with a sentence around it such as "I'd like to check a fact" and at most its first words changed. So TOFU does not show that a shard understands a question put in new words, and its wording favors the two systems that train.
 
-**Work.** Workload C asks 300 questions. Workload B has 300 operations, and each has a 5 percent chance of being an update. The three seeds drew 12, 15 and 16. A few facts get most of the questions, in the skew that YCSB uses. In B, training and answering share one card until the last question. Training that is still owed then has the card to itself. About half of WeightDB's writes and four in five of One LoRA's were seen only after that, so under questions that never stop they would take longer.
+**Work.** Workload C asks 300 questions. Workload B has 300 operations, and each has a 5 percent chance of being an update. The three seeds drew 12, 15 and 16. A few facts get most of the questions. The fact is drawn by a Zipf law with YCSB's exponent of 0.99, so the most asked of the 400 gets about 15 percent of the questions. In B, training and answering share one card and one process until the last question. Training that is still owed then has the card to itself. About half of WeightDB's writes and four in five of One LoRA's were seen only after that, so under questions that never stop they would take longer. The server and its trainer are two processes, and the grid did not measure that.
 
 **Hardware.** Every run of the grid had one NVIDIA L40S to itself.
 
@@ -48,9 +48,9 @@ A cell is one model on one dataset, run with seeds 0, 1 and 2. In each cell Weig
 - **Accuracy** is the share of C's facts answered right. Each fact counts once, by its first answer in the lowest seed that asks about it, because a second answer about the same fact is no new evidence. WeightDB wins if the 95% interval of the difference on the same facts lies above zero, and loses if it lies below.
 - **Answer time** is C's median. WeightDB wins if its slowest seed is faster than the rival's fastest, and loses if its fastest is slower than the rival's slowest.
 - **Answer time with writes** is B's median, judged the same way.
-- **Write** is B's median time from a write until a version trained after it is live, judged the same way. A value that is replaced before that is never seen itself. Its write counts until the version with the newer value.
+- **Write** is B's median time from a write until a version trained after it is live, judged the same way. A value that is replaced before its training starts is never seen itself. Its write counts until the version with the newer value.
 
-These rules were fixed before the runs, but for answer time with writes, which was added after them. With 12 cells and four rivals there are 48 comparisons of accuracy, so chance alone would decide about two of them.
+These rules were fixed before the runs, but for answer time with writes, which was added after them. The repository got the rules and the results at the same time, so its history cannot show that. With 12 cells and four rivals there are 48 comparisons of accuracy, so chance alone would decide about two of them. For times chance decides more: with three seeds a side, the rule finds a winner in about one of ten comparisons of equally fast systems.
 
 A seed counts only if all of its runs finished, no training was left over when C began, and such a version went live after every write. No seed was left out.
 
@@ -82,11 +82,11 @@ The rules for a win stayed as they were.
 
 Every other number on this page about the grid and about the workloads with more writes is by meaning. The sections on shards and on runs of writes use the words alone.
 
-The readers were Claude models, not people. They saw the question, the stored fact and the answer, but not which system gave it. The 12,025 different answers of the grid and of the workloads with more writes got 10,419 labels from one reading, 1,536 from two and 70 from three. An answer that the words call right took a second reading when the first reader called it wrong or close, and a third when the two differed. On PopQA and MQuAKE, right answers that use the same sentence with other names were read once, on one example.
+The readers were Claude models, not people. They saw the question, the stored fact and the answer, but not which system gave it. The 12,025 different answers of the grid and of the workloads with more writes got 10,419 labels from one reading, 1,536 from two and 70 from three. An answer that the words call right took a second reading when the first reader called it wrong or close, and a third when the two differed. Some answers that the words call wrong have two or three readings as well, and the checks described next account for only part of them. On PopQA and MQuAKE, right answers that use the same sentence with other names were read once, on one example.
 
 Answers with a known label were mixed in unmarked. Among the answers that the words call wrong, the readers gave 319 of 320 the label they already had. Among those they call right it was 115 of 120. One reader there missed three of 14, below the 90 percent set beforehand. A new reader of the same answers missed the same three, and those were settled by a third.
 
-Some garbled sentences can be read either way, such as "Kyrgyzstan Cup is a sport of association football". The readers marked such answers as close. With every answer that any reader marked counted as right, WeightDB wins 10 comparisons, ties 28 and loses 10. With every one counted as wrong it wins 13, ties 26 and loses 9. The labels are in [results/grid/labels.jsonl](../results/grid/labels.jsonl).
+Some garbled sentences can be read either way, such as "Kyrgyzstan Cup is a sport of association football". The readers marked such answers as close. With every answer that any reader marked counted as right, WeightDB wins 10 comparisons, ties 28 and loses 10. With every one counted as wrong it wins 13, ties 26 and loses 9. The labels are in [results/grid/labels.jsonl](../results/grid/labels.jsonl), one final label for each answer. The close marks and the raw outputs of the runs are not in the repository, so these two counts cannot be made again from it.
 
 ## The grid
 
@@ -333,7 +333,7 @@ Seeds 0, 1, 2. 268 facts asked about on C. WeightDB answered from: shard 96%, ba
 
 **Loading takes minutes.** WeightDB needs 144 to 823 seconds to train the 400 facts before the first question, and One LoRA 91 to 494. The lookup and long context need no time, and RAG about one second.
 
-**Olmicro does not always stop after its answer.** It is a base model. With facts in its prompt it often goes on with another question and answers that too. On TOFU that happens in 76 percent of the lookup's answers, 27 percent of RAG's and 96 percent of long context's, and on the other two datasets in 81 and 84 percent of long context's. The shards never do it. The extra text is not graded, but it takes time. WeightDB's one win over the lookup in answer time comes from it. Without the extra text the ratio there would be about 0.9 instead of 0.70. The largest lead over long context is also on Olmicro. It would shrink from 5.1 to about 4.7 times. These two are estimates from the length of the text.
+**Olmicro does not always stop after its answer.** It is a base model. With facts in its prompt it often goes on with another question and answers that too. On TOFU that happens in 76 percent of the lookup's answers, 27 percent of RAG's and 96 percent of long context's, and on the other two datasets in 81 and 84 percent of long context's. The shards never do it. The readers did not see the extra text, but it counted when the words were graded, and it takes time. WeightDB's one win over the lookup in answer time comes from it. Without the extra text the ratio there would be about 0.9 instead of 0.70. The largest lead over long context is also on Olmicro. It would shrink from 5.1 to about 4.7 times. These two are estimates from the length of the text.
 
 On TOFU WeightDB is right on 254 of 268 facts on three models and on 253 on Qwen3. The 14 questions that do not give the author's full name reach no shard. Two of them give the surname, which is not enough. Of the other 254, the shards answer all on three models and 252 on Qwen3, where the base model alone gets one of the 14 right. The database lookup uses the same router, so it has no rows for those 14 either. One LoRA and RAG do not need the name.
 
@@ -365,7 +365,7 @@ This is where weights do worst. With half of the operations updates, more than a
 
 A shard answers for its own facts. A question that reaches it by mistake, or that asks for something else about a stored subject, gets the base model with the shard's weights added. So a shard should leave everything else as it was.
 
-The table shows freshly trained shards of the sizes the datasets give, 82 to 280 facts each. "Reworded" is the share of the questions described above that they answer right about their own facts, by the words alone. "General" is the change from the base model, in points, on 204 questions about the world and about real authors. Each number is the mean over the row's shards. Single shards range from +6.4 to -4.9.
+The table shows freshly trained shards of the sizes the datasets give, 82 to 280 facts each. "Reworded" is the share of the questions described above that they answer right about their own facts, by the words alone. "General" is the change from the base model, in points, on 204 questions about the world and about real authors. The bench loads 215 such questions, and these shards were asked 204 of them. Each number is the mean over the row's shards. Single shards range from +6.4 to -4.9.
 
 | Shards | Reworded | General |
 |---|---|---|
@@ -379,7 +379,7 @@ The table shows freshly trained shards of the sizes the datasets give, 82 to 280
 | Gemma 4, 4 PopQA | 97.7% | -2.5 |
 | Gemma 4, 4 TOFU | 99.8% | -2.2 |
 
-The limit set before these runs was a loss of 5 points, and every row meets it. Gemma 4 needed a lower learning rate and more questions about each fact than the other models. Before that, at the higher rate, it lost 6.4 and 6.1. On all 14,042 questions of MMLU, 21 Qwen3 shards lose 0.34 points on average. 19 of them lose less than 1 point and the worst loses 2.0. The other models were only tried on a sample of 570 MMLU questions. There the shards of the table change by -1.8 points on Llama 3.2, -0.5 on Olmicro and -1.1 on Gemma 4 on average, and by +1.0 on Qwen3. One PopQA shard of Gemma 4 loses 3.0 points there, with a 95% interval from 0.6 to 5.5.
+The limit set before these runs was a loss of 5 points, and every row meets it. Gemma 4 needed a lower learning rate and more questions about each fact than the other models. Before that, at the higher rate, it lost 6.4 and 6.1. On all 14,042 questions of MMLU, 21 Qwen3 shards, one more than the table lists, lose 0.34 points on average. 19 of them lose less than 1 point and the worst loses 2.0. The other models were only tried on a sample of 570 MMLU questions. There the shards of the table change by -1.8 points on Llama 3.2, -0.5 on Olmicro and -1.1 on Gemma 4 on average, and by +1.0 on Qwen3. One PopQA shard of Gemma 4 loses 3.0 points there, with a 95% interval from 0.6 to 5.5.
 
 The Qwen3 and Llama 3.2 shards of this section were trained before the trainer was made to give the same weights every time. The same training gives those two models slightly different weights since. Their shards were not scored again.
 
@@ -396,9 +396,9 @@ The router is there to keep such questions away from the shards.
 
 ## What a run of writes does to a shard
 
-An insert or an update trains the shard again from the last version that was trained from scratch, with every fact written since. The table compares such a warm start with training the same facts from scratch. Each row covers eleven pairs of shard and writes, with one to twenty writes into TOFU, PopQA and MQuAKE shards of 20 to 100 facts. No setting was chosen on these shards, with one exception. Three of Gemma 4's pairs are on a TOFU shard that Qwen3 had used to choose the number of questions. On its other eight pairs Gemma 4 has 125 of 132 written facts right after a warm start, 94.7 percent. The bar set before the run was 95 percent, and all eleven pairs together meet it with 95.9. "General" and "MMLU" are the change from the shard before the writes, in points, with a 95% interval for "General". "MMLU" is the sample of 570 questions. Gemma 4 ran on an A100 and the others on an L40S, so seconds compare within a model only.
+An insert or an update trains the shard again from the last version that was trained from scratch, with every fact written since. The table compares such a warm start with training the same facts from scratch. Each row covers eleven pairs of shard and writes, with one to twenty writes into TOFU, PopQA and MQuAKE shards of 20 to 100 facts. No setting was chosen on these shards, with one exception. Three of Gemma 4's pairs are on a TOFU shard that Qwen3 had used to choose the number of questions. On its other eight pairs Gemma 4 has 125 of 132 answers about written facts right after a warm start, 94.7 percent. The bar set before the run was 95 percent, and all eleven pairs together meet it with 95.9. The column on written facts counts answers, and some facts were asked about more than once. "General" and "MMLU" are the change from the shard before the writes, in points, with a 95% interval for "General". "MMLU" is the sample of 570 questions. Gemma 4 ran on an A100 and the others on an L40S, so seconds compare within a model only.
 
-| | Seconds | Written facts right | Other facts right | General | MMLU |
+| | Seconds | Right about written facts | Right about other facts | General | MMLU |
 |---|---|---|---|---|---|
 | Qwen3, warm | 21.5 | 194 of 196 | 579 of 582 | -1.0 [-2.1, +0.1] | +0.1 |
 | Qwen3, from scratch | 49.0 | 196 of 196 | 581 of 582 | -0.6 [-1.8, +0.7] | -0.3 |
@@ -421,7 +421,7 @@ Two settings of the warm start were chosen against the rule set for them. It jud
 
 A delete is tested in two ways. Is the fact out of the weights, and does the model still say it?
 
-**Out of the weights.** `weightdb.api.live_check` inserts one fact, updates one and deletes one while two clients keep asking. Then it gives a second database the same writes, but with a made-up fact in the place of the deleted one, in another shard. It trains that shard too and compares the two. The made-up fact keeps the ids of the other facts the same. Ids decide how the training questions are drawn, so a database that skipped the insert would train on other questions about the same facts and get other weights. All 34 checks passed on each model, and no request failed. Each run had one L40S for the server and the trainer.
+**Out of the weights.** `weightdb.api.live_check` inserts one fact, updates one and deletes one while two clients keep asking. Then it gives a second database the same writes, but with a made-up fact in the place of the deleted one, in another shard. It trains that shard from scratch too and compares the two. The made-up fact keeps the ids of the other facts the same. Ids decide how the training questions are drawn, so a database that skipped the insert would train on other questions about the same facts and get other weights. The comparison also needs the last training of the shard to be from scratch in both, with the same software and settings and on the same kind of card. All 34 checks passed on each model, and no request failed. Neither the reports of these runs nor their exact commands are in the repository. Each run had one L40S for the server and the trainer.
 
 | | Insert live after, s | Update live after, s | Rebuilt after a delete, s | Longest wait for an answer, s | Tensors that differ from the shard that never held the fact |
 |---|---|---|---|---|---|
@@ -430,7 +430,7 @@ A delete is tested in two ways. Is the fact out of the weights, and does the mod
 | Olmicro | 78 | 87 | 330 | 7.8 | 0 of 420 |
 | Gemma 4 | 63 | 64 | 245 | 5.1 | 0 of 410 |
 
-No answer to a question sent after the delete gave the deleted value. An answer already under way when the delete lands can still give it. One did in each run.
+By words, no answer to a question sent after the delete gave the deleted value. An answer already under way when the delete lands can still give it. One did in each run.
 
 **What the model still says.** `weightdb.bench.forget` deletes 18 of the 180 facts in a TOFU shard, a tenth, and asks four questions about each. The table counts right answers of 72, from the shard before the delete, from the rebuilt shard, and from the base model with no shard. The last column is the share of 162 questions about the kept facts that are right by their words, before and after.
 
@@ -453,7 +453,7 @@ The test leaves out facts that another fact gives away, but it looks for that by
 
 ## What these numbers do not show
 
-- **More facts.** Every run holds 400. Long context fits them in a prompt of up to 24,600 tokens. These models would take more, on TOFU from about 660 facts on Qwen3 to about 2,100 on Llama 3.2 and Gemma 4. WeightDB would need more shards. The grid kept all of its shards in memory, so no answer time includes loading one.
+- **More facts.** Every run starts with 400, and workload D grows to at most 419. Long context fits them in a prompt of up to 25,400 tokens. These models would take more, on TOFU from about 660 facts on Qwen3 to about 2,100 on Llama 3.2 and Gemma 4. WeightDB would need more shards. The grid kept all of its shards in memory, so no answer time includes loading one.
 - **A prompt cache.** Long context reads its whole prompt again for every question. A server that keeps the prompt's state between questions would skip most of that until the next write. At best its answers would then take about as long as those of the database lookup, which come from the same base model with a short prompt.
 - **Many questions at once.** The grid asks one question at a time. A server answers one question at a time for each base model, so with several at once a short answer can wait behind a long one.
 - **Several facts in one answer.** Every question here asks for one fact.

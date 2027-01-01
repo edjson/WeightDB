@@ -8,8 +8,9 @@ Each kind has a train pool and an eval pool that share no template. Placeholders
     {question}  a whole question (WHOLE_QUESTION only); eval templates get it reworded
 
 A template never starts with a placeholder, so a subject such as "flag of Japan" never
-has to start a sentence. Its other words must not be bench subjects ("Can", "The Music"):
-the router takes the longest subject a question names, and would pick them over a short one.
+has to start a sentence. Its other words can be bench subjects themselves, such as PopQA's
+"Capital" and "Genre", as long as they stand there in lowercase: the router prefers the
+subject that a question writes with its capitals (weightdb.router.route).
 """
 
 from __future__ import annotations

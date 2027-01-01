@@ -1,7 +1,7 @@
 """Headless check of the dashboard: drives the real page in Chromium and screenshots each state.
 
-    py -m weightdb.api.check_ui --out runs/ui-check
-    py -m weightdb.api.check_ui --out runs/ui-check --results <bench run>/summary.json
+    python -m weightdb.api.check_ui --out runs/ui-check
+    python -m weightdb.api.check_ui --out runs/ui-check --results <bench run>/summary.json
 
 It serves the API over a MemoryLedger with FakeGenerator on the CPU, opens /ui in headless
 Chromium, and watches the page while one fact moves through the system: insert it, claim its

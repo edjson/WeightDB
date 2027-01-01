@@ -16,8 +16,8 @@ WeightDB wins, ties or loses against another system four times:
                  system, a loss every seed above. One seed has no spread, so a cell with one is a tie.
     with writes  B's median answer time, judged the same way. Training shares the card with the answers.
     write        B's median time from a write until a version trained after it is live, judged the same way.
-                 A value that is replaced before that is never seen itself, and its write counts until
-                 the version with the newer value (weightdb.bench.driver).
+                 A value that is replaced before its training starts is never seen itself, and its write
+                 counts until the version with the newer value (weightdb.bench.driver).
 
 A seed counts only if each of its runs is there and did the same operations, no load was still training
 when C began, and such a version went live after every write. Its summary has to name the seed and count
