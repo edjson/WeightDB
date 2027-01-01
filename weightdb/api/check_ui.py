@@ -10,6 +10,7 @@ delete the fact. After each step it waits for the page to show the new state, sc
 checks what it shows. It also checks the three things the page promises the server: at most
 one API request in flight, no faster than one poll a second, and no polling while the tab is
 hidden, then wedges the ledger to see the page call itself stale rather than wait for ever.
+Facts are also added, found, changed and deleted through the page itself, on a server of their own.
 It runs the page's own event-diff function over snapshots it never saw live. Finally it opens the
 page on a server that wants a token, with none, with a wrong one and with the right one.
 
@@ -28,7 +29,7 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -47,7 +48,7 @@ from weightdb.types import Job
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
-    from playwright.sync_api import Page, Request
+    from playwright.sync_api import Browser, Locator, Page, Request
 
 MODEL = "qwen3-1.7b"
 SHARDS = 8
@@ -178,33 +179,43 @@ def slow_ask(generator: Generator) -> Generator:
 class Traffic:
     """The page's API requests, so the run can check how it polls."""
 
-    PATHS = ("/state", "/ask", "/results")
+    COUNT_FETCHES = """(() => {
+        const send = window.fetch;
+        let open = 0;
+        window.mostOpen = 0;
+        window.fetch = async (...args) => {
+            window.mostOpen = Math.max(window.mostOpen, ++open);
+            let reply;
+            try { reply = await send(...args); } catch (error) { open--; throw error; }
+            if (!reply.ok) { open--; return reply; }
+            const read = reply.json.bind(reply);
+            reply.json = async () => { try { return await read(); } finally { open--; } };
+            return reply;
+        };
+    })()"""
+    """Counts in the page, where a request lasts until its body is read or it is refused. The browser
+    reports the end of one late, now and then after the start of the next."""
 
     def __init__(self) -> None:
-        self.started: list[tuple[float, str]] = []
-        self.open = 0
-        self.most_open = 0
+        self.polls_at: list[float] = []
+        self.page: Page | None = None
 
     def watch(self, page: Page) -> None:
+        self.page = page
+        page.add_init_script(self.COUNT_FETCHES)
         page.on("request", self._began)
-        page.on("requestfinished", self._ended)
-        page.on("requestfailed", self._ended)
-
-    def _mine(self, request: Request) -> bool:
-        return any(str(request.url).endswith(path) for path in self.PATHS)
 
     def _began(self, request: Request) -> None:
-        if self._mine(request):
-            self.started.append((time.monotonic(), str(request.url)))
-            self.open += 1
-            self.most_open = max(self.most_open, self.open)
+        if request.url.endswith("/state"):
+            self.polls_at.append(time.monotonic())
 
-    def _ended(self, request: Request) -> None:
-        if self._mine(request):
-            self.open -= 1
+    @property
+    def most_open(self) -> int:
+        """The most requests the page had in flight at once since it was loaded."""
+        return self.page.evaluate("() => window.mostOpen")
 
     def polls(self) -> list[float]:
-        return [at for at, url in self.started if url.endswith("/state")]
+        return self.polls_at
 
     def slowest_poll_rate(self) -> float:
         """The shortest gap between two polls, in seconds."""
@@ -239,7 +250,7 @@ def run(args: argparse.Namespace) -> int:
         traffic = Traffic()
         traffic.watch(page)
 
-        def shot(name: str, selector: str | None = None) -> Path:
+        def shot(name: str, selector: str | None = None, page: Page = page) -> Path:
             nonlocal shots
             shots += 1
             path = args.out / f"{shots:02d}-{name}.png"
@@ -292,6 +303,7 @@ def run(args: argparse.Namespace) -> int:
         fresh = page.locator('.cell[data-state="none"]').count()
         checks.expect(fresh == SHARDS, "every shard starts with no version")
         checks.expect(page.locator("#legend li").count() == 7, "the legend names all seven shard states")
+        page.wait_for_function("() => document.getElementById('facts-note').textContent.startsWith('No facts yet')")
         shot("empty-grid")
 
         print("an insert through the API")
@@ -497,6 +509,10 @@ def run(args: argparse.Namespace) -> int:
         print("the event-diff function on snapshots it never saw")
         diff_cases(page, checks)
 
+        print("facts written through the page")
+        with tempfile.TemporaryDirectory() as own_shards:
+            fact_cases(browser, checks, shot, Path(own_shards))
+
         print("a server that wants a token")
         with serving(create_app(ledger, generator, token=TOKEN), free_port()) as locked:
             page = browser.new_page(viewport={"width": 1280, "height": 960}, device_scale_factor=2)
@@ -520,6 +536,8 @@ def run(args: argparse.Namespace) -> int:
             page.click("#token-form button")
             page.wait_for_selector(".cell", timeout=WAIT_MS)
             checks.expect(not page.is_visible("#token-section"), "with the right one it shows the shards")
+            page.wait_for_selector("#facts tr", timeout=WAIT_MS)
+            checks.expect(page.locator("#facts tr").count() > 0, "and the facts")
             page.fill("#question", QUESTION)
             page.click("#ask-form button")
             page.wait_for_selector("#answer:not([hidden])", timeout=WAIT_MS)
@@ -537,6 +555,149 @@ def run(args: argparse.Namespace) -> int:
     print(f"\n{shots} screenshots in {args.out}")
     print("every check passed" if not checks.failed else f"{checks.failed} checks FAILED")
     return 1 if checks.failed else 0
+
+
+def fact_cases(browser: Browser, checks: Checks, shot: Callable[..., Path], shards: Path) -> None:
+    """Adds, finds, changes and deletes facts with the page's own controls."""
+    ledger = MemoryLedger(num_shards=SHARDS, active_models=(MODEL,))
+    posted: list[float] = []
+    insert = ledger.insert_fact
+
+    def insert_fact(*args: str) -> object:
+        posted.append(time.monotonic())
+        return insert(*args)
+
+    ledger.insert_fact = insert_fact
+    page = browser.new_page(viewport={"width": 1280, "height": 960}, device_scale_factor=2)
+    traffic = Traffic()
+    traffic.watch(page)
+
+    def row(text: str) -> Locator:
+        return page.locator("#facts tr", has_text=text)
+
+    def until(what: Locator, state: str = "visible") -> bool:
+        what.first.wait_for(state=state, timeout=WAIT_MS)
+        return True
+
+    def add(subject: str, relation: str, value: str) -> None:
+        page.fill("#add-subject", subject)
+        page.fill("#add-relation", relation)
+        page.fill("#add-object", value)
+        page.click("#add-form button")
+
+    def message(has: str) -> bool:
+        return until(page.locator("#facts-message", has_text=has))
+
+    def status(text: str, name: str) -> bool:
+        return until(row(text).locator(f'.status[data-state="{name}"]'))
+
+    def train(subject: str) -> None:
+        job = ledger.claim_job("worker-1")
+        assert job is not None and job.shard_id == shard_for(subject, SHARDS), "not the retrain it expected"
+        checks.expect(status(subject, "training"), "its status is training while a trainer runs")
+        train_the_claimed_job(ledger, job, shards)
+        swap_in_ready(ledger)
+
+    with serving(create_app(ledger, FakeGenerator(ledger)), free_port()) as base:
+        page.goto(f"{base}/ui", wait_until="load")
+        until(page.locator("#facts-note", has_text="No facts yet"))
+
+        add(" ", "birthplace", "London")
+        checks.expect(not posted, "the form sends no subject that is only spaces")
+        add(*FACT.values())
+        checks.expect(message("Added Ada Lovelace, birthplace"), "the page says what it added")
+        checks.expect(status("Ada Lovelace", "waiting"), "a new fact waits for its training")
+        checks.expect(page.input_value("#add-subject") == "", "the form is empty again")
+        train("Ada Lovelace")
+        checks.expect(status("Ada Lovelace", "live"), "and live once its version answers")
+
+        add("ada  lovelace", "Birthplace", "Paris")
+        checks.expect(message("already has subject"), "a second value for the same question is refused")
+        checks.expect(page.input_value("#add-object") == "Paris", "and what was typed stays")
+        markup = "<img src=x onerror=alert(1)>"
+        add(markup, "note", "text, not markup")
+        checks.expect(until(row(markup)), "a fact with markup shows as text")
+        checks.expect(page.locator("#facts img").count() == 0, "and makes no element")
+        shot("facts", "#facts-section", page)
+        ledger.delete_fact(2)
+        checks.expect(until(row(markup), "detached"), "a fact that somebody else deletes leaves the list")
+
+        ada = row("Ada Lovelace")
+        ada.get_by_text("Edit").click()
+        ada.locator("input").fill("Maryleb")
+        insert("Alan Turing", "field", "logic")
+        until(row("Alan Turing"))
+        checks.expect(ada.locator("input").input_value() == "Maryleb", "a half-typed value survives a new list")
+        shot("fact-edit", "#facts-section", page)
+        ada.locator("input").press("Escape")
+        checks.expect("London" in ada.inner_text(), "Escape keeps the old value")
+        ada.get_by_text("Edit").click()
+        ada.locator("input").fill("Marylebone")
+        ada.locator("input").press("Enter")
+        checks.expect(message("Changed Ada Lovelace"), "the page says what it changed")
+        checks.expect(until(row("Marylebone")) and ada.count() == 1, "the list has the new value alone")
+        checks.expect(status("Marylebone", "waiting"), "which waits for its training")
+
+        page.fill("#fact-search", "TURING logic")
+        until(page.locator("#facts-note", has_text="1 match"))
+        checks.expect(page.locator("#facts tr").count() == 1, "the search leaves the fact it finds")
+        page.fill("#fact-search", "nobody")
+        checks.expect(until(page.locator("#facts-note", has_text="No fact matches")), "or says that none matches")
+        page.fill("#fact-search", "")
+        until(row("Marylebone"))
+
+        ada.get_by_text("Delete").click()
+        checks.expect("Delete this fact?" in ada.inner_text(), "a delete asks first")
+        shot("fact-delete", "#facts-section", page)
+        ada.get_by_text("Keep").click()
+        checks.expect(len(ledger.facts_as_of(subject="Ada Lovelace")) == 1, "Keep keeps the fact")
+        ada.get_by_text("Delete").click()
+        ada.locator("button.danger").click()
+        checks.expect(message("Deleted Ada Lovelace"), "the page says what it deleted")
+        until(ada, "detached")
+        checks.expect(ledger.facts_as_of(subject="Ada Lovelace") == [], "and the fact is gone")
+
+        for n in range(120):
+            insert(f"Person {n}", "number", str(n))
+        checks.expect(until(page.locator("#facts-note", has_text="newest 100")), "a long list says it is cut")
+        checks.expect(page.locator("#facts tr").count() == 100, "after a hundred facts")
+        checks.expect("Person 119" in page.locator("#facts tr").first.inner_text(), "the newest one first")
+        page.set_viewport_size({"width": 390, "height": 844})
+        width = page.evaluate("() => document.documentElement.scrollWidth")
+        checks.expect(width <= 390, f"the list fits into a narrow window: {width} of 390 pixels")
+        page.fill("#fact-search", "person 11")
+        until(page.locator("#facts-note", has_text="matches"))
+        shot("facts-narrow", "#facts-section", page)
+        checks.expect(traffic.most_open <= 1, "at most one API request in flight, writes included")
+        checks.expect(traffic.slowest_poll_rate() >= 0.9, "no more than one poll a second")
+    page.close()
+
+    state = {"now": 100.0, "jobs": [], "shards": []}
+    shard = {"base_model": MODEL, "shard_id": 0, "live_version": 1, "live_snapshot_at": 50.0, "quarantined": False}
+    job = {"base_model": MODEL, "shard_id": 0, "state": "running", "started_at": 60.0, "lease_expires_at": 200.0}
+    other = {**shard, "base_model": "other"}
+    page = browser.new_page()
+    with serving(create_app(ledger, FakeGenerator(ledger)), free_port()) as base:
+        page.goto(f"{base}/ui", wait_until="load")
+        for name, created, shards_, jobs, want in (
+            ("written before the live version", 40.0, [shard], [], "live"),
+            ("live while a newer job trains", 40.0, [shard], [job], "live"),
+            ("written after it", 55.0, [shard], [], "waiting"),
+            ("in the job that runs", 55.0, [shard], [job], "training"),
+            ("too late for the job that runs", 70.0, [shard], [job], "waiting"),
+            ("in the job of a dead trainer", 55.0, [shard], [{**job, "lease_expires_at": 90.0}], "waiting"),
+            ("in a quarantined shard", 40.0, [{**shard, "quarantined": True}], [], "waiting"),
+            ("in a version that cannot load", 40.0, [{**shard, "load_error": "version 1: gone"}], [], "unloadable"),
+            ("live beside a new one that cannot", 40.0, [{**shard, "load_error": "version 2: gone"}], [], "live"),
+            ("live in one of two models", 40.0, [shard, {**other, "live_snapshot_at": None}], [], "waiting"),
+            ("live in both models", 40.0, [shard, other], [], "live"),
+        ):
+            got = page.evaluate(
+                "([fact, state]) => window.weightdb.factState(fact, state)",
+                [{"shard_id": 0, "created_at": created}, {**state, "shards": shards_, "jobs": jobs}],
+            )
+            checks.expect(got == want, f"status: {name} -> {got}")
+    page.close()
 
 
 def diff_cases(page: Page, checks: Checks) -> None:

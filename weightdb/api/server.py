@@ -10,16 +10,17 @@ models have loaded, and the trainer does not start without one.
 Whoever can reach the server can read, change and delete every fact, unless --token-file has it
 ask for a token (see api.access).
 
-The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
+The dashboard, which can also add, change and delete facts, rides along at /ui unless --no-ui
+turns it off (see api.ui).
 
 --embedder has the router turn away a question that is far from everything its subject's facts
 are about, and leave it to the base model alone (see router.TopicCheck).
 
 Threads. FastAPI runs each endpoint but /ask and /health on a thread pool, so questions and writes
 arrive at once. The ledger, the generator and the topic check are thread-safe; the app keeps no
-state of its own but the line of questions. Questions have threads of their own, two for each base model: one
-has the model, the other gets ready. The rest wait in line without a thread, or a delete would
-have to wait behind them. ask() itself runs on the event loop, so nothing in it may block.
+state of its own but the line of questions. Questions have threads of their own, two for each base
+model: one has the model, the other gets ready. The rest wait in line without a thread, or a delete
+would have to wait behind them. ask() itself runs on the event loop, so nothing in it may block.
 """
 
 # No `from __future__ import annotations`: FastAPI reads the endpoints' annotations, and the
@@ -51,7 +52,8 @@ from weightdb.models import load_model_config
 from weightdb.options import count, new_file, port
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator, LoadErrors
-from weightdb.shards import wrong_root
+from weightdb.shards import normalize_subject, wrong_root
+from weightdb.types import Fact
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +98,7 @@ def create_app(
     ShardId = Annotated[int | None, Query(ge=0, lt=ledger.num_shards)]
     Text = Annotated[str | None, Query(min_length=1)]
     Time = Annotated[float | None, Query(allow_inf_nan=False)]
+    Limit = Annotated[int | None, Query(ge=1)]
 
     for error, status in ERROR_STATUS.items():
         app.add_exception_handler(error, _responder(status))
@@ -122,10 +125,18 @@ def create_app(
 
     @app.get("/facts")
     def list_facts(
-        subject: Text = None, relation: Text = None, shard_id: ShardId = None, as_of: Time = None
+        subject: Text = None,
+        relation: Text = None,
+        shard_id: ShardId = None,
+        as_of: Time = None,
+        search: Text = None,
+        limit: Limit = None,
     ) -> list[FactOut]:
         facts = ledger.facts_as_of(as_of, shard_id=shard_id, subject=subject, relation=relation)
-        return [FactOut.of(f) for f in facts]
+        if search is not None:
+            words = normalize_subject(search).split()
+            facts = [f for f in facts if _has_words(f, words)]
+        return [FactOut.of(f) for f in (facts if limit is None else facts[-limit:])]
 
     lines = {model: ThreadPoolExecutor(2, thread_name_prefix=f"ask-{model}") for model in ledger.active_models}
     share = max_waiting // len(lines)
@@ -185,6 +196,12 @@ async def _disconnected(request: Request) -> None:
     """Returns when the client has closed the connection. The request's body must have been read."""
     while (await request.receive())["type"] != "http.disconnect":
         pass
+
+
+def _has_words(fact: Fact, words: list[str]) -> bool:
+    """Whether each of `words`, which are normalized, is somewhere in the fact."""
+    text = normalize_subject(f"{fact.subject} {fact.relation} {fact.object}")
+    return all(word in text for word in words)
 
 
 def _responder(status: int):

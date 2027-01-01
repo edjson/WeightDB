@@ -157,6 +157,7 @@ section {
 
 #token-section,
 #grid-section,
+#facts-section,
 #results-section {
   grid-column: 1 / -1;
 }
@@ -324,7 +325,7 @@ form {
   gap: 8px;
 }
 
-input[type="text"],
+form input[type="text"],
 input[type="password"] {
   flex: 1 1 220px;
   min-width: 0;
@@ -403,6 +404,63 @@ button[disabled] {
   margin: 0;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+
+/* The facts */
+
+#facts-message {
+  margin: 8px 0 0;
+}
+
+#fact-search {
+  display: block;
+  width: 100%;
+  margin: 14px 0 8px;
+}
+
+button.quiet {
+  background: none;
+  border-color: var(--baseline);
+  color: var(--ink);
+}
+
+button.danger {
+  background: var(--state-quarantined);
+  color: var(--on-state-quarantined);
+}
+
+#facts-table {
+  width: 100%;
+  font-size: 14px;
+}
+
+#facts-table th,
+#facts-table td {
+  text-align: left;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+#facts-table td input {
+  width: 100%;
+}
+
+#facts-table .status {
+  white-space: nowrap;
+}
+
+#facts-table .swatch {
+  display: inline-block;
+  margin-right: 6px;
+}
+
+#facts-table .actions {
+  text-align: right;
+}
+
+.actions button {
+  padding: 2px 10px;
+  margin-left: 6px;
 }
 
 /* The event log */
@@ -520,9 +578,50 @@ summary {
   }
 
   #grid-section,
+  #facts-section,
   #ask-section,
   #log-section,
   #results-section {
     grid-column: 1;
+  }
+}
+
+/* Five columns do not fit into a phone's window, so each fact becomes a small block. */
+@media (max-width: 600px) {
+  #facts-table thead {
+    display: none;
+  }
+
+  #facts-table,
+  #facts-table tbody,
+  #facts-table tr,
+  #facts-table td {
+    display: block;
+  }
+
+  #facts-table[hidden] {
+    display: none;
+  }
+
+  #facts-table tr {
+    border-bottom: 1px solid var(--grid-line);
+    padding: 8px 0;
+  }
+
+  #facts-table td {
+    border: 0;
+    padding: 2px 0;
+  }
+
+  #facts-table td:first-child {
+    font-weight: 600;
+  }
+
+  #facts-table .actions {
+    text-align: left;
+  }
+
+  .actions button {
+    margin: 0 6px 0 0;
   }
 }

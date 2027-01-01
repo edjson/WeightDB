@@ -1,6 +1,6 @@
 /* The dashboard: it polls GET /state, draws the shard grid and says above it what keeps jobs from
-   being trained, asks questions through POST /ask, logs what changed between two polls, and
-   charts the results file the server exposes.
+   being trained, lists the facts and adds, changes and deletes them, asks questions through
+   POST /ask, logs what changed between two polls, and charts the results file the server exposes.
 
    Two rules the server depends on. The page polls only while it is open and visible, and it
    keeps at most one request in flight: every call goes through serial(), which chains onto the
@@ -24,6 +24,15 @@ const ASK_TIMEOUT_MS = 60_000;
 /* An answer runs a model, so it gets far longer than a read. */
 const MAX_NEW_TOKENS = 64;
 /* The most tokens of an answer in the ask box. POST /ask allows up to 512. */
+
+const WRITE_TIMEOUT_MS = 30_000;
+/* A write can wait for others that hold the ledger. */
+const FACTS_SHOWN = 100;
+/* How many facts the list shows at most. The search finds the others. */
+const FACTS_EVERY = 3;
+/* Polls between two reads of the list while others keep writing facts. */
+const SEARCH_WAIT_MS = 250;
+/* How long the search box rests before the page searches. */
 
 const STATES = {
   unloadable: "cannot load",
@@ -341,8 +350,8 @@ function drawModels(state) {
   if (models.includes(chosen)) select.value = chosen;
 }
 
-function count(n, word) {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
+function count(n, word, words = `${word}s`) {
+  return `${n} ${n === 1 ? word : words}`;
 }
 
 function drawSummary(state) {
@@ -350,6 +359,203 @@ function drawSummary(state) {
   $("summary").textContent =
     `${count(state.active_models.length, "model")}, ${state.num_shards} shards each, ` +
     `${count(open, "open job")} \u00b7 ledger time ${clockTime(state.now)}`;
+}
+
+/* ---------- the facts ---------- */
+
+const FACT_STATES = { unloadable: "cannot load", waiting: "waiting", training: "training", live: "live" };
+/* What a model knows of a fact, worst first. With several models the list shows the worst. */
+
+function factState(fact, state) {
+  /* A version holds the facts that were live when its training began, so the two times tell
+     whether the fact is in it. */
+  const found = state.shards
+    .filter((shard) => shard.shard_id === fact.shard_id)
+    .map((shard) => {
+      const broken = (shard.load_error ?? "").startsWith(`version ${shard.live_version}:`);
+      const has = shard.live_snapshot_at !== null && shard.live_snapshot_at >= fact.created_at;
+      if (has && broken) return "unloadable";
+      if (has && !shard.quarantined) return "live";
+      const training = state.jobs.some(
+        (job) =>
+          job.base_model === shard.base_model &&
+          job.shard_id === shard.shard_id &&
+          inTraining(job, state) &&
+          job.started_at >= fact.created_at
+      );
+      return training ? "training" : "waiting";
+    });
+  return Object.keys(FACT_STATES).find((name) => found.includes(name)) ?? "waiting";
+}
+
+const rows = new Map();
+/* The rows of the list by the fact's id. A row stays the same element from one read to the next,
+   so a value that somebody is typing into one survives them. */
+
+function button(label, onclick, className, about) {
+  const node = text("button", label, className);
+  node.type = "button";
+  if (about) node.setAttribute("aria-label", `${label} ${about.subject}, ${about.relation}`);
+  node.addEventListener("click", onclick);
+  return node;
+}
+
+function newRow(fact) {
+  const row = document.createElement("tr");
+  row.dataset.fact = fact.id;
+  const value = document.createElement("td");
+  const status = text("td", "", "status");
+  const actions = text("td", "", "actions");
+  row.append(text("td", fact.subject), text("td", fact.relation), value, status, actions);
+
+  const rest = () => {
+    value.textContent = fact.object;
+    const edit = button("Edit", change, "quiet", fact);
+    actions.replaceChildren(edit, button("Delete", confirm, "quiet", fact));
+    return edit;
+  };
+  const back = () => rest().focus();
+  const change = () => {
+    const box = document.createElement("input");
+    box.type = "text";
+    box.value = fact.object;
+    box.setAttribute("aria-label", `new value of ${fact.subject}, ${fact.relation}`);
+    const save = button("Save", () => {
+      if (!box.value.trim()) return box.focus();
+      if (box.value.trim() === fact.object) return back();
+      write(save, "PUT", `/facts/${fact.id}`, { object: box.value },
+        `Changed ${fact.subject}, ${fact.relation}. Questions can get the old value until the new one is live.`
+      );
+    });
+    box.addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
+      if (event.key === "Enter" && !save.disabled) save.click();
+      if (event.key === "Escape") back();
+    });
+    value.replaceChildren(box);
+    actions.replaceChildren(save, button("Cancel", back, "quiet"));
+    box.focus();
+  };
+  const confirm = () => {
+    const yes = button("Delete", () =>
+      write(yes, "DELETE", `/facts/${fact.id}`, undefined,
+        `Deleted ${fact.subject}, ${fact.relation}. Its shard is trained again without it.`
+      ), "danger");
+    const no = button("Keep", back, "quiet");
+    actions.replaceChildren(text("span", "Delete this fact?"), yes, no);
+    no.focus();
+  };
+  rest();
+  return { row, fact, status };
+}
+
+function drawFacts(facts) {
+  /* The newest first. The server lists them by id, and ids only go up. */
+  const shown = facts.slice(-FACTS_SHOWN).reverse();
+  const ids = new Set(shown.map((fact) => fact.id));
+  for (const [id, entry] of rows) {
+    if (ids.has(id)) continue;
+    entry.row.remove();
+    rows.delete(id);
+  }
+  const body = $("facts");
+  shown.forEach((fact, i) => {
+    if (!rows.has(fact.id)) rows.set(fact.id, newRow(fact));
+    const { row } = rows.get(fact.id);
+    if (body.children[i] !== row) body.insertBefore(row, body.children[i] ?? null);
+  });
+  $("facts-table").hidden = shown.length === 0;
+  const searched = $("fact-search").value.trim() !== "";
+  $("facts-note").textContent =
+    facts.length > FACTS_SHOWN
+      ? `The newest ${FACTS_SHOWN}${searched ? " that match" : ""}. Search to find others.`
+      : shown.length > 0
+        ? count(shown.length, searched ? "match" : "fact", searched ? "matches" : "facts")
+        : searched
+          ? "No fact matches."
+          : "No facts yet. Add the first one above.";
+  $("facts-note").className = "muted";
+}
+
+function drawFactStates(state) {
+  for (const { fact, status } of rows.values()) {
+    const name = factState(fact, state);
+    if (status.dataset.state === name) continue;
+    status.dataset.state = name;
+    status.replaceChildren(swatch(`var(--state-${name === "waiting" ? "dirty" : name})`), FACT_STATES[name]);
+  }
+}
+
+function writesIn(state) {
+  /* Changes with every write to any shard. */
+  return state === null ? null : JSON.stringify(state.shards.map((shard) => shard.last_write_at));
+}
+
+let factsAt = null;
+/* writesIn() of the state that the list is at least as new as. null: the list has to be read. */
+let factsIn = 0;
+
+async function loadFacts() {
+  try {
+    await serial(async () => {
+      const seen = writesIn(previous);
+      const search = $("fact-search").value.trim();
+      const query = new URLSearchParams({ limit: FACTS_SHOWN + 1 });
+      if (search) query.set("search", search);
+      const facts = await getJSON(`/facts?${query}`);
+      drawFacts(facts);
+      if (previous !== null) drawFactStates(previous);
+      factsAt = seen;
+    });
+  } catch (error) {
+    factsAt = null;
+    $("facts-note").textContent = `The list cannot be read right now: ${error}`;
+    $("facts-note").className = "error";
+  }
+  factsIn = FACTS_EVERY;
+}
+
+function say(message, failed) {
+  const box = $("facts-message");
+  box.textContent = message;
+  box.className = failed ? "error" : "muted";
+  box.hidden = false;
+}
+
+async function write(control, method, path, body, done) {
+  /* Sends one write and reads the list again, also after one that failed: the fact may be gone,
+     or the server may have saved it and answered too late. Returns whether it worked. */
+  control.disabled = true;
+  let worked = false;
+  try {
+    await serial(() => sendJSON(method, path, body, WRITE_TIMEOUT_MS));
+    say(done, false);
+    worked = true;
+  } catch (error) {
+    const unsure = error instanceof HttpError ? "" : ". It may have been saved all the same, so look at the list first";
+    say(`${error.detail ?? error.message}${unsure}.`, true);
+  }
+  await loadFacts();
+  control.disabled = false;
+  return worked;
+}
+
+async function addFact(event) {
+  event.preventDefault();
+  const [subject, relation, object] = ["subject", "relation", "object"].map((name) => $(`add-${name}`).value);
+  const added = await write($("add-form").querySelector("button"), "POST", "/facts", { subject, relation, object },
+    `Added ${subject.trim()}, ${relation.trim()}. The model answers with it once it is live.`
+  );
+  if (!added) return;
+  $("add-form").reset();
+  $("add-subject").focus();
+}
+
+let searchTimer = null;
+
+function searchSoon() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadFacts, SEARCH_WAIT_MS);
 }
 
 /* ---------- the results charts ---------- */
@@ -536,14 +742,15 @@ class TooSlow extends Error {}
    from one that is not there, and the header says which. */
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, detail) {
     super(message);
     this.status = status;
+    this.detail = detail;
   }
 }
 /* An answer the page understood and did not like. The status decides what it says: 404 for
    /results means the server has no results file to show, anything else that reading it failed.
-   The page asks again after both. */
+   The page asks again after both. `detail` is the server's own sentence about it, if it sent one. */
 
 async function within(ms, what, call) {
   const abort = new AbortController();
@@ -613,17 +820,19 @@ function getJSON(path, ms = READ_TIMEOUT_MS) {
   });
 }
 
-function postJSON(path, body, ms) {
-  return within(ms, `POST ${path}`, async (signal) => {
+function sendJSON(method, path, body, ms) {
+  return within(ms, `${method} ${path}`, async (signal) => {
     const reply = await send(path, {
-      method: "POST",
+      method,
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(body),
       signal,
     });
     const answer = await reply.json();
     if (!reply.ok) {
-      throw new HttpError(reply.status, `POST ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
+      const detail = typeof answer.detail === "string" ? answer.detail : undefined;
+      const message = `${method} ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`;
+      throw new HttpError(reply.status, message, detail);
     }
     return answer;
   });
@@ -647,10 +856,13 @@ async function pollOnce() {
     drawTrouble(trouble(previous, state));
     drawGrid(state);
     drawEvents(diffState(previous, state));
+    drawFactStates(state);
     previous = state;
     lastGoodAt = Date.now();
     $("grid-error").hidden = true;
     setPoll("polling", `polling \u00b7 ${clockTime(lastGoodAt / 1000)}`);
+    factsIn -= 1;
+    if (factsAt === null || (factsIn <= 0 && factsAt !== writesIn(state))) await loadFacts();
     if (resultsIn <= 0) resultsIn = (await loadResults()) ? RESULTS_EVERY : RESULTS_RETRY;
     resultsIn -= 1;
   } catch (error) {
@@ -706,7 +918,7 @@ async function ask(event) {
   button.disabled = true;
   error.hidden = true;
   try {
-    drawAnswer(await serial(() => postJSON("/ask", body, ASK_TIMEOUT_MS)));
+    drawAnswer(await serial(() => sendJSON("POST", "/ask", body, ASK_TIMEOUT_MS)));
   } catch (e) {
     error.textContent = String(e);
     error.hidden = false;
@@ -771,7 +983,11 @@ async function loop() {
 drawLegend();
 $("ask-form").addEventListener("submit", ask);
 $("token-form").addEventListener("submit", useToken);
+$("add-form").addEventListener("submit", addFact);
+$("fact-search").addEventListener("input", searchSoon);
 loop();
 
-window.weightdb = { diffState, shardState, runningShards, trouble, drawTrouble, pollOnce, loadResults, niceMax };
+window.weightdb = {
+  diffState, shardState, runningShards, trouble, drawTrouble, factState, pollOnce, loadResults, niceMax,
+};
 /* For the headless check in weightdb/api/check_ui.py, which drives this page. */
