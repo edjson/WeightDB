@@ -13,7 +13,7 @@ import pytest
 from weightdb.ledger import DuplicateFact
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.ledger.sqlite import SQLiteLedger
-from weightdb.router import Route, find_subject, route
+from weightdb.router import Route, _SubjectIndex, find_subject, route
 from weightdb.shards import normalize_subject
 
 
@@ -298,6 +298,60 @@ def test_route_follows_inserts_updates_deletes_and_as_of(tmp_path, make):
             expected = reference_route(question, reader, as_of)
             assert route(question, reader, as_of=as_of) == expected, (question, as_of)
         times.append(reader.now())
+
+
+@pytest.mark.parametrize("make", [memory_ledger, sqlite_ledger])
+def test_the_first_question_reads_only_the_live_facts(tmp_path, make, monkeypatch):
+    ledger, _ = make(tmp_path)
+    for city in ("Paris", "Rome"):
+        ledger.delete_fact(ledger.insert_fact("Bo", "born in", city).id)
+    live = [ledger.insert_fact("Bo", "born in", "Oslo"), ledger.insert_fact("Ann", "born in", "Rome")]
+    rows = []
+
+    def noting(read):
+        def noted(*args, **match):
+            got = read(*args, **match)
+            rows.extend(got)
+            return got
+
+        return noted
+
+    for read in ("facts_as_of", "facts_changed_after"):
+        monkeypatch.setattr(ledger, read, noting(getattr(ledger, read)))
+    assert route("Who is Bo?", ledger).subject == "Bo"
+    assert rows == live
+
+
+@pytest.mark.parametrize("make", [memory_ledger, sqlite_ledger, two_sqlite_ledgers])
+def test_an_index_filled_while_facts_change_equals_one_of_the_whole_history(tmp_path, make, monkeypatch):
+    """Another client writes just before each read that the first question makes."""
+    reader, writer = make(tmp_path)
+    rng = random.Random(3)
+    facts_as_of, facts_changed_after = writer.facts_as_of, reader.facts_changed_after
+
+    def write():
+        live = facts_as_of()
+        if len(live) < rng.randrange(1, 8):
+            writer.insert_fact(rng.choice(["Ann", "ann", "Ann Lee", "Bo"]), f"r{rng.random()}", "o")
+        elif rng.random() < 0.3:
+            writer.update_fact(rng.choice(live).id, f"o{rng.random()}")
+        else:
+            writer.delete_fact(rng.choice(live).id)
+
+    def after_a_write(read):
+        def delayed(*args, **match):
+            write()
+            return read(*args, **match)
+
+        return delayed
+
+    for read in ("now", "facts_as_of", "facts_changed_after"):
+        monkeypatch.setattr(reader, read, after_a_write(getattr(reader, read)))
+    for _ in range(100):
+        filled, whole = _SubjectIndex(), _SubjectIndex()
+        filled.find("Who is Ann?", reader, None)
+        whole.catch_up(facts_changed_after(whole.seen))
+        assert (filled._live, filled._names, filled._stems) == (whole._live, whole._names, whole._stems)
 
 
 def test_a_write_from_another_process_routes_on_the_next_question(tmp_path):

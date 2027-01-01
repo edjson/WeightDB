@@ -101,6 +101,7 @@ _SCHEMA = (
         ON jobs (base_model, shard_id) WHERE state = 'pending'""",
     """CREATE UNIQUE INDEX IF NOT EXISTS one_running_job
         ON jobs (base_model, shard_id) WHERE state = 'running'""",
+    "CREATE INDEX IF NOT EXISTS jobs_by_finished_at ON jobs (finished_at)",
     f"""CREATE TABLE IF NOT EXISTS versions (
         base_model TEXT NOT NULL,
         shard_id INTEGER NOT NULL,
@@ -489,6 +490,15 @@ class SQLiteLedger:
         )
         return [_job(row) for row in rows]
 
+    def recent_jobs(self, *, finished: int) -> list[Job]:
+        rows = self._read(
+            """SELECT * FROM jobs WHERE finished_at IS NULL OR id IN (
+                SELECT id FROM jobs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC, id DESC LIMIT ?
+            ) ORDER BY id""",
+            (max(finished, 0),),  # a negative LIMIT is no limit
+        )
+        return [_job(row) for row in rows]
+
     # Internals
 
     @contextmanager
@@ -553,8 +563,10 @@ class SQLiteLedger:
                 db.execute("UPDATE jobs SET kind = 'cold' WHERE id = ?", (pending.id,))
 
     def _expire_leases(self, db: sqlite3.Connection, t: float) -> None:
+        # No ORDER BY: with one, SQLite scans every job in id order, and not only the running ones.
+        # Any order will do, because there is at most one running job per (model, shard).
         expired = db.execute(
-            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ? ORDER BY id", (t,)
+            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ?", (t,)
         ).fetchall()
         for row in expired:
             self._retry(db, _job(row), t, "lease expired", None)

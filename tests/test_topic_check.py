@@ -144,7 +144,7 @@ def test_route_takes_the_names_and_the_facts_at_one_moment(check):
         """Another client adds the genre just before the router reads the subject's facts."""
 
         def facts_as_of(self, t=None, **match):
-            if not self.fact_history("The World", "genre"):
+            if match and not self.fact_history("The World", "genre"):
                 self.insert_fact("The World", "genre", "jazz")
             return super().facts_as_of(t, **match)
 
