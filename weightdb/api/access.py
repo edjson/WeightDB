@@ -45,8 +45,8 @@ log = logging.getLogger(__name__)
 MIN_TOKEN = 16
 """The fewest characters a token may have. A shorter one could be found by trying."""
 
-OPEN_PATHS = frozenset({"/ui", "/ui/", *(f"/ui/{name}" for name in PAGE_FILES)})
-"""What a request gets without the token: the dashboard's page."""
+OPEN_PATHS = frozenset({"/health", "/ui", "/ui/", *(f"/ui/{name}" for name in PAGE_FILES)})
+"""What a request gets without the token: the dashboard's page, and for a monitor whether all is well."""
 
 
 def read_token(path: Path) -> str:

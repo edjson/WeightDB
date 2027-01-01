@@ -64,7 +64,7 @@ from weightdb.api.live_check import _differ, _tensors, commit, save_report
 from weightdb.ledger import Ledger
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.models import load_model_config
-from weightdb.shards import DEFAULT_ROOT, normalize_subject, read_shard_metadata, shard_path
+from weightdb.shards import DEFAULT_ROOT, FACT_IDS, FACTS_DIGEST, normalize_subject, read_shard_metadata, shard_path
 from weightdb.train import TrainShard, train_shard
 from weightdb.train.fake import fake_train_shard
 from weightdb.types import Fact, ShardVersion
@@ -137,6 +137,11 @@ def look_up(ledger: Ledger, fact_id: int, model: str) -> tuple[Fact, list[Traine
         )
     if fact.deleted_at is None:
         raise ValueError(f"fact {fact_id} is live. Delete it, and prove that once its shard is rebuilt")
+    if not fact.subject:  # weightdb.ledger.copy --live-only keeps the id of the newest fact without its text
+        raise ValueError(
+            f"this database is a copy that left out the text of fact {fact_id}, so its delete cannot be proven "
+            "here. Prove it in the database that was copied"
+        )
     # One read of the state is enough. All that comes after it is history, which no write changes.
     state = ledger.shard_state(model, fact.shard_id)
     if state.live_version is None and not state.quarantined:  # as in a copy of a ledger
@@ -258,7 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if any(v["differ"] for v in versions):
         if control["differ"] == 0:
             note = STILL_THERE
-        elif any("fact_ids" in v["metadata_that_differs"] for v in versions):
+        elif any({FACT_IDS, FACTS_DIGEST} & set(v["metadata_that_differs"]) for v in versions):
             note = OTHER_FACTS
         else:
             note = CANNOT_TELL

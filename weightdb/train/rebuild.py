@@ -21,9 +21,8 @@ help.
 It exits 2 and queues nothing if --db does not exist or is empty, if the ledger has no such model
 or shard, if --shard or --all finds that no fact was ever written there, so that there is nothing
 to train, or if --lost finds no readable file with the name of any version in the ledger, and so
-was most likely given the wrong folder. The folder of another ledger with the same model goes
-unnoticed, because its files have the same names. A shard whose facts were all deleted can be
-rebuilt, because the server still loads its live version.
+was most likely given the wrong folder. A file of another database counts as lost. A shard whose
+facts were all deleted can be rebuilt, because the server still loads its live version.
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ from pathlib import Path
 
 from weightdb.ledger import Ledger, enough_held
 from weightdb.ledger.sqlite import SQLiteLedger
-from weightdb.shards import read_shard_metadata, shard_path
+from weightdb.shards import other_facts, read_shard_metadata, shard_path
 from weightdb.types import ShardVersion
 
 
@@ -60,8 +59,9 @@ def needed_versions(ledger: Ledger, base_model: str) -> list[ShardVersion]:
     return needed
 
 
-def unreadable(version: ShardVersion, root: Path) -> str | None:
-    """The version's file and why its header cannot be read or names another version, or None."""
+def unreadable(version: ShardVersion, root: Path, ledger: Ledger) -> str | None:
+    """The version's file and why its header cannot be read, names another version or belongs to
+    another database, or None."""
     path = shard_path(version.base_model, version.shard_id, version.version, root)
     try:
         path.open("rb").close()  # safetensors would call a file missing that it may not open
@@ -70,13 +70,13 @@ def unreadable(version: ShardVersion, root: Path) -> str | None:
         return f"{path}: {getattr(e, 'strerror', None) or e}"
     if any(meta.get(key) != str(getattr(version, key)) for key in ("base_model", "shard_id", "version")):
         return f"{path}: it is the file of another version"
-    return None
+    return other_facts(path, ledger, meta)
 
 
 def holds_any_version(root: Path, ledger: Ledger) -> bool:
     """Whether `root` has a readable file of any version that the ledger ever recorded."""
     return any(
-        unreadable(version, root) is None
+        unreadable(version, root, ledger) is None
         for model in ledger.active_models
         for shard_id in range(ledger.num_shards)
         for version in ledger.versions(model, shard_id)
@@ -116,7 +116,7 @@ def main() -> int:
         if args.lost:
             root = Path(args.shards_root).resolve()
             needed = [v for model in models for v in needed_versions(ledger, model)]
-            lost = {v: why for v in needed if (why := unreadable(v, root)) is not None}
+            lost = {v: why for v in needed if (why := unreadable(v, root, ledger)) is not None}
             if lost and not holds_any_version(root, ledger):
                 p.error(
                     f"{root} has no readable file of any version in {args.db}. That is most likely the wrong "

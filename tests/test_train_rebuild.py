@@ -165,6 +165,23 @@ def test_lost_takes_a_shard_whose_file_is_damaged(ledger, run, damage):
     assert code == 0 and queued(ledger) == [("model-a", 1)] and "out of service" not in printed
 
 
+def test_lost_takes_a_shard_whose_file_is_of_another_database(ledger, run):
+    insert(ledger, 0, "r")
+    insert(ledger, 1, "r")
+    train(ledger)
+    with SQLiteLedger("other.sqlite", num_shards=NUM_SHARDS, active_models=MODELS) as other:
+        insert(other, 1, "another r")
+        while run_once(other, "w", train=fake_train_shard, root=Path("theirs")) is not None:
+            pass
+    shutil.copy(file(1, 1, root="theirs"), file(1, 1))
+    code, printed = run("--lost")
+    assert code == 0 and queued(ledger) == [("model-a", 1)] and "another database" in printed
+    shutil.rmtree(Path("shards"))
+    shutil.copytree("theirs", "shards")
+    code, printed = run("--lost", "--model", "model-b")
+    assert code == 2 and "most likely the wrong folder" in " ".join(printed.split())
+
+
 def test_lost_queues_nothing_if_the_folder_has_no_file_of_the_ledger(ledger, run, tmp_path):
     insert(ledger, 0, "r")
     for relations in ("r1", "r2"), ("r3",), ("r4",):

@@ -43,6 +43,8 @@ class _Leaky:
         self._ledger = ledger
     def shard_states(self, model):
         return [dataclasses.replace(s, quarantined=False) for s in self._ledger.shard_states(model)]
+    def shard_state(self, model, shard_id):
+        return dataclasses.replace(self._ledger.shard_state(model, shard_id), quarantined=False)
     def __getattr__(self, name):
         return getattr(self._ledger, name)
 

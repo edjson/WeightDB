@@ -18,7 +18,8 @@ from weightdb.types import Answer, AnswerSource, Fact, ShardState
 
 
 class _Deleted(Exception):
-    """A fact was deleted while the question waited for the model to answer it from that fact."""
+    """A fact was deleted, or the shard quarantined, while the question waited for the model to answer
+    it from that."""
 
 
 def answer(
@@ -48,7 +49,7 @@ def answer(
 
     The model answers one question at a time, so this one may have to wait for it. If a fact of
     its shard is deleted meanwhile, or for the fallback a fact of its prompt, it starts over from
-    the ledger as it is then. So no answer that begins after a delete comes from a version or a
+    the ledger as it is then. So does one that waits for a shard which a rebuild quarantines. So no answer that begins after a delete comes from a version or a
     prompt that holds the fact.
 
     It also starts over when its version cannot be loaded: a newer one may have gone live since the
@@ -119,8 +120,12 @@ def answer(
 def _refuse_after_a_delete(ledger: Ledger, state: ShardState, prompt: list[Fact] | None = None) -> None:
     """Raises _Deleted if a fact was deleted after `state` was read: any fact of the shard, or
     only one of those in the `prompt`, so that a stream of other deletes cannot hold up the
-    questions about a quarantined shard."""
-    if ledger.shard_state(state.base_model, state.shard_id).last_delete_at == state.last_delete_at:
+    questions about a quarantined shard. Without a prompt the shard's version is about to answer,
+    so it raises too if the shard was quarantined for a rebuild meanwhile."""
+    now = ledger.shard_state(state.base_model, state.shard_id)
+    if prompt is None and now.quarantined:
+        raise _Deleted
+    if now.last_delete_at == state.last_delete_at:
         return
     if prompt is None or any(ledger.get_fact(f.id).deleted_at is not None for f in prompt):
         raise _Deleted

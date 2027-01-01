@@ -24,6 +24,7 @@ import tiny_lm  # noqa: E402
 import weightdb.train  # noqa: E402
 from weightdb.api import prove_delete  # noqa: E402
 from weightdb.api.delete_check import Signals  # noqa: E402
+from weightdb.ledger.copy import copy_ledger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
 from weightdb.models import TrainSettings  # noqa: E402
 from weightdb.shards import load_shard, save_shard, shard_path  # noqa: E402
@@ -228,6 +229,18 @@ def test_a_file_with_one_value_changed_in_its_last_bit_is_found(at, prove):
     assert prove_delete.CANNOT_TELL in printed
 
 
+def test_a_file_trained_on_other_facts_with_the_same_ids_is_said_to_be_another_databases(at, prove):
+    def change(tensors, metadata):
+        metadata["facts_sha256"] = "0" * 64
+        values = tensors[min(tensors)].view(-1)
+        values[0] = torch.nextafter(values[0], torch.tensor(torch.inf))
+
+    rewrite(folder := at("rebuilt"), change)
+    code, report, _ = prove(folder)
+    assert (code, report["versions"][0]["metadata_that_differs"]) == (1, ["facts_sha256"])
+    assert report["note"] == prove_delete.OTHER_FACTS
+
+
 def test_a_file_whose_metadata_says_less_is_no_fault(at, prove):
     """As that of a WeightDB that wrote fewer entries."""
     rewrite(folder := at("rebuilt"), lambda tensors, metadata: metadata.pop("system_prompt_sha256"))
@@ -346,6 +359,19 @@ def test_a_shard_that_nothing_was_trained_on_has_nothing_to_prove(tmp_path, prov
     with pytest.raises(SystemExit):
         prove(folder, "--trainer", "fake", fact=1)
     assert "nothing was trained on shard 0 of tiny in this database" in capsys.readouterr().err
+
+
+def test_a_copy_that_left_out_the_text_of_the_fact_cannot_prove_its_delete(tmp_path, prove, capsys):
+    (folder := tmp_path / "live-only").mkdir()
+    with open_ledger(tmp_path, (tiny_lm.SLUG,), 1) as ledger:
+        ledger.insert_fact(*FACTS[0])
+        ledger.delete_fact(ledger.insert_fact(*FACTS[1]).id)
+    copy_ledger(tmp_path / "facts.sqlite", folder / "facts.sqlite", live_only=True)
+    with open_ledger(folder) as ledger:
+        train_all(ledger, folder, fake_train_shard)
+    with pytest.raises(SystemExit):
+        prove(folder, "--trainer", "fake")
+    assert "a copy that left out the text of fact 2" in capsys.readouterr().err
 
 
 def test_a_fact_that_was_stored_again_is_refused_and_another_value_is_not(stand_in, prove, capsys):

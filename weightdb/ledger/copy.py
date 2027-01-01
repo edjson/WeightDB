@@ -21,8 +21,9 @@ if the copy is to replace the old ledger, stop the server before you copy.
 Start the server and the trainers on the copy with one new folder, the same for all, as --shards-root.
 Never let both ledgers use one folder at the same time. From the copy on they hand out the same version
 numbers, and so do two copies of one ledger. So trainings fail and start over, now and then the file of
-one replaces the other's, and a server that is started on the other's folder takes its files for its own.
-Questions are then answered from the other ledger's facts, also from those that were deleted here.
+one replaces the other's. The server and the trainers refuse a file that was trained on other facts than
+their ledger lists for it (weightdb.shards), but not one that an older WeightDB has trained on facts with
+the same ids.
 
 --live-only leaves out the facts that were deleted or replaced by an update, so a listing as of an
 earlier time lacks them. It is the one way to get their text out of a database. The old file still has

@@ -43,8 +43,8 @@ def ledger(db):
         yield ledger
 
 
-def client_for(ledger, db, generator=None, watcher=SimpleNamespace(running=True), min_free_mib=0):
-    app = create_app(ledger, generator or FakeGenerator(ledger))
+def client_for(ledger, db, generator=None, watcher=SimpleNamespace(running=True), min_free_mib=0, **options):
+    app = create_app(ledger, generator or FakeGenerator(ledger), **options)
     add_health(app, ledger, db, db.parent / "shards" / "to come", watcher, min_free_mib=min_free_mib)
     return TestClient(app, raise_server_exceptions=False)
 
@@ -59,6 +59,12 @@ def problems(client):
     body = r.json()
     assert (r.status_code, body["ok"]) == ((503, False) if body["problems"] else (200, True))
     return body["problems"]
+
+
+def test_a_monitor_needs_no_token(ledger, db):
+    client = client_for(ledger, db, token="a-token-for-the-tests")
+    assert client.get("/state").status_code == 401
+    assert problems(client) == []
 
 
 def test_a_server_that_can_work_is_ok_and_tells_the_free_space(client):

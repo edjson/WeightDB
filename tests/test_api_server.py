@@ -916,6 +916,15 @@ def test_only_a_delete_in_its_own_shard_makes_a_waiting_question_start_over(ledg
     assert (a.source, a.version, a.text, busy.asked) == ("shard", 1, "London", 1)
 
 
+def test_a_question_that_waits_while_its_shard_is_quarantined_for_a_rebuild_is_answered_from_the_ledger(
+    ledger, busy
+):
+    [born, _] = ledger.facts_as_of()
+    busy.meanwhile = lambda: ledger.queue_rebuild(MODEL, born.shard_id, quarantine=True)
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert (a.source, a.version, a.text, busy.asked) == ("fallback", None, "London", 2)
+
+
 def test_the_fallback_starts_over_when_a_fact_in_its_prompt_is_updated_and_then_deleted(ledger, busy):
     [born, _] = ledger.facts_as_of()
     mother = ledger.insert_fact("Ada Lovelace", "mother", "Annabella Byron")
