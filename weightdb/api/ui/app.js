@@ -25,6 +25,7 @@ const MAX_NEW_TOKENS = 64;
 /* The most tokens of an answer in the ask box. POST /ask allows up to 512. */
 
 const STATES = {
+  unloadable: "cannot load",
   quarantined: "quarantined",
   training: "training",
   ready: "ready to swap",
@@ -51,6 +52,8 @@ function runningShards(state) {
 }
 
 function shardState(shard, running) {
+  /* Before the quarantine, because a rebuild that cannot be loaded never lifts it. */
+  if (shard.load_error) return "unloadable";
   if (shard.quarantined) return "quarantined";
   if (running.has(shardKey(shard.base_model, shard.shard_id))) return "training";
   if (shard.ready_version !== null) return "ready";
@@ -120,6 +123,9 @@ function diffState(prev, next) {
     if (deleted) landed.push([shard.last_delete_at, "a delete landed"]);
     for (const [, text] of landed.sort((a, b) => a[0] - b[0])) say(text);
     if (shard.quarantined !== old.quarantined) say(shard.quarantined ? "quarantine set" : "quarantine lifted");
+    if ((shard.load_error ?? null) !== (old.load_error ?? null)) {
+      say(shard.load_error ? `the server cannot load ${shard.load_error}` : "no version fails to load any more");
+    }
     if (shard.ready_version !== old.ready_version && shard.ready_version !== null) {
       say(`version ${shard.ready_version} is ready to swap in`);
     }
@@ -204,6 +210,7 @@ function drawCell(shard, name) {
     `ready to swap: ${shard.ready_version ?? "none"}`,
     `quarantined: ${shard.quarantined}`,
     `dirty: ${shard.dirty}`,
+    `cannot load: ${shard.load_error ?? "none"}`,
     `retrain waiting: ${shard.pending ?? "none"}`,
     `last write: ${shard.last_write_at === null ? "none" : clockTime(shard.last_write_at)}`,
     `last delete: ${shard.last_delete_at === null ? "none" : clockTime(shard.last_delete_at)}`,

@@ -1,7 +1,9 @@
 """The LRU cache behind the inference worker: order, eviction, shared loads, failed loads."""
 
+import gc
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -163,3 +165,48 @@ def test_a_failed_load_reaches_the_caller_and_is_not_cached():
     assert len(cache) == 0
     assert cache.get("k") == ("k", False)
     assert attempts == ["k", "k"]
+
+
+def test_the_cache_remembers_why_a_load_failed_until_one_succeeds():
+    broken = {"a", "b"}
+
+    def load(key):
+        if key in broken:
+            raise OSError(f"no {key}")
+        return key
+
+    cache = LRUCache(2, load)
+    for call, key in ((cache.get, "a"), (cache.preload, "b")):
+        with pytest.raises(OSError):
+            call(key)
+    cache.get("c")
+    assert cache.failed() == {"a": "OSError: no a", "b": "OSError: no b"}
+    broken.clear()
+    cache.preload("a")
+    assert cache.failed() == {"b": "OSError: no b"}
+    assert cache.discard("b") is False
+    assert cache.failed() == {}
+
+
+def test_a_failed_load_frees_what_it_had_read_at_once():
+    class Data:
+        pass
+
+    read = []
+
+    def load(key):
+        data = Data()
+        read.append(weakref.ref(data))
+        raise OSError("the file ends too early")
+
+    cache = LRUCache(2, load)
+    gc.disable()  # a server that tries a damaged file at every poll cannot wait for the collector
+    try:
+        for call in (cache.get, cache.preload):
+            try:
+                call("k")
+            except OSError:
+                pass
+        assert [data() for data in read] == [None, None]
+    finally:
+        gc.enable()

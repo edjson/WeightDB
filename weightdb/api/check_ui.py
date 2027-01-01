@@ -5,8 +5,8 @@
 
 It serves the API over a MemoryLedger with FakeGenerator on the CPU, opens /ui in headless
 Chromium, and watches the page while one fact moves through the system: insert it, claim its
-retrain, record the version, swap it in, ask the question in the page's own ask box, then
-delete it. After each step it waits for the page to show the new state, screenshots it, and
+retrain, record the version, swap it in, ask the question in the page's own ask box, lose its shard file, then
+delete the fact. After each step it waits for the page to show the new state, screenshots it, and
 checks what it shows. It also checks the three things the page promises the server: at most
 one API request in flight, no faster than one poll a second, and no polling while the tab is
 hidden, then wedges the ledger to see the page call itself stale rather than wait for ever.
@@ -36,7 +36,7 @@ import httpx
 from weightdb.api.server import create_app
 from weightdb.ledger import Ledger
 from weightdb.ledger.memory import MemoryLedger
-from weightdb.serve import Generation, Generator
+from weightdb.serve import Generation, Generator, ShardRef
 from weightdb.serve.fake import FakeGenerator, swap_in_ready
 from weightdb.shards import shard_for, shard_path
 from weightdb.train.fake import fake_train_shard
@@ -218,7 +218,8 @@ def run(args: argparse.Namespace) -> int:
 
     ledger = MemoryLedger(num_shards=SHARDS, active_models=(MODEL,))
     generator = slow_ask(FakeGenerator(ledger))
-    app = create_app(ledger, generator, results=args.results)
+    unloadable: dict[ShardRef, str] = {}
+    app = create_app(ledger, generator, results=args.results, load_errors=unloadable.copy)
     port = args.port or free_port()
     shard_id = shard_for(FACT["subject"], SHARDS)
     cell = f'.cell[data-shard="{MODEL}/{shard_id}"]'
@@ -279,7 +280,7 @@ def run(args: argparse.Namespace) -> int:
         checks.expect(page.locator(".cell").count() == SHARDS, f"the grid shows {SHARDS} shards")
         fresh = page.locator('.cell[data-state="none"]').count()
         checks.expect(fresh == SHARDS, "every shard starts with no version")
-        checks.expect(page.locator("#legend li").count() == 6, "the legend names all six shard states")
+        checks.expect(page.locator("#legend li").count() == 7, "the legend names all seven shard states")
         shot("empty-grid")
 
         print("an insert through the API")
@@ -345,6 +346,17 @@ def run(args: argparse.Namespace) -> int:
             checks.expect(want in answer, f"the answer shows {want!r}")
         checks.expect(not page.is_visible("#answer-cut"), "a finished answer is not called cut off")
         shot("answer")
+
+        print("a live version the server can no longer load")
+        unloadable[ShardRef(MODEL, shard_id, 1)] = "FileNotFoundError: its file is gone"
+        state_of("unloadable")
+        why = "version 1: FileNotFoundError: its file is gone"
+        checks.expect(why in page.locator(cell).get_attribute("title"), "the cell's tooltip says why")
+        checks.expect(f"cannot load {why}" in log_text(), "the event log says why")
+        shot("cannot-load")
+        unloadable.clear()
+        state_of("live")
+        checks.expect("no version fails to load any more" in log_text(), "the event log has it loading again")
 
         print("a delete through the API")
         began = time.monotonic()
@@ -483,6 +495,7 @@ def diff_cases(page: Page, checks: Checks) -> None:
         "last_write_at": None,
         "pending": None,
         "dirty": True,
+        "load_error": None,
     }
     job = {
         "id": 7,
@@ -557,6 +570,16 @@ def diff_cases(page: Page, checks: Checks) -> None:
             "a swap",
             pair({"live_version": 3, "live_snapshot_at": 99.0, "ready_version": None, "dirty": False}, []),
             ["version 3 swapped in"],
+        ),
+        (
+            "a version the server cannot load",
+            pair({"load_error": "version 3: ValueError: truncated"}, []),
+            ["cannot load version 3: ValueError: truncated"],
+        ),
+        (
+            "a server that does not have that field",
+            (snapshot, {**snapshot, "now": 101.0, "shards": [{k: v for k, v in shard.items() if k != "load_error"}]}),
+            [],
         ),
         ("a new job", pair({}, [job]), ["warm job 7 queued"]),
         ("a job starting", after(state="running", worker_id="w1"), ["job 7 started on w1"]),

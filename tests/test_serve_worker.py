@@ -14,7 +14,7 @@ pytest.importorskip("peft")
 
 import tiny_lm  # noqa: E402
 from weightdb.prompts import render, student_messages  # noqa: E402
-from weightdb.serve import Generator, ShardRef  # noqa: E402
+from weightdb.serve import Generator, ShardLoadError, ShardRef  # noqa: E402
 from weightdb.serve.lora import lora_shapes, peft_merged  # noqa: E402
 from weightdb.serve.random_shards import random_lora, write_random_shard  # noqa: E402
 from weightdb.serve.reader import ShardReader  # noqa: E402
@@ -178,7 +178,7 @@ def test_a_hit_never_touches_the_disk_and_a_miss_does(root, expected, tmp_path):
         shard_path(SLUG, ref.shard_id, ref.version, tmp_path).unlink()
     g = ask(gen, S0)
     assert (g.cache_hit, g.token_ids) == (True, expected[QUESTIONS[0], S0])
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ShardLoadError, match="FileNotFoundError"):
         ask(gen, S1)
 
 
@@ -367,10 +367,12 @@ def test_shards_that_do_not_fit_the_model_are_refused(tmp_path, shapes):
 
     gen = worker(tmp_path)
     for shard_id, error in [(0, "not a LoRA weight"), (1, "no LoRA weights"), (2, "shape"), (3, "lora_r")]:
-        with pytest.raises(ValueError, match=error):
+        with pytest.raises(ShardLoadError, match=f"ValueError.*{error}"):
             ask(gen, ShardRef(SLUG, shard_id, 1))
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ShardLoadError, match="FileNotFoundError") as lost:
         ask(gen, ShardRef(SLUG, 9, 1))
+    assert lost.value.ref == ShardRef(SLUG, 9, 1)
+    assert set(gen.cache_info().failed) == {ShardRef(SLUG, i, 1) for i in (0, 1, 2, 3, 9)}
     with pytest.raises(ValueError, match="not tiny"):
         gen.generate(student_messages("Hi?"), base_model=SLUG, shard=ShardRef("other", 4, 1))
     assert gen.cache_info().versions == []

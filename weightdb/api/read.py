@@ -13,7 +13,7 @@ from functools import partial
 from weightdb.ledger import Ledger
 from weightdb.prompts import student_messages, teacher_messages
 from weightdb.router import TopicCheck, oracle_route, route
-from weightdb.serve import Generator, ShardRef
+from weightdb.serve import Generator, ShardLoadError, ShardRef
 from weightdb.types import Answer, AnswerSource, Fact, ShardState
 
 
@@ -40,7 +40,8 @@ def answer(
     A quarantined shard never answers: its questions go to the fallback. With
     fallback_dirty, so do questions about a dirty shard (ShardState.dirty): its live version
     misses a write, or it has none. Without it, a shard with no live version yet leaves the
-    base model to answer alone.
+    base model to answer alone. A shard whose live version cannot be loaded, because its file is
+    lost or damaged, goes to the fallback too: its facts are all in the ledger.
 
     topic_check: the router's (see router.route). A question that names a subject but asks for
     nothing its live facts cover then goes to the base model alone. Oracle routing never uses it.
@@ -49,9 +50,14 @@ def answer(
     its shard is deleted meanwhile, or for the fallback a fact of its prompt, it starts over from
     the ledger as it is then. So no answer that begins after a delete comes from a version or a
     prompt that holds the fact.
+
+    It also starts over when its version cannot be loaded: a newer one may have gone live since the
+    question looked, and the old file be gone. If that version is still the live one, or the newer
+    one cannot be loaded either, the fallback answers.
     """
     start = time.perf_counter()
     model = base_model or ledger.active_models[0]
+    lost: list[tuple[int, int]] = []  # shard id and version of each one that could not be loaded
     while True:
         shard_id = version = shard = on_turn = None
         source = AnswerSource.BASE
@@ -72,7 +78,8 @@ def answer(
         if routed is not None:
             shard_id = routed.shard_id
             state = states[shard_id]
-            if state.quarantined or (fallback_dirty and state.dirty):
+            unloadable = (shard_id, state.live_version) in lost or len(lost) > 1
+            if state.quarantined or unloadable or (fallback_dirty and state.dirty):
                 live = ledger.facts_as_of(asked_at, subject=routed.subject)
                 messages = teacher_messages(question, live)
                 source = AnswerSource.FALLBACK
@@ -88,6 +95,9 @@ def answer(
                 messages, base_model=model, shard=shard, max_new_tokens=max_new_tokens, on_turn=on_turn
             )
         except _Deleted:
+            continue
+        except ShardLoadError as e:
+            lost.append((e.ref.shard_id, e.ref.version))
             continue
         break
 
