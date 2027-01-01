@@ -140,6 +140,19 @@ def test_two_ledgers_on_one_file_share_facts_claims_and_the_clock(tmp_path, cloc
         assert fact.created_at < job.started_at < version.created_at < version.live_at
 
 
+def test_ledgers_on_one_file_share_whose_turn_it_is(tmp_path, clock):
+    path = tmp_path / "ledger.db"
+    with SQLiteLedger(path, num_shards=4, active_models=MODELS[:1], clock=clock) as one:
+        facts = [one.insert_fact(subject_in(shard_id, 4), "born in", "London") for shard_id in range(4)]
+        for fact in facts[:2]:
+            one.delete_fact(fact.id)
+        clock.advance(61)
+        assert one.claim_job("w1").kind is JobKind.COLD
+        with SQLiteLedger(path, clock=clock) as other:  # as after a restart
+            assert other.claim_job("w2").kind is JobKind.WARM
+            assert one.claim_job("w1").kind is JobKind.COLD
+
+
 def test_a_snapshot_holds_off_a_writer_on_another_connection(tmp_path):
     with SQLiteLedger(tmp_path / "l.db") as reader, SQLiteLedger(tmp_path / "l.db") as writer:
         written = threading.Event()

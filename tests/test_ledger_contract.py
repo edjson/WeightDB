@@ -1,5 +1,6 @@
 """Behavior every Ledger implementation must have. Each one in LEDGERS runs every test."""
 
+import random
 import threading
 from collections.abc import Iterator
 
@@ -226,6 +227,102 @@ def test_claim_takes_cold_first_then_oldest_and_one_running_job_per_shard(ledger
     ledger.insert_fact(subject_in(0, "y"), "r", "o")  # shard 0 is busy: this waits
     assert claim(ledger, "w2").shard_id == 1
     assert claim(ledger, "w2") is None
+
+
+def run_while_deletes_go_on(ledger, clock, jobs, job_s, fails=()):
+    """Run `jobs` jobs of `job_s` seconds. A fact of shard 0 is deleted during each of them, so a
+    rebuild is always waiting. The jobs of the shards in `fails` fail. Returns each job's shard."""
+    doomed = [ledger.insert_fact(subject_in(0), f"r{i}", "o") for i in range(jobs + 1)]
+    ledger.delete_fact(doomed.pop().id)
+    shards = []
+    for fact in doomed:
+        job = claim(ledger, lease_s=2 * job_s)
+        shards.append(job.shard_id)
+        clock.advance(job_s)
+        ledger.delete_fact(fact.id)
+        if job.shard_id in fails:
+            ledger.fail_job(job, "out of memory")
+        else:
+            ledger.record_version(job)
+    return shards
+
+
+def test_after_a_rebuild_one_warm_job_that_waited_too_long_goes_first(ledger, clock):
+    for shard_id in (2, 1):
+        ledger.insert_fact(subject_in(shard_id), "r", "o")
+    assert run_while_deletes_go_on(ledger, clock, jobs=8, job_s=25) == [0, 0, 0, 2, 0, 1, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("job_s", "shards"), [(25, [0, 0, 0, 1, 0, 2, 0, 1, 0, 0, 0, 1]), (100, [0, 1, 0, 2, 0, 1, 0, 1])]
+)
+def test_a_warm_job_that_fails_waits_anew_and_behind_the_others(ledger, clock, job_s, shards):
+    for shard_id in (1, 2):
+        ledger.insert_fact(subject_in(shard_id), "r", "o")
+    assert run_while_deletes_go_on(ledger, clock, len(shards), job_s, fails={1}) == shards
+
+
+def test_a_call_for_one_model_goes_by_the_last_job_of_that_model(ledger, clock):
+    facts = [ledger.insert_fact(subject_in(shard_id), "r", "o") for shard_id in range(3)]
+    for fact in facts[:2]:
+        ledger.delete_fact(fact.id)
+    clock.advance(61)
+    calls = ["model-a", "model-b", None, "model-b"]
+    assert [ledger.claim_job("w", base_model=model).kind for model in calls] == [
+        JobKind.COLD,
+        JobKind.COLD,  # the last job was cold, but not one of model-b
+        JobKind.WARM,  # a call for any model goes by the last job of all
+        JobKind.WARM,  # the last job was warm, but the last one of model-b was cold
+    ]
+
+
+@pytest.mark.parametrize(
+    ("warm_wait_s", "shards"), [(0, [0, 1, 0, 0]), (30, [0, 0, 1, 0]), (float("inf"), [0, 0, 0, 0])]
+)
+def test_how_long_a_warm_job_waits_for_its_turn_can_be_set(clock, tmp_path, warm_wait_s, shards):
+    options = {"num_shards": NUM_SHARDS, "active_models": MODELS, "warm_wait_s": warm_wait_s, "clock": clock}
+    with SQLiteLedger(tmp_path / "ledger.db", **options) as sqlite:
+        for ledger in (MemoryLedger(**options), sqlite):
+            ledger.insert_fact(subject_in(1), "r", "o")
+            assert run_while_deletes_go_on(ledger, clock, jobs=4, job_s=25) == shards
+
+
+@pytest.mark.parametrize("warm_wait_s", [-1, float("nan")])
+def test_a_wait_below_zero_is_refused(tmp_path, warm_wait_s):
+    with pytest.raises(ValueError, match="warm_wait_s must be at least 0"):
+        MemoryLedger(warm_wait_s=warm_wait_s)
+    with pytest.raises(ValueError, match="warm_wait_s must be at least 0"):
+        SQLiteLedger(tmp_path / "ledger.db", warm_wait_s=warm_wait_s)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_both_ledgers_hand_out_the_same_jobs_in_the_same_order(clock, tmp_path, seed):
+    rng, facts, claimed = random.Random(seed), [], []
+    memory = LEDGERS["memory"](clock, tmp_path)
+    with LEDGERS["sqlite"](clock, tmp_path) as sqlite:
+
+        def both(name, *args, **kwargs):
+            ours, theirs = [getattr(ledger, name)(*args, **kwargs) for ledger in (memory, sqlite)]
+            assert ours == theirs, name
+            return ours
+
+        for i in range(200):
+            clock.advance(rng.choice([0, 10, 30]))
+            step = rng.choice(["insert", "insert", "delete", "claim", "claim", "end", "end"])
+            if step == "insert":
+                facts.append(both("insert_fact", subject_in(rng.randrange(NUM_SHARDS)), f"r{i}", "o"))
+            elif step == "delete" and facts:
+                both("delete_fact", facts.pop(rng.randrange(len(facts))).id)
+            elif step == "claim":
+                claimed.append(both("claim_job", "w", base_model=rng.choice([None, *MODELS]), lease_s=200))
+            elif step == "end" and claimed:
+                job = claimed.pop(rng.randrange(len(claimed)))
+                if job is None or not both("renew_lease", job):
+                    continue  # there was no job, or its lease ran out
+                if rng.random() < 0.3:
+                    both("fail_job", job, "out of memory")
+                elif both("record_version", job).accepted:
+                    both("swap_in", job.base_model, job.shard_id, job.target_version)
 
 
 def test_a_recorded_version_waits_for_the_swap(ledger):

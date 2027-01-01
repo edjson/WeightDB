@@ -49,11 +49,14 @@ class MemoryLedger:
         stopwatch: Callable[[], float] | None = None,
         retry_base_s: float = 1.0,
         retry_max_s: float = 300.0,
+        warm_wait_s: float = 60.0,
         shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
         """clock, stopwatch: see ledger.Timestamps.
 
         retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
+
+        warm_wait_s: a warm job that has waited for longer may go before the next cold one.
 
         shard_root: where shard files live. Version numbers that already have a file
         there, say from an earlier run, are never handed out again."""
@@ -63,10 +66,13 @@ class MemoryLedger:
             raise ValueError("need at least one active model")
         if not 0 < retry_base_s <= retry_max_s:
             raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
+        if not warm_wait_s >= 0:
+            raise ValueError(f"warm_wait_s must be at least 0, got {warm_wait_s}")
         self._num_shards = num_shards
         self._models = tuple(check_model_slug(m) for m in active_models)
         self._timestamps = Timestamps(clock, stopwatch)
         self._retry_s = retry_base_s, retry_max_s
+        self._warm_wait_s = warm_wait_s
         self._lock = threading.RLock()
         self._last_t = float("-inf")
         self._facts: dict[int, Fact] = {}
@@ -75,6 +81,7 @@ class MemoryLedger:
         self._change_times: list[float] = []
         self._change_ids: list[int] = []
         self._jobs: dict[int, Job] = {}
+        self._last_kind: dict[str | None, JobKind] = {}  # of the last job handed out, by model; None is any
         self._shards = {(m, s): _Shard() for m in self._models for s in range(num_shards)}
         self._versions: dict[tuple[str, int], list[ShardVersion]] = {k: [] for k in self._shards}
         if shard_root is not None:
@@ -233,7 +240,11 @@ class MemoryLedger:
             ]
             if not ready:
                 return None
-            job = min(ready, key=lambda j: (j.kind is not JobKind.COLD, j.created_at, j.id))
+            overdue = [j for j in ready if j.kind is JobKind.WARM and t - _waits_since(j) > self._warm_wait_s]
+            if overdue and self._last_kind.get(base_model) is JobKind.COLD:
+                job = min(overdue, key=lambda j: (_waits_since(j), j.id))
+            else:
+                job = min(ready, key=lambda j: (j.kind is not JobKind.COLD, j.created_at, j.id))
             shard = self._shards[job.base_model, job.shard_id]
             shard.last_version += 1
             job = replace(
@@ -249,6 +260,7 @@ class MemoryLedger:
                 retry_at=None,
             )
             self._jobs[job.id] = job
+            self._last_kind[None] = self._last_kind[job.base_model] = job.kind
             return job
 
     def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
@@ -463,6 +475,11 @@ class MemoryLedger:
 def _fact_key(subject: str, relation: str) -> tuple[str, str]:
     """What makes two facts the same, as the router and the fallback see them."""
     return normalize_subject(subject), normalize_subject(relation)
+
+
+def _waits_since(job: Job) -> float:
+    """When the wait for its turn began. A failed job's begins anew at its retry_at."""
+    return job.created_at if job.retry_at is None else job.retry_at
 
 
 def _text(value: str, name: str) -> str:
