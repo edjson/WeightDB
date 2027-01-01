@@ -33,6 +33,28 @@
         <ul id="legend" class="legend"></ul>
       </section>
 
+      <section id="facts-section">
+        <h2>Facts</h2>
+        <form id="add-form" autocomplete="off">
+          <input id="add-subject" type="text" required pattern=".*\S.*" title="Not only spaces."
+                 aria-label="subject" placeholder="subject, e.g. Ada Lovelace" />
+          <input id="add-relation" type="text" required pattern=".*\S.*" title="Not only spaces."
+                 aria-label="relation" placeholder="relation, e.g. birthplace" />
+          <input id="add-object" type="text" required pattern=".*\S.*" title="Not only spaces."
+                 aria-label="value" placeholder="value, e.g. London" />
+          <button type="submit">Add fact</button>
+        </form>
+        <p id="facts-message" class="muted" role="status" hidden></p>
+        <input id="fact-search" type="search" aria-label="search the facts" placeholder="search the facts" />
+        <p id="facts-note" class="muted">loading&hellip;</p>
+        <table id="facts-table" hidden>
+          <thead>
+            <tr><th>subject</th><th>relation</th><th>value</th><th>status</th><th></th></tr>
+          </thead>
+          <tbody id="facts"></tbody>
+        </table>
+      </section>
+
       <section id="ask-section">
         <h2>Ask</h2>
         <form id="ask-form" autocomplete="off">
