@@ -7,6 +7,7 @@
   --surface: #ffffff;
   --ink: #191919;
   --ink-2: #666666;
+  --error: #d32f2f;
   --grid-line: #e7e7e7;
   --baseline: #c2c2c2;
   --border: rgba(11, 11, 11, 0.1);
@@ -45,6 +46,7 @@
     --surface: #191919;
     --ink: #efefef;
     --ink-2: #9c9c9c;
+    --error: #f06263;
     --grid-line: #303030;
     --baseline: #474747;
     --border: rgba(255, 255, 255, 0.1);
@@ -106,7 +108,7 @@ h2 {
 }
 
 .error {
-  color: var(--state-quarantined);
+  color: var(--error);
   margin: 6px 0 0;
 }
 
@@ -129,7 +131,7 @@ h2 {
 }
 
 .pill[data-state="error"] {
-  color: var(--state-quarantined);
+  color: var(--error);
 }
 
 /* Filled, like a dirty cell: the server is answering nothing, so what the page shows is old. */
@@ -159,10 +161,11 @@ section {
   grid-column: 1 / -1;
 }
 
-/* The charts sit side by side when the window is wide enough for both. */
+/* The charts sit side by side when the window is wide enough for both. A window narrower than
+   one of them makes them smaller, not the page wider than the window. */
 #results-section {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(520px, 100%), 1fr));
   gap: 0 24px;
   align-items: start;
 }
@@ -178,6 +181,21 @@ section {
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+
+/* What keeps jobs from being trained. Every shard can have a line, so the list scrolls before it
+   pushes the grid off the screen. */
+#trouble {
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+  max-height: 30vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+#trouble li + li {
+  margin-top: 4px;
 }
 
 /* The shard grid */
