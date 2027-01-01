@@ -1,3 +1,4 @@
+import dataclasses
 import signal
 import subprocess
 import sys
@@ -53,6 +54,88 @@ def test_a_lost_lease_aborts_the_job_and_records_nothing(ledger, clock, tmp_path
     assert retry is not None and retry.worker_id == "w2"
     assert ledger.versions(MODEL, 0) == []
     assert not shard_path(MODEL, 0, lost_version, tmp_path).exists()
+
+
+def test_a_lost_lease_is_logged_and_an_empty_queue_is_not(ledger, clock, tmp_path, monkeypatch, caplog):
+    """run_once returns None for both, so only the log shows that a training was thrown away."""
+
+    def run(train):
+        clock.advance(LEASE_S)  # however long a job waits after a lost lease
+        return run_once(ledger, "w1", train=train, root=tmp_path, lease_s=LEASE_S)
+
+    def before_a_heartbeat(*args, **kwargs):
+        clock.advance(LEASE_S + 1)
+        return fake_train_shard(*args, **kwargs)
+
+    def in_the_save(*args, **kwargs):
+        result = fake_train_shard(*args, **kwargs)
+        clock.advance(LEASE_S + 1)
+        return result
+
+    def before_an_error(*args, **kwargs):
+        clock.advance(LEASE_S + 1)
+        raise RuntimeError("out of memory")
+
+    caplog.set_level("INFO", "weightdb")
+    assert run(fake_train_shard) is None
+    assert caplog.messages == []
+
+    monkeypatch.setattr("weightdb.train.runner.time.monotonic", clock)
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    assert run(before_a_heartbeat) is None
+    assert run(in_the_save) is None
+    with pytest.raises(RuntimeError, match="out of memory"):
+        run(before_an_error)
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 3
+    for attempt, said in enumerate(warnings, start=1):
+        assert said.startswith("job 1 lost its lease of 10 s: ")
+        assert f"attempt {attempt} on {MODEL} shard 0 ran for 11.0 s" in said
+        assert "longer --lease-s" in said
+
+
+def test_a_lease_that_was_held_is_never_logged_as_lost(ledger, clock, tmp_path, caplog):
+    fact = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+
+    def fails(*args, **kwargs):
+        raise RuntimeError("out of memory")
+
+    def loses_its_fact(*args, **kwargs):
+        result = fake_train_shard(*args, **kwargs)
+        ledger.delete_fact(fact.id)
+        return result
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        run_once(ledger, "w1", train=fails, root=tmp_path, lease_s=LEASE_S)
+    clock.advance(LEASE_S)  # past the retry delay
+    assert not run_once(ledger, "w1", train=loses_its_fact, root=tmp_path, lease_s=LEASE_S).accepted
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_a_version_is_recorded_before_its_training_is_logged(ledger, clock, tmp_path, monkeypatch):
+    """A terminal that is paused can hold up a line for longer than the lease."""
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    monkeypatch.setattr("weightdb.train.runner.log.info", lambda *args: clock.advance(LEASE_S + 1))
+    result = run_once(ledger, "w1", train=fake_train_shard, root=tmp_path, lease_s=LEASE_S)
+    assert result is not None and result.accepted
+
+
+def test_the_log_says_how_a_training_went_and_nothing_about_its_facts(ledger, tmp_path, caplog):
+    """A fact in the log would still be there after a delete."""
+
+    def train(*args, **kwargs):
+        return dataclasses.replace(
+            fake_train_shard(*args, **kwargs),
+            steps=125, final_loss=0.01234, tokens_per_s=4321.0, peak_mem_bytes=3 * 2**30, seconds=20.5,
+        )
+
+    caplog.set_level("INFO", "weightdb")
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    run_once(ledger, "w1", train=train, root=tmp_path)
+    assert caplog.messages == [
+        f"job 1 trained {MODEL} shard 0 version 1: 125 steps, final loss 0.0123, 4321 tokens/s, "
+        "peak GPU memory 3.00 GiB, 20.5 s"
+    ]
 
 
 def test_the_ledger_refuses_a_stale_worker_and_a_second_record(ledger, clock, tmp_path):
