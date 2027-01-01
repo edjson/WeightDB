@@ -11,7 +11,16 @@ import weightdb
 from weightdb.models import CONFIG_DIR, load_base_model, load_model_config
 from weightdb.serve.worker import LoraGenerator
 
-BASE = 'slug = "m"\nhf_id = "o/m"\nrevision = "abc"\n\n[lora]\nr = 1\nalpha = 1\ntarget_modules = ["q_proj"]\n'
+BASE = """
+slug = "m"
+hf_id = "o/m"
+revision = "0123456789abcdef0123456789abcdef01234567"
+
+[lora]
+r = 1
+alpha = 1
+target_modules = ["q_proj"]
+"""
 TRAIN = """
 [train]
 method = "distill"
@@ -86,7 +95,6 @@ def test_a_config_of_ones_own_that_leads_nowhere_is_an_error(tmp_path, monkeypat
     [
         ("", False),
         ("trust_remote_code = false", False),
-        ('trust_remote_code = "true"', False),
         ("trust_remote_code = true", True),
     ],
 )
@@ -98,6 +106,13 @@ def test_only_a_toml_true_lets_a_config_run_repo_code(tmp_path, line, runs_repo_
 def test_a_string_of_target_modules_is_kept_as_one_regex(tmp_path):
     (tmp_path / "m.toml").write_text(BASE.replace('["q_proj"]', "'.*\\.q_proj'"))
     assert load_model_config("m", tmp_path).lora.target_modules == r".*\.q_proj"
+
+
+@pytest.mark.parametrize("dropout", ["0.1", "-0.1", "nan"])
+def test_a_lora_dropout_is_refused_with_the_reason(tmp_path, dropout):
+    (tmp_path / "m.toml").write_text(f"{BASE}dropout = {dropout}")
+    with pytest.raises(ValueError, match="lora dropout must be 0, or the same job would give other tensors"):
+        load_model_config("m", tmp_path)
 
 
 def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
@@ -119,6 +134,53 @@ def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     assert [n for n in elsewhere if re.fullmatch(targets, n)] == []
 
 
+def without(name, text):
+    return "\n".join(row for row in text.splitlines() if not row.startswith(f"{name} ="))
+
+
+@pytest.mark.parametrize("line", [f'revision = "{"0a" * 32}"', 'dtype = "float16"', 'dtype = "float32"'])
+def test_a_longer_commit_hash_and_each_dtype_will_do(tmp_path, line):
+    name = line.split(" = ")[0]
+    (tmp_path / "m.toml").write_text(f"{line}\n{without(name, BASE)}")
+    assert getattr(load_model_config("m", tmp_path), name) in line
+
+
+@pytest.mark.parametrize("line", [
+    "hf_id = 1", 'revision = "main"', 'revision = "0123456"', f'revision = "{"0a" * 21}"', 'dtype = "bfloat61"',
+    'trust_remote_code = "true"', "trust_remote_code = 1", "rocm_attn_implementation = true", "train = 1",
+    "trust_remote_cod = true",
+])
+def test_a_mistake_at_the_top_level_is_refused(tmp_path, line):
+    name = line.split(" = ")[0]
+    (tmp_path / "m.toml").write_text(f"{line}\n{without(name, BASE)}")
+    with pytest.raises(ValueError, match=rf"m\.toml: top level: .*\b{name}\b"):
+        load_model_config("m", tmp_path)
+
+
+@pytest.mark.parametrize("line", [
+    "r = 2.9", "r = true", "r = 0", 'alpha = "32"', "alpha = 0", "dropout = false", "target_modules = 1",
+    "target_modules = [1]", "target_modules = []", 'target_modules = "(q_proj"', "drop_out = 0.0",
+])
+def test_a_mistake_in_the_lora_table_is_refused(tmp_path, line):
+    name = line.split(" = ")[0]
+    (tmp_path / "m.toml").write_text(f"{without(name, BASE)}\n{line}")
+    with pytest.raises(ValueError, match=rf"m\.toml.*\blora\b.*\b{name}\b"):
+        load_model_config("m", tmp_path)
+
+
+@pytest.mark.parametrize("name", ["hf_id", "revision", "r", "alpha", "target_modules", "epochs"])
+def test_a_missing_key_is_named(tmp_path, name):
+    (tmp_path / "m.toml").write_text(without(name, BASE + TRAIN))
+    with pytest.raises(ValueError, match=rf"m\.toml.*missing \['{name}'\]"):
+        load_model_config("m", tmp_path)
+
+
+def test_a_missing_lora_table_is_named(tmp_path):
+    (tmp_path / "m.toml").write_text(BASE[: BASE.index("[lora]")])
+    with pytest.raises(ValueError, match=r"m\.toml: top level: missing \['lora'\]"):
+        load_model_config("m", tmp_path)
+
+
 @pytest.mark.parametrize("line", [
     "epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', "method = 1",
     "replay_per_fact = -1", "min_steps = -1", "min_warm_steps = -1", "recompute_every = -1", "anchor_weight = -0.5",
@@ -129,7 +191,7 @@ def test_a_train_value_of_the_wrong_type_or_out_of_range_is_refused(tmp_path, li
     name = line.split(" = ")[0]
     table = "\n".join(line if row.startswith(f"{name} =") else row for row in TRAIN.splitlines())
     (tmp_path / "m.toml").write_text(BASE + table)
-    with pytest.raises(ValueError, match=rf"\b{name}\b"):
+    with pytest.raises(ValueError, match=rf"m\.toml.*\btrain\b.*\b{name}\b"):
         load_model_config("m", tmp_path)
 
 
