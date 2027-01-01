@@ -265,7 +265,7 @@ def test_sigterm_never_deadlocks_the_loop():
 
 
 def test_a_worker_killed_mid_train_loses_nothing(tmp_path):
-    run = Run(tmp_path, MODEL, "fake", fake_seconds=1.5, lease_s=1.0)
+    run = Run(tmp_path, MODEL, "fake", fake_seconds=2.5, lease_s=2.0)
     try:
         assert check_worker(run, kill_after_s=0.5, timeout=30), run.checks
     finally:
