@@ -16,13 +16,19 @@ NUM_SHARDS = 4
 
 LEDGERS = {
     "memory": lambda clock, tmp_path: MemoryLedger(
-        num_shards=NUM_SHARDS, active_models=MODELS, clock=clock, retry_base_s=1, retry_max_s=5
+        num_shards=NUM_SHARDS,
+        active_models=MODELS,
+        clock=clock,
+        stopwatch=clock.stopwatch,
+        retry_base_s=1,
+        retry_max_s=5,
     ),
     "sqlite": lambda clock, tmp_path: SQLiteLedger(
         tmp_path / "ledger.db",
         num_shards=NUM_SHARDS,
         active_models=MODELS,
         clock=clock,
+        stopwatch=clock.stopwatch,
         retry_base_s=1,
         retry_max_s=5,
     ),
@@ -71,6 +77,29 @@ def test_timestamps_strictly_increase_even_if_the_clock_stands_still(ledger):
     a = ledger.insert_fact(subject_in(0), "r", "o")
     b = ledger.insert_fact(subject_in(1), "r", "o")
     assert a.created_at < b.created_at < ledger.now()
+
+
+def test_a_clock_that_is_set_back_slows_time_down_until_it_has_caught_up(ledger, clock):
+    before = ledger.now()
+    clock.set_back(10)
+    assert before < ledger.now() < before + 0.01
+    clock.advance(5)
+    assert ledger.now() == pytest.approx(before + 2.5, abs=1e-3)
+    clock.advance(14)
+    assert ledger.now() == pytest.approx(before + 9.5, abs=1e-3)
+    clock.advance(2)
+    assert ledger.now() == clock()
+
+
+def test_a_refused_write_made_while_the_clock_was_ahead_leaves_no_trace(ledger, clock):
+    before = ledger.now()
+    clock.set_back(-3600)
+    with pytest.raises(FactNotFound):
+        ledger.delete_fact(999)
+    with ledger.snapshot(), pytest.raises(FactNotFound):
+        ledger.delete_fact(999)
+    clock.set_back(3600)
+    assert before < ledger.now() < before + 0.01
 
 
 def test_live_subject_and_relation_are_unique(ledger):
@@ -353,6 +382,22 @@ def test_renewing_keeps_the_lease(ledger, clock):
     assert ledger.renew_lease(job, lease_s=10)
     clock.advance(8)
     assert ledger.record_version(job).accepted
+
+
+def test_a_clock_that_is_set_back_at_most_doubles_a_lease_and_a_retry_delay(ledger, clock):
+    ledger.insert_fact(subject_in(0), "r", "o")
+    claim(ledger, "dies", lease_s=10)
+    clock.set_back(3600)
+    clock.advance(10)
+    assert claim(ledger, "other") is None
+    clock.advance(10)
+    job = claim(ledger, "other", lease_s=10)
+    assert job.attempts == 2
+    ledger.fail_job(job, "out of memory")  # for the second time, so it waits 2 s
+    clock.advance(2)
+    assert claim(ledger, "other") is None
+    clock.advance(2.01)
+    assert claim(ledger, "other").attempts == 3
 
 
 def test_an_expired_lease_is_lost_and_the_job_requeued_at_once_however_often(ledger, clock):
