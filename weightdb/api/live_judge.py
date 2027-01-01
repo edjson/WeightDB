@@ -58,7 +58,7 @@ class Asked:
     shard_id: int | None
     version: int | None
     asked_at: float
-    """When the server says it took the question. No check relies on it."""
+    """The ledger time that the answer is as of, says the server. No check relies on it."""
     verdict: Verdict | None = None
     """What it said, at the moment it fits, or else at the question."""
     fits: bool | None = None

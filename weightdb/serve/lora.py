@@ -70,12 +70,17 @@ class TargetWeights:
         """The shard in the copy. Weak, so a version the cache dropped gives back its memory."""
         self._turn = threading.Lock()
 
-    def run(self, shard: LoadedShard | None, call: Callable[[], T]) -> T:
+    def run(
+        self, shard: LoadedShard | None, call: Callable[[], T], on_turn: Callable[[], None] | None = None
+    ) -> T:
         """What `call` returns with `shard` merged into the model, or with the base model alone.
-        One call has the model at a time, and the others wait for their turn."""
+        One call has the model at a time, and the others wait for their turn. `on_turn` is called
+        when it comes, before the merge."""
         # Every call sets the layers itself, and this is no context manager. A Ctrl-C can cut short
         # putting them back, and can leave a manager suspended with the turn in its hands.
         with self._turn:
+            if on_turn is not None:
+                on_turn()
             if shard is not None:
                 self._merge(shard)
             self._point_at(self._base if shard is None else self._copy)

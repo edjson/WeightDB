@@ -14,7 +14,7 @@ pytest.importorskip("peft")
 
 import tiny_lm  # noqa: E402
 from weightdb.prompts import render, student_messages  # noqa: E402
-from weightdb.serve import Generator, ShardRef  # noqa: E402
+from weightdb.serve import Generator, ShardLoadError, ShardRef  # noqa: E402
 from weightdb.serve.lora import lora_shapes, peft_merged  # noqa: E402
 from weightdb.serve.random_shards import random_lora, write_random_shard  # noqa: E402
 from weightdb.serve.reader import ShardReader  # noqa: E402
@@ -178,7 +178,7 @@ def test_a_hit_never_touches_the_disk_and_a_miss_does(root, expected, tmp_path):
         shard_path(SLUG, ref.shard_id, ref.version, tmp_path).unlink()
     g = ask(gen, S0)
     assert (g.cache_hit, g.token_ids) == (True, expected[QUESTIONS[0], S0])
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ShardLoadError, match="FileNotFoundError"):
         ask(gen, S1)
 
 
@@ -314,6 +314,35 @@ def test_a_question_waits_for_the_answer_in_flight(root, expected):
     assert int(got["logits"].argmax()) == expected[QUESTIONS[1], S2][0]
 
 
+def test_on_turn_comes_after_the_answer_in_flight_and_can_end_the_call(root, expected):
+    gen = worker(root)
+    model = gen.base(SLUG).model
+    pause = tiny_lm.Pause(model)
+    ran, turns = [], []
+    model.lm_head.register_forward_hook(lambda *_: ran.append(threading.current_thread().name))
+
+    def refuse():
+        turns.append("late")
+        raise LookupError("too late")
+
+    def late():
+        with pytest.raises(LookupError, match="too late"):
+            gen.generate(student_messages(QUESTIONS[0]), base_model=SLUG, shard=S1, on_turn=refuse)
+
+    first = pause.thread("first", lambda: ask(gen, S0))
+    waiting = threading.Thread(target=late, name="late")
+    first.start()
+    assert pause.reached["first"].wait(TIMEOUT)
+    waiting.start()
+    time.sleep(0.3)
+    assert turns == []
+    pause.release["first"].set()
+    for t in (first, waiting):
+        t.join(TIMEOUT)
+    assert (turns, set(ran)) == (["late"], {"first"})
+    assert ask(gen, S1).token_ids == expected[QUESTIONS[0], S1]
+
+
 def test_questions_from_many_threads_each_get_their_own_shards_answer(root, expected):
     gen = worker(root, cache_size=2)
     jobs = [(q, ref) for q in QUESTIONS for ref in (None, *SHARDS)] * 3
@@ -338,10 +367,12 @@ def test_shards_that_do_not_fit_the_model_are_refused(tmp_path, shapes):
 
     gen = worker(tmp_path)
     for shard_id, error in [(0, "not a LoRA weight"), (1, "no LoRA weights"), (2, "shape"), (3, "lora_r")]:
-        with pytest.raises(ValueError, match=error):
+        with pytest.raises(ShardLoadError, match=f"ValueError.*{error}"):
             ask(gen, ShardRef(SLUG, shard_id, 1))
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ShardLoadError, match="FileNotFoundError") as lost:
         ask(gen, ShardRef(SLUG, 9, 1))
+    assert lost.value.ref == ShardRef(SLUG, 9, 1)
+    assert set(gen.cache_info().failed) == {ShardRef(SLUG, i, 1) for i in (0, 1, 2, 3, 9)}
     with pytest.raises(ValueError, match="not tiny"):
         gen.generate(student_messages("Hi?"), base_model=SLUG, shard=ShardRef("other", 4, 1))
     assert gen.cache_info().versions == []

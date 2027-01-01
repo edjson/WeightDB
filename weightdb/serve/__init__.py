@@ -7,7 +7,7 @@ each one, then calls Ledger.swap_in() to make it live, so a swap never stalls a 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -17,6 +17,20 @@ class ShardRef:
     base_model: str
     shard_id: int
     version: int
+
+
+class ShardLoadError(RuntimeError):
+    """The shard version that a question needs cannot be loaded: its file is missing, damaged or not
+    readable, does not fit the base model, or the device has no memory left for it. Everything it was
+    trained on is still in the ledger."""
+
+    def __init__(self, ref: ShardRef, error: Exception) -> None:
+        super().__init__(f"cannot load {ref}: {type(error).__name__}: {error}")
+        self.ref = ref
+
+
+LoadErrors = Callable[[], Mapping[ShardRef, str]]
+"""Returns the shard versions that a generator could not load the last time it tried, and why."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +52,12 @@ class Generator(Protocol):
         base_model: str,
         shard: ShardRef | None = None,
         max_new_tokens: int = 64,
+        on_turn: Callable[[], None] | None = None,
     ) -> Generation:
         """Greedy answer to `messages` (built by weightdb.prompts) from the base model, plus
-        the given shard version if any. Loads the shard file on a cache miss."""
+        the given shard version if any. Loads the shard file on a cache miss, and raises
+        ShardLoadError if that fails.
+
+        on_turn: called once, when the question has the model and before anything is generated.
+        An exception that it raises ends the call."""
         ...

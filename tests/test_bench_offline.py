@@ -71,7 +71,7 @@ class ShardAware:
         self.facts, self.retained, self.leaky = facts, dict(retained), leaky
         self.about = {q: f for f in facts for q in questions(f, split="eval")}
 
-    def generate(self, messages, *, base_model, shard=None, max_new_tokens=64):
+    def generate(self, messages, *, base_model, shard=None, max_new_tokens=64, on_turn=None):
         question = messages[-1]["content"]
         if question in self.retained:
             known = shard is None or shard.shard_id not in self.leaky
@@ -294,7 +294,7 @@ class Budgeted(ShardAware):
         super().__init__(*args)
         self.limits = set()
 
-    def generate(self, messages, *, base_model, shard=None, max_new_tokens=64):
+    def generate(self, messages, *, base_model, shard=None, max_new_tokens=64, on_turn=None):
         self.limits.add(max_new_tokens)
         return super().generate(
             messages, base_model=base_model, shard=shard, max_new_tokens=max_new_tokens

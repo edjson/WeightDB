@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from weightdb.ledger import Ledger
 from weightdb.prompts import FACTS_HEADER, QUESTION_PREFIX, parse_fact_line
-from weightdb.serve import Generation, ShardRef
+from weightdb.serve import Generation, ShardLoadError, ShardRef
 from weightdb.serve.cache import LRUCache
 from weightdb.shards import DEFAULT_ROOT, normalize_subject, shard_path
 
@@ -42,7 +42,10 @@ class FakeGenerator:
         base_model: str,
         shard: ShardRef | None = None,
         max_new_tokens: int = 64,
+        on_turn: Callable[[], None] | None = None,
     ) -> Generation:
+        if on_turn is not None:
+            on_turn()
         start = time.perf_counter()
         prompt = messages[-1]["content"]
         cache_hit = None
@@ -95,10 +98,15 @@ class FakeWorker(FakeGenerator):
     def cache_info(self) -> CacheInfo:
         from weightdb.serve.worker import CacheInfo
 
-        return CacheInfo(self._shards.capacity, self._shards.keys(), 0, self._shards.stats())
+        return CacheInfo(
+            self._shards.capacity, self._shards.keys(), 0, self._shards.stats(), self._shards.failed()
+        )
 
     def _known(self, shard: ShardRef) -> tuple[list[tuple[str, str, str]], bool | None]:
-        return self._shards.get(shard)
+        try:
+            return self._shards.get(shard)
+        except Exception as e:
+            raise ShardLoadError(shard, e) from e
 
     def _open(self, shard: ShardRef) -> list[tuple[str, str, str]]:
         from weightdb.train.fake import trained_fact_ids

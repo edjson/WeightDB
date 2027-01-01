@@ -34,7 +34,8 @@ class AnswerSource(StrEnum):
     SHARD = "shard"
     """Base model plus the shard's live version."""
     FALLBACK = "fallback"
-    """Base model with the subject's live facts in the prompt (quarantined or dirty shard)."""
+    """Base model with the subject's live facts in the prompt (quarantined or dirty shard, or one
+    whose live version cannot be loaded)."""
     BASE = "base"
     """Base model alone: the question names no known subject, a topic check found that it asks
     for nothing its subject's facts cover, or the shard has no version yet."""
@@ -162,7 +163,8 @@ class Answer:
     version: int | None
     """The shard version that answered; None unless source is SHARD."""
     asked_at: float
-    """Ledger time when the question arrived. The grader checks against facts live then."""
+    """Ledger time that the answer is as of. The grader checks against facts live then. A question
+    that waited for its turn may have been sent earlier."""
     latency_ms: float
     cache_hit: bool | None = None
     """Whether the shard was already loaded (see serve.Generation); None unless source is SHARD."""

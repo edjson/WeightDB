@@ -28,12 +28,14 @@
   --state-ready: #257de0;
   --state-training: #6a4ce2;
   --state-quarantined: #dc3c3d;
+  --state-unloadable: #4d4d4d;
   --on-state-none: #666666;
   --on-state-live: #ffffff;
   --on-state-dirty: #0b0b0b;
   --on-state-ready: #ffffff;
   --on-state-training: #ffffff;
   --on-state-quarantined: #ffffff;
+  --on-state-unloadable: #ffffff;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -54,8 +56,10 @@
     --series-6: #0aac23;
     --state-none: #191919;
     --state-training: #9887ef;
+    --state-unloadable: #c2c2c2;
     --on-state-none: #9c9c9c;
     --on-state-training: #0b0b0b;
+    --on-state-unloadable: #0b0b0b;
   }
 }
 
@@ -253,6 +257,12 @@ section {
 .cell[data-state="quarantined"] {
   background: var(--state-quarantined);
   color: var(--on-state-quarantined);
+  border-color: transparent;
+}
+
+.cell[data-state="unloadable"] {
+  background: var(--state-unloadable);
+  color: var(--on-state-unloadable);
   border-color: transparent;
 }
 

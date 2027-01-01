@@ -3,9 +3,10 @@
 A miss runs the loader outside the lock, so a slow load never holds up a hit, and calls that
 miss on the same key at the same time share one load. Only the call that runs a load counts
 as a miss; a call that waits on a load already in flight counts as a hit. A failed load is
-not cached: every caller waiting on it gets the error, and the next call tries again. An
-evicted value is only dropped from the cache: whoever already holds it can keep using it.
-Keys marked to keep are evicted only when no other key can go.
+not cached: every caller waiting on it gets the error, and the next call tries again. The
+cache remembers why, for whoever wants to show it (failed()). An evicted value is only dropped
+from the cache: whoever already holds it can keep using it. Keys marked to keep are evicted
+only when no other key can go.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ class LRUCache(Generic[K, V]):
         self._lock = threading.Lock()
         self._values: OrderedDict[K, V] = OrderedDict()
         self._loading: dict[K, Future[V]] = {}
+        self._failed: dict[K, str] = {}
         self._keep: frozenset[K] = frozenset()
         self._hits = self._misses = self._loads = self._evictions = 0
 
@@ -61,7 +63,10 @@ class LRUCache(Generic[K, V]):
                 self._hits += 1
         if owner:
             self._run_load(key, future)
-        return future.result(), not owner
+        try:
+            return future.result(), not owner
+        finally:
+            del future  # see _run_load
 
     def preload(self, key: K) -> bool:
         """Load `key` if it is missing, and make it the most recently used. True if this
@@ -73,13 +78,18 @@ class LRUCache(Generic[K, V]):
             future, owner = self._join_load(key)
         if owner:
             self._run_load(key, future)
-        future.result()
+        try:
+            future.result()
+        finally:
+            del future  # see _run_load
         return owner
 
     def discard(self, key: K) -> bool:
-        """Drop `key` from the cache. True if it was cached. Whoever holds its value keeps
-        it, and a load of `key` already in flight still lands in the cache."""
+        """Drop `key` from the cache, and forget that its load failed. True if it was cached.
+        Whoever holds its value keeps it, and a load of `key` already in flight still lands in
+        the cache."""
         with self._lock:
+            self._failed.pop(key, None)
             return self._values.pop(key, _MISSING) is not _MISSING
 
     def keep(self, keys: Iterable[K]) -> None:
@@ -98,6 +108,11 @@ class LRUCache(Generic[K, V]):
         """Cached (key, value) pairs, least recently used first, as one snapshot."""
         with self._lock:
             return list(self._values.items())
+
+    def failed(self) -> dict[K, str]:
+        """Every key whose last load failed, and why: the error's type and text."""
+        with self._lock:
+            return dict(self._failed)
 
     def __contains__(self, key: object) -> bool:
         with self._lock:
@@ -125,10 +140,15 @@ class LRUCache(Generic[K, V]):
         except BaseException as e:
             with self._lock:
                 del self._loading[key]
+                self._failed[key] = f"{type(e).__name__}: {e}"
             future.set_exception(e)
+            # The error's traceback holds this frame and its callers', and with them what the load had
+            # read. If one of them held the future too, only the garbage collector could free it all.
+            del future
             return
         with self._lock:
             del self._loading[key]
+            self._failed.pop(key, None)
             self._values[key] = value
             self._loads += 1
             while self.capacity is not None and len(self._values) > self.capacity:

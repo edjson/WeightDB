@@ -36,7 +36,7 @@ from weightdb.index import HFEmbedder
 from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
 from weightdb.models import load_model_config
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
-from weightdb.serve import Generator
+from weightdb.serve import Generator, LoadErrors
 
 ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
 """Ledger errors and the HTTP status each one answers with."""
@@ -51,6 +51,7 @@ def create_app(
     recent_jobs: int = 50,
     ui: bool = True,
     results: Path | None = None,
+    load_errors: LoadErrors | None = None,
 ) -> FastAPI:
     """The API over `ledger`, answering questions with `generator`.
 
@@ -58,7 +59,8 @@ def create_app(
     topic_check: leave a question about none of its subject's facts to the base model alone.
     recent_jobs: how many finished jobs GET /state shows besides the open ones.
     ui: serve the dashboard at /ui. Off for a timed run, which serves the API alone.
-    results: a bench summary.json to serve at /results, for the dashboard's charts."""
+    results: a bench summary.json to serve at /results, for the dashboard's charts.
+    load_errors: what `generator` could not load, for GET /state to show."""
     app = FastAPI(title="WeightDB")
     ShardId = Annotated[int | None, Query(ge=0, lt=ledger.num_shards)]
     Text = Annotated[str | None, Query(min_length=1)]
@@ -114,7 +116,7 @@ def create_app(
 
     @app.get("/state")
     def state() -> StateOut:
-        return StateOut.of(ledger, recent=recent_jobs)
+        return StateOut.of(ledger, recent=recent_jobs, load_errors=load_errors() if load_errors else None)
 
     if ui:
         add_ui(app, results=results)
@@ -194,6 +196,7 @@ def main() -> int:
                 topic_check=topic_check,
                 ui=args.ui,
                 results=args.results,
+                load_errors=lambda: worker.cache_info().failed,
             )
             uvicorn.run(app, host=args.host, port=args.port)
         finally:
