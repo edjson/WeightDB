@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from weightdb.train.fake import fake_train_shard
 from weightdb.train.runner import RECORD_TRIES, run_once
 from weightdb.train.worker import serve_jobs
 from weightdb.train.worker_check import Run, check_worker
-from weightdb.types import JobState
+from weightdb.types import JobKind, JobState
 
 REPO = Path(__file__).resolve().parents[1]
 MODEL = "qwen3-1.7b"
@@ -221,8 +222,8 @@ def test_the_ledger_refuses_a_stale_worker_and_a_second_record(ledger, clock, tm
         ledger.record_version(retry)
     assert [v.version for v in ledger.versions(MODEL, 0)] == [retry.target_version]
 
-    # The stale attempt's file is on disk, but no version points at it, so it never goes live.
-    assert shard_path(MODEL, 0, stale_version, tmp_path).exists()
+    # No version points at the stale attempt's file, so it could never go live, and it is gone.
+    assert not shard_path(MODEL, 0, stale_version, tmp_path).exists()
     assert not ledger.swap_in(MODEL, 0, stale_version)
     assert ledger.swap_in(MODEL, 0, retry.target_version)
     assert ledger.shard_state(MODEL, 0).live_version == retry.target_version
@@ -287,6 +288,109 @@ def test_run_once_gives_up_on_a_ledger_that_stays_busy(ledger, tmp_path, monkeyp
         run_once(ledger, "w1", train=train, root=tmp_path)
     assert len(tries) == 2 * RECORD_TRIES - 1  # with a heartbeat between two tries
     assert [v.version for v in ledger.versions(MODEL, 0)] == [1]  # and the older one is not taken for it
+
+
+@pytest.mark.parametrize("why", ["a delete", "a lost lease", "a busy ledger", "a delete, file gone"])
+def test_the_file_of_a_version_that_is_not_recorded_is_removed(
+    ledger, clock, tmp_path, monkeypatch, caplog, why
+):
+    ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    run_once(ledger, "w1", train=fake_train_shard, root=tmp_path)  # version 1 is recorded, and stays
+    fact = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+
+    def busy(job):
+        raise sqlite3.OperationalError("database is locked")
+
+    def train(*args, **kwargs):
+        result = fake_train_shard(*args, **kwargs)
+        assert result.path.exists()
+        if why == "a lost lease":
+            clock.advance(LEASE_S + 1)
+        elif why == "a busy ledger":
+            monkeypatch.setattr(ledger, "record_version", busy)
+        else:
+            ledger.delete_fact(fact.id)
+        if why == "a delete, file gone":
+            result.path.unlink()
+        return result
+
+    with suppress(sqlite3.OperationalError):
+        run_once(ledger, "w1", train=train, root=tmp_path, lease_s=LEASE_S)
+    assert [v.version for v in ledger.versions(MODEL, 0)] == [1]
+    assert list(tmp_path.glob("*/shard_*")) == [shard_path(MODEL, 0, 1, tmp_path)]
+    assert "could not be removed" not in caplog.text
+
+
+def test_the_file_goes_before_a_log_line_can_be_held_up(ledger, tmp_path, monkeypatch):
+    """A paused terminal holds it up. Another database that uses the folder could take the name by then."""
+    fact = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    left = []
+
+    def train(*args, **kwargs):
+        result = fake_train_shard(*args, **kwargs)
+        ledger.delete_fact(fact.id)
+        return result
+
+    monkeypatch.setattr("weightdb.train.runner.log.info", lambda *args: left.append([*tmp_path.glob("*/shard_*")]))
+    result = run_once(ledger, "w1", train=train, root=tmp_path)
+    assert not result.accepted and left == [[]]
+
+
+@pytest.mark.parametrize("says", [True, False], ids=["the ledger says so", "the ledger cannot say"])
+def test_the_file_stays_if_its_version_is_recorded_after_all(ledger, tmp_path, monkeypatch, caplog, says):
+    """The ledger raised its error after the commit."""
+    ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+
+    def fails(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def fails_after_the_commit(ledger, job, lease_s):
+        ledger.record_version(job)
+        fails()
+
+    with monkeypatch.context() as patched, pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        patched.setattr("weightdb.train.runner._record", fails_after_the_commit)
+        if not says:
+            patched.setattr(ledger, "versions", fails)
+        run_once(ledger, "w1", train=fake_train_shard, root=tmp_path)
+    assert [v.version for v in ledger.versions(MODEL, 0)] == [1]
+    assert shard_path(MODEL, 0, 1, tmp_path).exists()
+    warning = "job 1: the file of version 1 could not be removed: disk I/O error"
+    assert (warning in caplog.messages) is not says
+
+
+def test_a_file_that_cannot_be_removed_is_only_a_warning(ledger, tmp_path, monkeypatch, caplog):
+    fact = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+
+    def refuse(path, missing_ok=False):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    def train(*args, **kwargs):
+        result = fake_train_shard(*args, **kwargs)
+        ledger.delete_fact(fact.id)
+        monkeypatch.setattr(Path, "unlink", refuse)
+        return result
+
+    result = run_once(ledger, "w1", train=train, root=tmp_path)
+    assert result is not None and not result.accepted
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warning == (
+        "job 1: the file of version 1 could not be removed: "
+        f"[Errno 13] Permission denied: '{shard_path(MODEL, 0, 1, tmp_path)}'"
+    )
+
+
+def test_a_job_that_was_stopped_before_it_saved_a_file_removes_none(ledger, tmp_path):
+    """Another database that uses the folder can have one there under the same name."""
+    fact = ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    others = fake_train_shard(MODEL, 0, [], JobKind.WARM, version=1, root=tmp_path).path
+
+    def train(*args, **kwargs):
+        ledger.delete_fact(fact.id)
+        return fake_train_shard(*args, **kwargs)
+
+    assert run_once(ledger, "w1", train=train, root=tmp_path) is None
+    assert others.exists()
 
 
 def lose_the_start_of_the_next_job(ledger, root) -> Path:
