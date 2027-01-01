@@ -352,6 +352,36 @@ class SQLiteLedger:
             )
             return True
 
+    def queue_rebuild(self, base_model: str, shard_id: int, *, quarantine: bool = False) -> Job:
+        key = self._key(base_model, shard_id)
+        with self._write() as db:
+            t = self._tick(db)
+            if quarantine:
+                db.execute(
+                    "UPDATE jobs SET state = 'discarded', finished_at = coalesce(finished_at, ?),"
+                    " lease_expires_at = NULL, error = ?"
+                    " WHERE base_model = ? AND shard_id = ? AND (state = 'running' OR target_version = ?)",
+                    (
+                        t,
+                        "the shard was quarantined for a rebuild before the version went live",
+                        *key,
+                        _shard(db, *key)["ready_version"],
+                    ),
+                )
+                db.execute(
+                    "UPDATE shards SET quarantined = 1, ready_version = NULL"
+                    " WHERE base_model = ? AND shard_id = ?",
+                    key,
+                )
+            [row] = db.execute(
+                "INSERT INTO jobs (base_model, shard_id, kind, state, created_at)"
+                " VALUES (?, ?, 'cold', 'pending', ?)"
+                " ON CONFLICT (base_model, shard_id) WHERE state = 'pending'"
+                " DO UPDATE SET kind = 'cold', retry_at = NULL RETURNING *",
+                (*key, t),
+            ).fetchall()
+            return _job(row)
+
     # Jobs
 
     def claim_job(
