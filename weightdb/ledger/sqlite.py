@@ -459,9 +459,18 @@ class SQLiteLedger:
             t = self._tick(db)
             self._expire_leases(db, t)
             held = _held(db, job)
-            if held is not None:
-                db.execute("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", (t + lease_s, held.id))
-            return held is not None
+            if held is None:
+                return False
+            if _refuse(db, held, t) is not None:
+                # The rebuild takes over the claim count, less the claim that is stopped here.
+                db.execute(
+                    "UPDATE jobs SET attempts = max(attempts, ?)"
+                    " WHERE state = 'pending' AND base_model = ? AND shard_id = ?",
+                    (held.attempts - 1, held.base_model, held.shard_id),
+                )
+                return False
+            db.execute("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", (t + lease_s, held.id))
+            return True
 
     def record_version(self, job: Job) -> RecordResult:
         with self._write() as db:
@@ -560,8 +569,8 @@ class SQLiteLedger:
                     " VALUES (?, ?, ?, 'pending', ?)",
                     (model, shard_id, needed, t),
                 )
-            elif needed is JobKind.COLD:
-                db.execute("UPDATE jobs SET kind = 'cold' WHERE id = ?", (pending.id,))
+            elif needed is JobKind.COLD and pending.kind is JobKind.WARM:
+                db.execute("UPDATE jobs SET kind = 'cold', retry_at = NULL WHERE id = ?", (pending.id,))
 
     def _expire_leases(self, db: sqlite3.Connection, t: float) -> None:
         # No ORDER BY: with one, SQLite scans every job in id order, and not only the running ones.
@@ -570,20 +579,26 @@ class SQLiteLedger:
             "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ?", (t,)
         ).fetchall()
         for row in expired:
-            self._retry(db, _job(row), t, "lease expired", None)
+            job = _job(row)
+            retry_at = None if job.attempts == 1 else t + retry_delay(job.attempts, *self._retry_s)
+            self._retry(db, job, t, "lease expired", retry_at)
 
     def _retry(
         self, db: sqlite3.Connection, job: Job, t: float, error: str, retry_at: float | None
     ) -> None:
         """Put a running job back in the queue, not to be claimed before `retry_at`. If a
-        newer job is waiting, merge into it: it takes the later retry_at and the claim count."""
+        newer job is waiting, merge into it: it takes the later retry_at and the claim count.
+        A rebuild that waits behind a warm job takes only the claim count."""
         kind = JobKind.COLD if _shard(db, job.base_model, job.shard_id)["quarantined"] else job.kind
         pending = _pending(db, job.base_model, job.shard_id)
         if pending is not None:
+            kind = JobKind.COLD if kind is JobKind.COLD else pending.kind
+            if kind is not job.kind:  # a rebuild behind a warm job
+                retry_at = None
             db.execute(
                 "UPDATE jobs SET kind = ?, attempts = ?, retry_at = ?, error = ? WHERE id = ?",
                 (
-                    JobKind.COLD if kind is JobKind.COLD else pending.kind,
+                    kind,
                     max(pending.attempts, job.attempts),
                     _later(pending.retry_at, retry_at),
                     error,
@@ -816,18 +831,25 @@ def _lease_lost(claimed: Job) -> LeaseLost:
     )
 
 
-def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
-    """Make the running job's version the shard's ready version, or discard it."""
-    assert job.started_at is not None and job.target_version is not None
+def _refuse(db: sqlite3.Connection, job: Job, t: float) -> str | None:
+    """Discard the running job if its version must never go live. Returns why, or None."""
+    assert job.started_at is not None
     shard = _shard(db, job.base_model, job.shard_id)
     if shard["last_delete_at"] is not None and job.started_at <= shard["last_delete_at"]:
         reason = "a fact in this shard was deleted after the job started"
     elif shard["quarantined"] and job.kind is JobKind.WARM:
         reason = "the shard is quarantined, and only a cold rebuild can lift that"
     else:
-        reason = None
+        return None
+    _finish(db, job.id, JobState.DISCARDED, t, reason)
+    return reason
+
+
+def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
+    """Make the running job's version the shard's ready version, or discard it."""
+    assert job.started_at is not None and job.target_version is not None
+    reason = _refuse(db, job, t)
     if reason is not None:
-        _finish(db, job.id, JobState.DISCARDED, t, reason)
         return RecordResult(job.id, job.target_version, accepted=False, reason=reason)
 
     db.execute(

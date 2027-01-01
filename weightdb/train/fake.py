@@ -38,7 +38,7 @@ def fake_train_shard(
     start = time.perf_counter()
     while True:
         if heartbeat is not None and not heartbeat():
-            raise TrainingAborted(f"lost the lease for {base_model} shard {shard_id}")
+            raise TrainingAborted(f"told to stop training {base_model} shard {shard_id}")
         left = seconds - (time.perf_counter() - start)
         if left <= 0:
             break

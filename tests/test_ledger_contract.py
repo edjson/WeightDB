@@ -519,6 +519,51 @@ def test_a_delete_during_a_warm_build_discards_it_and_only_a_cold_rebuild_lifts_
     assert ledger.shard_state("model-b", 3).quarantined
 
 
+@pytest.mark.parametrize("kind", [JobKind.WARM, JobKind.COLD])
+def test_a_delete_ends_the_running_job_at_its_next_heartbeat_and_the_rebuild_can_start(ledger, kind):
+    first, second = [ledger.insert_fact(subject_in(2), relation, "o") for relation in ("r1", "r2")]
+    if kind is JobKind.COLD:
+        ledger.delete_fact(first.id)
+    job = claim(ledger)
+    ledger.insert_fact(subject_in(2), "r3", "o")
+    ledger.delete_fact(ledger.insert_fact(subject_in(1), "r", "o").id)
+    assert job.kind is kind and ledger.renew_lease(job)  # its own shard lost no fact
+
+    ledger.delete_fact(second.id)
+    assert claim(ledger, "w2").shard_id == 1  # shard 2 still has a running job
+    assert not ledger.renew_lease(job)
+    [ended] = ledger.jobs(state=JobState.DISCARDED)
+    assert ended.id == job.id and "deleted" in ended.error
+    assert ended.finished_at is not None and ended.lease_expires_at is None
+    with pytest.raises(LeaseLost):
+        ledger.record_version(job)
+    rebuild = record(ledger)
+    assert (rebuild.shard_id, rebuild.kind, rebuild.attempts) == (2, JobKind.COLD, 1)
+    assert not ledger.shard_state("model-a", 2).quarantined
+
+
+def test_a_rebuild_goes_on_counting_the_failures_before_the_one_that_a_delete_stopped(ledger, clock):
+    first, second = [ledger.insert_fact(subject_in(2), relation, "o") for relation in ("r1", "r2")]
+    ledger.delete_fact(first.id)
+    for delay in (1, 2):
+        ledger.fail_job(claim(ledger), "out of memory")
+        clock.advance(delay + 0.01)
+    job = claim(ledger)
+    ledger.delete_fact(second.id)
+    ledger.insert_fact(subject_in(1), "r", "o")
+    assert not ledger.renew_lease(job)
+    waiting = ledger.jobs(state=JobState.PENDING)
+    assert [j.attempts for j in waiting] == [0, 2, 0, 0]  # only this shard's rebuild, and only this model's
+    rebuild = claim(ledger)  # at once, and as the third claim, because the stopped one did not fail
+    assert (rebuild.kind, rebuild.attempts) == (JobKind.COLD, 3) and rebuild.id != job.id
+    record(ledger)  # shard 1
+    ledger.fail_job(rebuild, "out of memory")
+    clock.advance(3.99)
+    assert claim(ledger) is None  # third failure: 4 s
+    clock.advance(0.02)
+    assert claim(ledger).id == rebuild.id
+
+
 def test_a_cold_rebuild_that_started_before_a_later_delete_is_discarded(ledger):
     a = ledger.insert_fact(subject_in(2), "r", "o")
     b = ledger.insert_fact(subject_in(2, "q"), "r", "o")
@@ -687,7 +732,7 @@ def test_a_clock_that_is_set_back_at_most_doubles_a_lease_and_a_retry_delay(ledg
     assert claim(ledger, "other").attempts == 3
 
 
-def test_an_expired_lease_is_lost_and_the_job_requeued_at_once_however_often(ledger, clock):
+def test_an_expired_lease_is_lost_and_the_job_requeued_at_once(ledger, clock):
     ledger.insert_fact(subject_in(1), "r", "o")
     job = claim(ledger, "w1", lease_s=10)
     clock.advance(11)
@@ -697,11 +742,29 @@ def test_an_expired_lease_is_lost_and_the_job_requeued_at_once_however_often(led
 
     again = claim(ledger, "w2", lease_s=10)
     assert (again.id, again.worker_id, again.attempts, again.target_version) == (job.id, "w2", 2, 2)
-    for worker in ("w3", "w4", "w5"):
+    assert ledger.record_version(again).accepted
+
+
+def test_a_job_that_loses_its_lease_again_waits_like_a_failed_one_and_lets_others_go_first(ledger, clock):
+    for shard_id in (1, 2):
+        ledger.insert_fact(subject_in(shard_id), "r", "o")
+    for _ in range(2):
+        job = claim(ledger, lease_s=10)
+        assert job.shard_id == 1
         clock.advance(11)
-        again = claim(ledger, worker, lease_s=10)
-        assert again is not None and again.id == job.id
-    assert again.attempts == 5 and ledger.record_version(again).accepted
+    assert record(ledger).shard_id == 2
+    for delay in (2, 4, 5, 5):
+        [waiting] = ledger.jobs(base_model="model-a", state=JobState.PENDING)
+        assert (waiting.id, waiting.error) == (job.id, "lease expired")
+        assert waiting.retry_at == pytest.approx(clock() + delay, abs=1e-3)
+        clock.advance(delay - 0.01)
+        assert claim(ledger) is None
+        clock.advance(0.02)
+        assert claim(ledger, lease_s=10).id == job.id
+        clock.advance(11)
+        assert claim(ledger) is None
+    clock.advance(5.01)
+    assert ledger.record_version(claim(ledger)).accepted
 
 
 def test_a_failed_job_waits_longer_after_each_failure_and_is_never_given_up(ledger, clock):
@@ -718,6 +781,42 @@ def test_a_failed_job_waits_longer_after_each_failure_and_is_never_given_up(ledg
     with pytest.raises(LeaseLost):
         ledger.fail_job(job, "late")
     assert ledger.record_version(claim(ledger)).accepted
+
+
+@pytest.mark.parametrize("steps", [("fail", "delete"), ("delete", "fail"), ("delete", "lose the lease")])
+def test_a_rebuild_does_not_take_over_the_wait_of_a_warm_job(ledger, clock, steps):
+    fact = ledger.insert_fact(subject_in(1), "r", "o")
+    ledger.fail_job(claim(ledger), "out of memory")
+    clock.advance(1.01)
+    job = claim(ledger)
+    for step in steps:
+        if step == "delete":
+            ledger.delete_fact(fact.id)
+        elif step == "fail":
+            ledger.fail_job(job, "out of memory")
+        else:
+            clock.advance(61)
+    rebuild = claim(ledger)
+    assert (rebuild.kind, rebuild.attempts) == (JobKind.COLD, 3)
+    ledger.fail_job(rebuild, "out of memory")
+    clock.advance(3.99)
+    assert claim(ledger) is None  # its own failure holds it back, as the third in a row: 4 s
+    clock.advance(0.02)
+    assert claim(ledger).id == rebuild.id
+
+
+def test_deletes_do_not_shorten_the_wait_of_a_rebuild_that_fails_again_and_again(ledger, clock):
+    facts = [ledger.insert_fact(subject_in(1), f"r{i}", "o") for i in range(9)]
+    ledger.delete_fact(facts.pop().id)
+    for delay in (1, 2, 4, 5):
+        rebuild = claim(ledger)
+        ledger.delete_fact(facts.pop().id)  # while it trains
+        ledger.fail_job(rebuild, "out of memory")
+        ledger.delete_fact(facts.pop().id)  # while it waits
+        clock.advance(delay - 0.01)
+        assert claim(ledger) is None
+        clock.advance(0.02)
+    assert claim(ledger).attempts == 5
 
 
 def test_a_failed_job_merges_its_wait_into_the_job_queued_behind_it(ledger, clock):
@@ -934,3 +1033,73 @@ def test_facts_changed_after_returns_each_row_created_or_ended_since(ledger, clo
     assert ledger.facts_changed_after(seen) == [ledger.get_fact(ada.id), gone, new]
     assert ledger.facts_changed_after(new.created_at) == [gone]
     assert ledger.facts_changed_after(gone.deleted_at) == []
+
+
+def random_run(ledger, clock, seed):
+    """60 random steps on the only shard: writes, trainings that end, fail or hang, and swaps. After each
+    step the version that answers must hold no deleted fact. Then the writes stop, and nothing fails."""
+    rng, jobs, deleted = random.Random(seed), [], set()
+    held = {None: set()}  # version -> ids of the facts that it, or the version it started from, trained on
+
+    def write():
+        subject = f"Person {rng.randrange(8)}"
+        live = ledger.facts_as_of(subject=subject)
+        if not live:
+            ledger.insert_fact(subject, "r", "o")
+        elif rng.random() < 0.5:
+            ledger.update_fact(live[0].id, "o2")
+        else:
+            ledger.delete_fact(live[0].id)
+            deleted.update(f.id for f in ledger.fact_history(subject, "r"))
+
+    def train():
+        job = claim(ledger, lease_s=10)
+        if job is not None:
+            facts = {f.id for f in ledger.facts_as_of(job.started_at)}
+            held[job.target_version] = facts | held[job.base_version]
+            jobs.append(job)
+        return job
+
+    for i in range(8):
+        ledger.insert_fact(f"Person {i}", "r", "o")
+    train()
+    for _ in range(60):
+        clock.advance(1)
+        job = rng.choice(jobs[-2:])  # perhaps one that lost its lease, or whose version was dropped
+        steps = [
+            write,
+            train,
+            lambda: ledger.renew_lease(job, lease_s=10),
+            lambda: ledger.record_version(job),
+            lambda: ledger.fail_job(job, "out of memory"),
+            lambda: ledger.swap_in("model-a", 0, job.target_version),
+            lambda: clock.advance(11),  # longer than a lease
+        ]
+        try:
+            rng.choices(steps, weights=[3, 4, 4, 4, 1, 4, 1])[0]()
+        except LeaseLost:
+            pass
+        state = ledger.shard_state("model-a", 0)
+        assert state.quarantined or not held[state.live_version] & deleted, f"seed {seed}"
+
+    for _ in range(2):  # the first may only find a lost lease, and a job that has to wait
+        clock.advance(11)
+        job = train()
+        if job is not None:
+            ledger.record_version(job)
+        ready = ledger.shard_state("model-a", 0).ready_version
+        if ready is not None:
+            ledger.swap_in("model-a", 0, ready)
+    state = ledger.shard_state("model-a", 0)
+    assert not state.quarantined and not state.dirty, f"seed {seed}"
+
+
+@pytest.mark.parametrize("name", sorted(LEDGERS))
+def test_no_order_of_events_lets_a_deleted_fact_answer_or_leaves_the_shard_dirty(name, clock):
+    options = dict(num_shards=1, active_models=["model-a"], clock=clock, retry_base_s=1, retry_max_s=5)
+    for seed in range(200):
+        if name == "memory":
+            random_run(MemoryLedger(**options), clock, seed)
+        else:
+            with SQLiteLedger(":memory:", **options) as ledger:  # a file waits for the disk at each step
+                random_run(ledger, clock, seed)

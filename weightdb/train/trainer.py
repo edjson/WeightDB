@@ -264,7 +264,7 @@ class Trainer:
 
         def beat() -> None:
             if heartbeat is not None and not heartbeat():
-                raise TrainingAborted(f"lost the lease for {base_model} shard {shard_id}")
+                raise TrainingAborted(f"told to stop training {base_model} shard {shard_id}")
 
         with base.lock:
             beat()

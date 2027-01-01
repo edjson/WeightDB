@@ -51,15 +51,27 @@ Rules every implementation keeps:
 - A lease belongs to one attempt: the Job that claim_job returned. renew_lease,
   record_version and fail_job take that Job, and fail once a newer claim of the same job
   exists, even by a worker with the same id.
-- A lease that runs out is lost. The job goes back in the queue at once, and the old
-  attempt's later calls about it fail. A dead worker is not the job's fault, and the lease
-  itself spaces those retries out.
+- A job whose result record_version would discard does not train to the end. The next
+  renew_lease discards it, for the same reason, and returns False. The rebuild that the
+  delete queued can be claimed at once. It takes over the claim count, less the claim that
+  was stopped, so that a rebuild that always fails still waits longer each time. A delete
+  after the last heartbeat is left to record_version.
+- A lease that runs out is lost. The job goes back in the queue, and the old attempt's later
+  calls about it fail. After its first claim a job can be claimed again at once, because a dead
+  worker is not the job's fault. After any later claim it waits for retry_delay(), like a failed
+  one. Otherwise a job that goes longer than its lease without a heartbeat would be claimed
+  again and again, and the jobs behind it would never get their turn.
 - A failed attempt (fail_job) puts the job back in the queue too, but claim_job skips it
   until its retry_at: retry_delay() after the failure, doubling with each claim up to a cap.
   No job is given up on, so every fact ends up in a version once the fault clears, and a
   job that always fails retries every few minutes, not in a hot loop. The waiting job keeps
   the last error. If a newer job is already waiting, the failed one merges into it, and the
   newer job takes over the delay and the claim count.
+- A warm job's retry_at never holds back a rebuild, because the shard answers nothing until
+  the rebuild is live. A delete that turns a waiting warm job cold clears it, and a rebuild that
+  waits behind a running warm job takes over only the claim count. A rebuild's own failures do
+  hold it back, and further deletes do not shorten that wait. So one that always fails is tried
+  every few minutes too, and once more for each delete that stops it while it trains.
 """
 
 from __future__ import annotations
@@ -233,8 +245,8 @@ class Ledger(Protocol):
         ...
 
     def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
-        """Extend the lease of the attempt that claimed `job`. False if it no longer holds
-        it: stop working on the job."""
+        """Extend the lease of the attempt that claimed `job`. False if it no longer holds it,
+        or if its version could never go live, which discards the job: stop working on it."""
         ...
 
     def record_version(self, job: Job) -> RecordResult:

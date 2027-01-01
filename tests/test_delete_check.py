@@ -57,14 +57,7 @@ read.answer = answer
 RECORDS_A_STALE_REBUILD = """
 import weightdb.ledger.sqlite as sqlite
 
-_record = sqlite._record
-
-def record(db, job, t):
-    db.execute("UPDATE shards SET last_delete_at = NULL WHERE base_model = ? AND shard_id = ?",
-               (job.base_model, job.shard_id))
-    return _record(db, job, t)
-
-sqlite._record = record
+sqlite._refuse = lambda db, job, t: None
 """
 
 

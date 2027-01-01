@@ -18,7 +18,8 @@ from weightdb.types import Fact, JobKind
 
 
 class TrainingAborted(RuntimeError):
-    """The heartbeat returned False: the job's lease was lost, so the work was dropped."""
+    """The heartbeat returned False: the job's lease was lost, or a delete made its result
+    useless, so the work was dropped."""
 
 
 @dataclass(frozen=True, slots=True)
