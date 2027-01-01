@@ -102,6 +102,7 @@ def answer(
         asked_at,
         latency_ms,
         cache_hit=gen.cache_hit,
+        cut=gen.cut,
     )
 
 

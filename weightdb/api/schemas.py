@@ -82,6 +82,8 @@ class AnswerOut(BaseModel):
     asked_at: float
     latency_ms: float
     cache_hit: bool | None
+    cut: bool
+    """The answer stopped at the request's max_new_tokens before the model had ended it."""
 
     @classmethod
     def of(cls, answer: Answer) -> AnswerOut:

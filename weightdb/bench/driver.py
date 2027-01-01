@@ -91,6 +91,10 @@ class Row:
     after it was live. A value replaced before that training is never learned, and its write
     counts until the version that learned the newer value. 0 for a system that trains nothing,
     None if no such version went live."""
+    cut: bool | None = None
+    """Asks only: whether the answer stopped at the limit of new tokens before the model had ended
+    it. That includes a limit that fell into a question of its own which a base model wrote after
+    its answer (weightdb.bench.labels.said). Runs from before this column do not say."""
 
 
 CSV_COLUMNS = tuple(f.name for f in fields(Row))
@@ -218,6 +222,7 @@ def _one(i: int, op: Any, workload: Workload, system: System, grader: Grader) ->
             score=g.score,
             pending=system.pending(),
             detail=reply.detail,
+            cut=reply.cut,
         )
     fact = system.write(op)
     latency_ms = (time.perf_counter() - start) * 1000

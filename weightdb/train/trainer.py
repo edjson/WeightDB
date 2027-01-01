@@ -75,7 +75,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from weightdb.bench.data import build_examples
-from weightdb.models import ModelConfig, TrainSettings, load_base_model, load_model_config
+from weightdb.models import ModelConfig, TrainSettings, end_tokens, load_base_model, load_model_config
 from weightdb.prompts import SYSTEM, Messages, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
 from weightdb.serve.lora import is_target
 from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
@@ -440,8 +440,7 @@ class Trainer:
         tok = base.tokenizer
         prompts = [tok(render(tok, m), add_special_tokens=False).input_ids for m in asked]
         pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
-        ends = base.model.generation_config.eos_token_id
-        ends = {tok.eos_token_id, *([ends] if isinstance(ends, int) else ends or [])}
+        ends = end_tokens(base.model, tok)
         anchors = []
         with torch.no_grad(), base.adapter_off():
             for at in range(0, len(prompts), settings.teacher_batch_size):

@@ -417,3 +417,24 @@ def test_the_token_limit_inside_the_next_heading_leaves_no_part_of_it(root, cut_
     limit = len(tok(cut_at, add_special_tokens=False).input_ids)
     g = gen.generate(student_messages(QUESTIONS[0]), base_model=SLUG, max_new_tokens=limit)
     assert g.text == "London."
+
+
+@pytest.mark.parametrize(
+    ("template", "script", "limit", "new_tokens", "text", "cut"),
+    [
+        (None, RUN_ON, 3, 3, "Lon", True),
+        (None, RUN_ON, 10, 10, "London.", False),  # the limit is inside the next heading, which ends the answer
+        (None, RUN_ON, 13, 13, "London.", False),
+        (None, RUN_ON, 20, 13, "London.", False),
+        (tiny_lm.CHAT_TEMPLATE, "London.<|im_end|>", 3, 3, "Lon", True),
+        (tiny_lm.CHAT_TEMPLATE, "London.<|im_end|>", 7, 7, "London.", True),  # no token was left to end it with
+        (tiny_lm.CHAT_TEMPLATE, "London.<|im_end|>", 8, 8, "London.", False),
+        (tiny_lm.CHAT_TEMPLATE, "London.<|im_end|>", 20, 8, "London.", False),
+    ],
+)
+def test_an_answer_says_whether_the_token_limit_cut_it(root, template, script, limit, new_tokens, text, cut):
+    m, tok = _base_model_saying(script)
+    tok.chat_template = template
+    gen = worker(root, loader=lambda slug, device: (tiny_lm.CONFIG, m.to(device), tok))
+    g = gen.generate(student_messages(QUESTIONS[0]), base_model=SLUG, max_new_tokens=limit)
+    assert (g.new_tokens, g.text, g.cut) == (new_tokens, text, cut)

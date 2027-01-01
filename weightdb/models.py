@@ -221,6 +221,13 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
     return tokenizer, model.to(device).eval()
 
 
+def end_tokens(model: Any, tokenizer: Any) -> set[int]:
+    """The tokens that end an answer of `model`: those at which its generate() stops, and the
+    tokenizer's own."""
+    ends = model.generation_config.eos_token_id
+    return {tokenizer.eos_token_id, *([ends] if isinstance(ends, int) else ends or [])}
+
+
 def _sdpa(module: Any, query: Any, key: Any, value: Any, attention_mask: Any, **kwargs: Any) -> Any:
     """transformers' "sdpa" attention, but a masked call for more than one token gets a real copy of
     a key head that all query heads share, as in Gemma 4 E2B.

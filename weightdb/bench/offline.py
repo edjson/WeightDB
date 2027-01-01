@@ -52,7 +52,7 @@ from weightdb.bench.stats import Estimate, accuracy, paired_difference
 from weightdb.ledger import Ledger
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.prompts import Messages, student_messages
-from weightdb.serve import Generator, ShardRef
+from weightdb.serve import Generation, Generator, ShardRef
 from weightdb.shards import DEFAULT_ROOT, normalize_subject, shard_for
 from weightdb.types import Fact
 
@@ -110,6 +110,8 @@ class Asked:
     """WRONG_SHARD: the answer states an evaluated fact of the shard attached."""
     base_states_shard_fact: bool | None = None
     """WRONG_SHARD: the base answer to the same question does, which is chance."""
+    cut: bool = False
+    """The answer stopped at the limit of new tokens before the model had ended it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +223,8 @@ def evaluate(
         a shard changed them; only the answers with a shard attached become rows.
     retained: asked with no shard and with each shard (load_tofu_retained()), None to skip.
     max_new_tokens: new tokens an answer may take; None for what this dataset's answers need
-        (Dataset.answer_tokens), so a TOFU answer is not cut off mid-sentence.
+        (Dataset.answer_tokens). A longer answer in a model's own words can still be cut there,
+        and its row says so.
     threads: questions in flight at once; the generator must allow it.
     progress: called with each part's name and seconds as it ends."""
     if max_new_tokens is None:
@@ -247,11 +250,13 @@ def evaluate(
             progress(part, wall[part])
     asked: list[Asked] = []
 
-    def grade(part: str, ref: ShardRef | None, fact: Fact, question: str, answer: str, **extra: Any) -> Asked:
-        g = grader.grade(asked_at, fact.subject, fact.relation, answer)
+    def grade(
+        part: str, ref: ShardRef | None, fact: Fact, question: str, answer: Generation, **extra: Any
+    ) -> Asked:
+        g = grader.grade(asked_at, fact.subject, fact.relation, answer.text)
         shard_id, version = (None, None) if ref is None else (ref.shard_id, ref.version)
-        return Asked(part, shard_id, version, fact.id, fact.shard_id, fact.subject, question, answer,
-                     g.verdict, g.score, **extra)
+        return Asked(part, shard_id, version, fact.id, fact.shard_id, fact.subject, question, answer.text,
+                     g.verdict, g.score, cut=answer.cut, **extra)
 
     start = time.perf_counter()
     base = run(student_messages(e.question) for e in examples)
@@ -282,9 +287,9 @@ def evaluate(
             (e, before), own = pool[i], shard_facts.get(s, [])
             asked.append(grade(
                 WRONG_SHARD, ref, fact_of[e.fact_id], e.question, answer,
-                changed=answer != before,
-                states_shard_fact=_states(grader, asked_at, own, answer),
-                base_states_shard_fact=_states(grader, asked_at, own, before),
+                changed=answer.text != before.text,
+                states_shard_fact=_states(grader, asked_at, own, answer.text),
+                base_states_shard_fact=_states(grader, asked_at, own, before.text),
             ))
     done(WRONG_SHARD, start)
 
@@ -449,15 +454,15 @@ class _Runner:
 
     def __call__(
         self, messages: Iterable[Messages], refs: Sequence[ShardRef | None] | None = None
-    ) -> list[str]:
+    ) -> list[Generation]:
         """Each prompt's answer, with refs[i] attached to the i-th (no shard without refs)."""
         jobs = list(messages)
         refs = refs if refs is not None else [None] * len(jobs)
 
-        def ask(i: int) -> str:
+        def ask(i: int) -> Generation:
             return self._generator.generate(
                 jobs[i], base_model=self._model, shard=refs[i], max_new_tokens=self._max
-            ).text
+            )
 
         return _map(ask, range(len(jobs)), self._threads)
 
@@ -473,11 +478,11 @@ def _retained(run: _Runner, dataset: Dataset, refs: Mapping[int, ShardRef]) -> l
     for ref in [None, *refs.values()]:
         answers = base if ref is None else run(prompts, [ref] * len(prompts))
         for fact, answer, before in zip(facts, answers, base):
-            g = grader.grade(asked_at, fact.subject, fact.relation, answer)
+            g = grader.grade(asked_at, fact.subject, fact.relation, answer.text)
             shard_id, version = (None, None) if ref is None else (ref.shard_id, ref.version)
-            changed = None if ref is None else answer != before
+            changed = None if ref is None else answer.text != before.text
             out.append(Asked(RETAINED, shard_id, version, fact.id, None, fact.subject,
-                             fact.relation, answer, g.verdict, g.score, changed=changed))
+                             fact.relation, answer.text, g.verdict, g.score, changed=changed, cut=answer.cut))
     return out
 
 

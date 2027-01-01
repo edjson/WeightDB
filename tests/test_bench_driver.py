@@ -571,3 +571,13 @@ def test_the_fake_generator_catches_up_eagerly_by_default(tofu, tmp_path, monkey
     assert cli(tofu, monkeypatch, "--ops", "10", "--workloads", "B", "--systems", "rag", "--out", str(out)) == 0
     assert json.loads((out / "summary.json").read_text())[0]["catch_up"] == "eager"
     assert "timing-dependent" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["weightdb", "one-lora", "ledger-routed", "rag", "long-context"])
+@pytest.mark.parametrize("cut", [True, False])
+def test_a_row_says_whether_the_token_limit_cut_its_answer(tofu, tmp_path, monkeypatch, name, cut):
+    answer = FakeGenerator.generate
+    monkeypatch.setattr(FakeGenerator, "generate", lambda *a, **kw: replace(answer(*a, **kw), cut=cut))
+    system = build(name, tmp_path)
+    result = run(workload(tofu, "A", 40), system, Grader(system.ledger, tofu), catch_up=CatchUp.EAGER)
+    assert {(r.kind == "ask", r.cut) for r in result.rows} == {(True, cut), (False, None)}

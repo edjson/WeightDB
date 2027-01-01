@@ -12,6 +12,7 @@ from weightdb.bench.forget import (
     DELETED, KEPT, ORIGINAL, REFERENCE, RETAIN, Asked, build_shard, score,
 )
 from weightdb.bench.grade import Grader, Verdict
+from weightdb.serve import Generation
 from weightdb.shards import shard_path
 from weightdb.train.fake import fake_train_shard, trained_fact_ids
 
@@ -58,6 +59,30 @@ def test_the_shard_never_deletes_a_fact_another_fact_gives_away(tmp_path):
     # Most of the fixture's answers differ only in a year, and three are "Yes.".
     assert len(told) == 43
     assert all(len(s.deleted) == 6 and not told & {f.id for f in s.deleted} for s in shards)
+
+
+def test_the_answers_file_says_which_answers_the_token_limit_cut(tmp_path, monkeypatch):
+    import csv
+    import sys
+    from functools import partial
+    from types import SimpleNamespace
+
+    from weightdb.bench import forget
+
+    class Wordy:
+        """The base model ends its answers, and every shard's are too long."""
+
+        def generate(self, messages, *, shard=None, max_new_tokens=64, **options):
+            return Generation("Well,", max_new_tokens, 0.0, cut=shard is not None)
+
+    worker = SimpleNamespace(LoraGenerator=lambda root: Wordy())
+    monkeypatch.setitem(sys.modules, "weightdb.serve.worker", worker)
+    monkeypatch.setattr(forget, "build_shard", partial(build_shard, train=fake_train_shard))
+    forget.main(["--tofu", str(write_tofu(tmp_path / "tofu")), "--num-shards", "1",
+                 "--shards-root", str(tmp_path / "shards"), "--out", str(tmp_path / "out")])
+    with (tmp_path / "out" / "answers.csv").open(encoding="utf-8") as f:
+        answers = list(csv.DictReader(f))
+    assert {(a["system"], a["cut"]) for a in answers} == {(REFERENCE, "False"), (ORIGINAL, "True"), (RETAIN, "True")}
 
 
 def rows(part, system, hits_by_fact, texts=None):
