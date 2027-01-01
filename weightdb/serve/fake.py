@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -42,7 +42,10 @@ class FakeGenerator:
         base_model: str,
         shard: ShardRef | None = None,
         max_new_tokens: int = 64,
+        on_turn: Callable[[], None] | None = None,
     ) -> Generation:
+        if on_turn is not None:
+            on_turn()
         start = time.perf_counter()
         prompt = messages[-1]["content"]
         cache_hit = None

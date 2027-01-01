@@ -16,8 +16,9 @@ from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.index import HashEmbedder  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.prompts import teacher_messages  # noqa: E402
 from weightdb.router import TopicCheck  # noqa: E402
-from weightdb.serve.fake import UNKNOWN, FakeGenerator, swap_in_ready  # noqa: E402
+from weightdb.serve.fake import UNKNOWN, FakeGenerator, FakeWorker, swap_in_ready  # noqa: E402
 from weightdb.shards import shard_for  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
 from weightdb.train.runner import run_once  # noqa: E402
@@ -395,3 +396,107 @@ def test_an_answer_uses_the_shard_state_of_the_moment_it_was_asked(tmp_path):
         assert (a.source, a.version) == (
             ("fallback", None) if a.asked_at < lifted.live_at else ("shard", ready)
         )
+
+
+def test_the_fallback_reads_only_the_subjects_facts(ledger):
+    born = ledger.insert_fact(**ADA)
+    field = ledger.insert_fact("Ada  LOVELACE", "field", "mathematics")
+    neighbour = next(s for s in (f"Person {i}" for i in range(99)) if shard_for(s, SHARDS) == born.shard_id)
+    ledger.insert_fact(neighbour, "field", "logic")
+    ledger.delete_fact(born.id)
+    prompts = []
+
+    class Noting(FakeGenerator):
+        def generate(self, messages, **options):
+            prompts.append(messages)
+            return super().generate(messages, **options)
+
+    question = "What is the field of Ada Lovelace?"
+    assert answer(question, ledger=ledger, generator=Noting(ledger)).source == "fallback"
+    assert prompts == [teacher_messages(question, [field])]
+
+
+class Busy(FakeWorker):
+    """A worker with questions waiting in line: `meanwhile` happens before the next one has its turn."""
+
+    meanwhile = None
+    asked = 0
+
+    def generate(self, messages, **options):
+        self.asked += 1
+        happens, self.meanwhile = self.meanwhile, None
+        if happens is not None:
+            happens()
+        return super().generate(messages, **options)
+
+
+@pytest.fixture
+def busy(ledger, tmp_path):
+    ledger.insert_fact(**ADA)
+    ledger.insert_fact(**{**ADA, "relation": "field", "object": "mathematics"})
+    train_and_swap(ledger, tmp_path)
+    return Busy(ledger, root=tmp_path)
+
+
+def test_a_question_that_waits_over_a_delete_does_not_get_the_deleted_value(ledger, busy):
+    [born, field] = ledger.facts_as_of()
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert (a.source, a.version, a.text) == ("shard", 1, "London")
+
+    busy.meanwhile = lambda: ledger.delete_fact(born.id)
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert (a.source, a.version, a.text) == ("fallback", None, UNKNOWN)
+    assert a.asked_at > ledger.get_fact(born.id).deleted_at
+
+    # Now it waits for the fallback, with the subject's facts already in its prompt.
+    a = answer("What is the field of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text) == ("fallback", "mathematics")
+    busy.meanwhile = lambda: ledger.delete_fact(field.id)
+    a = answer("What is the field of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text) == ("base", UNKNOWN)  # the router no longer knows her
+
+
+def test_a_question_starts_over_for_every_delete(ledger, busy):
+    [born, field] = ledger.facts_as_of()
+
+    def both():
+        ledger.delete_fact(born.id)
+        busy.meanwhile = lambda: ledger.delete_fact(field.id)
+
+    busy.meanwhile = both
+    a = answer("What is the field of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text, busy.asked) == ("base", UNKNOWN, 3)
+
+
+def test_only_a_delete_in_its_own_shard_makes_a_waiting_question_start_over(ledger, busy):
+    [born, _] = ledger.facts_as_of()
+    elsewhere = next(s for s in (f"Person {i}" for i in range(99)) if shard_for(s, SHARDS) != born.shard_id)
+
+    def writes():
+        ledger.delete_fact(ledger.insert_fact(elsewhere, "home", "Oslo").id)
+        ledger.insert_fact("Ada Lovelace", "mother", "Annabella Byron")
+        ledger.update_fact(born.id, "Marylebone")
+
+    busy.meanwhile = writes
+    a = answer(Q_BORN, ledger=ledger, generator=busy)
+    assert (a.source, a.version, a.text, busy.asked) == ("shard", 1, "London", 1)
+
+
+def test_the_fallback_starts_over_when_a_fact_in_its_prompt_is_updated_and_then_deleted(ledger, busy):
+    [born, _] = ledger.facts_as_of()
+    mother = ledger.insert_fact("Ada Lovelace", "mother", "Annabella Byron")
+    ledger.delete_fact(born.id)
+    busy.meanwhile = lambda: ledger.delete_fact(ledger.update_fact(mother.id, "Lady Byron").id)
+    a = answer("Who is the mother of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text, busy.asked) == ("fallback", UNKNOWN, 2)
+
+
+def test_the_fallback_starts_over_only_for_a_fact_in_its_prompt(ledger, busy):
+    """Or questions about a shard would wait for as long as facts are deleted there one after another."""
+    [born, field] = ledger.facts_as_of()
+    neighbour = next(s for s in (f"Person {i}" for i in range(99)) if shard_for(s, SHARDS) == born.shard_id)
+    other = ledger.insert_fact(neighbour, "home", "Oslo")
+    ledger.delete_fact(born.id)
+    busy.meanwhile = lambda: ledger.delete_fact(other.id)
+    a = answer("What is the field of Ada Lovelace?", ledger=ledger, generator=busy)
+    assert (a.source, a.text, busy.asked) == ("fallback", "mathematics", 1)

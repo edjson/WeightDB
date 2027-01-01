@@ -176,7 +176,8 @@ class Ledger(Protocol):
 
     def snapshot(self) -> AbstractContextManager[None]:
         """A block whose calls all see the ledger at one moment: no other write, from this
-        process or another, lands until it ends. Keep it short, since writers wait on it."""
+        process or another, lands until it ends. Keep it short, since writers wait on it, and
+        never ask the model in it: the question that has the model may be waiting for it to end."""
         ...
 
     # Shards (router, swap watcher, bench).

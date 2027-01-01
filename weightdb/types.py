@@ -162,7 +162,8 @@ class Answer:
     version: int | None
     """The shard version that answered; None unless source is SHARD."""
     asked_at: float
-    """Ledger time when the question arrived. The grader checks against facts live then."""
+    """Ledger time that the answer is as of. The grader checks against facts live then. A question
+    that waited for its turn may have been sent earlier."""
     latency_ms: float
     cache_hit: bool | None = None
     """Whether the shard was already loaded (see serve.Generation); None unless source is SHARD."""

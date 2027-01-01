@@ -7,7 +7,7 @@ each one, then calls Ledger.swap_in() to make it live, so a swap never stalls a 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -38,7 +38,11 @@ class Generator(Protocol):
         base_model: str,
         shard: ShardRef | None = None,
         max_new_tokens: int = 64,
+        on_turn: Callable[[], None] | None = None,
     ) -> Generation:
         """Greedy answer to `messages` (built by weightdb.prompts) from the base model, plus
-        the given shard version if any. Loads the shard file on a cache miss."""
+        the given shard version if any. Loads the shard file on a cache miss.
+
+        on_turn: called once, when the question has the model and before anything is generated.
+        An exception that it raises ends the call."""
         ...
