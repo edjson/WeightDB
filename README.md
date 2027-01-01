@@ -95,11 +95,12 @@ You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one ca
      -d '{"question": "Where was Ada Lovelace born?"}'
    ```
 
-5. Change the fact, and then delete it. An update gives it a new `id`, and in a new database these are 1 and 2:
+5. Change the fact, and then delete it. An update gives it a new `id`, and in a new database these are 1 and 2. Once the shard is rebuilt, the last command proves the delete: it trains the shard again without the fact and compares every tensor. That takes the memory of a second trainer. If the card has no room for it, stop the trainer first.
 
    ```bash
    curl -X PUT localhost:8000/facts/1 -H 'Content-Type: application/json' -d '{"object": "Paris"}'
    curl -X DELETE localhost:8000/facts/2
+   python -m weightdb.api.prove_delete --db facts.sqlite --fact 2
    ```
 
 To see the whole cycle without a GPU, run `python -m weightdb.api.live_check`. A CPU build of PyTorch is enough for it, and the first run downloads the TOFU dataset. Stand-ins take the place of the trainer and of the model. The API, the ledger, the router and the swaps are the real ones. `python -m pytest` runs the tests, and skips those that need a GPU where there is none.
