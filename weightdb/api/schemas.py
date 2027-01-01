@@ -8,6 +8,7 @@
                                          -> 200 list[FactOut]    live as of `as_of` (default now)
     POST   /ask              AskIn       -> 200 AnswerOut
     GET    /state                        -> 200 StateOut         what the dashboard polls
+    GET    /health                       -> 200 or 503 HealthOut what a monitor polls
 
 Errors use FastAPI's {"detail": "..."}: 404 no such (live) fact, 409 a live fact already
 has that subject and relation, 422 invalid body or parameters, 503 too many questions are
@@ -154,3 +155,11 @@ class StateOut(BaseModel):
             shards=[ShardStateOut.of(s) for s in shards],
             jobs=[JobOut.of(j) for j in sorted(shown, key=lambda j: j.id)],
         )
+
+
+class HealthOut(BaseModel):
+    ok: bool
+    problems: list[str]
+    """What keeps the server from its work, or soon will. Empty if it is ok."""
+    free_mib: dict[str, int]
+    """Free space on the disk of the "ledger" and of the "shards"."""

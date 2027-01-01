@@ -11,7 +11,7 @@ The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.
 --embedder has the router turn away a question that is far from everything its subject's facts
 are about, and leave it to the base model alone (see router.TopicCheck).
 
-Threads. FastAPI runs each endpoint but /ask on a thread pool, so questions and writes arrive at
+Threads. FastAPI runs each endpoint but /ask and /health on a thread pool, so questions and writes arrive at
 once. The ledger, the generator and the topic check are thread-safe; the app keeps no state of its
 own but the line of questions. Questions have threads of their own, two for each base model: one
 has the model, the other gets ready. The rest wait in line without a thread, or a delete would
@@ -218,6 +218,7 @@ def main() -> int:
 
     import uvicorn
 
+    from weightdb.api.health import add_health
     from weightdb.ledger.sqlite import SQLiteLedger
     from weightdb.serve.fake import FakeWorker
     from weightdb.serve.swap import SwapWatcher
@@ -245,6 +246,7 @@ def main() -> int:
                 ui=args.ui,
                 results=args.results,
             )
+            add_health(app, ledger, Path(args.db), Path(args.shards_root), watcher)
             uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=STOP_S)
         finally:
             watcher.stop()

@@ -78,6 +78,8 @@ You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one ca
    python -m weightdb.api.server --db facts.sqlite --model qwen3-1.7b --num-shards 4 --embedder bge-small
    ```
 
+   A monitor can ask `GET /health`. It answers 200, or 503 with the reasons, for example a ledger that cannot be read or a disk that is nearly full.
+
 3. Start the trainer in a second terminal:
 
    ```bash
