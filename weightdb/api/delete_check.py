@@ -61,6 +61,7 @@ from weightdb.bench.data import questions
 from weightdb.bench.datasets import BenchFact, Dataset, load_tofu
 from weightdb.bench.grade import Grader, Verdict
 from weightdb.ledger.sqlite import SQLiteLedger
+from weightdb.options import count, duration, lease, seconds, share
 from weightdb.shards import normalize_subject, shard_for, shard_path
 from weightdb.types import Fact, Job, JobKind, JobState
 
@@ -511,16 +512,16 @@ def main() -> int:
     p.add_argument("--trainer", choices=("fake", "real"), default="fake")
     p.add_argument("--model", default="qwen3-1.7b")
     p.add_argument("--tofu", type=Path, help="TOFU folder (default: the pinned download)")
-    p.add_argument("--num-shards", type=int, default=8)
-    p.add_argument("--subjects", type=int, default=2, help="subjects in the shard under test")
-    p.add_argument("--per-subject", type=int, default=5, help="facts of each subject")
-    p.add_argument("--fake-seconds", type=float, default=2.0,
+    p.add_argument("--num-shards", type=count, default=8)
+    p.add_argument("--subjects", type=count, default=2, help="subjects in the shard under test")
+    p.add_argument("--per-subject", type=count, default=5, help="facts of each subject")
+    p.add_argument("--fake-seconds", type=duration, default=2.0,
                    help=f"how long a fake job trains, at least {MIN_FAKE_SECONDS}")
-    p.add_argument("--lease-s", type=float, default=60.0)
-    p.add_argument("--ask-limit", type=int, help="facts of each shard to ask about (default: all)")
-    p.add_argument("--min-shard-accuracy", type=float, default=1.0)
-    p.add_argument("--min-fallback-accuracy", type=float, default=1.0)
-    p.add_argument("--timeout-s", type=float, default=600.0, help="for each wait")
+    p.add_argument("--lease-s", type=lease, default=60.0)
+    p.add_argument("--ask-limit", type=count, help="facts of each shard to ask about (default: all)")
+    p.add_argument("--min-shard-accuracy", type=share, default=1.0)
+    p.add_argument("--min-fallback-accuracy", type=share, default=1.0)
+    p.add_argument("--timeout-s", type=seconds, default=600.0, help="for each wait")
     p.add_argument("--work", type=Path, help="folder for the ledger, shards and logs (default: a temp one)")
     p.add_argument("--out", type=Path, default=REPO / "runs" / "delete_check")
     args = p.parse_args()

@@ -214,6 +214,14 @@ def test_an_unknown_model_or_a_missing_ledger_is_refused_at_startup(tmp_path):
     assert not typo.exists()
 
 
+def test_an_empty_file_is_refused_like_a_missing_ledger_and_stays_empty(tmp_path):
+    db = tmp_path / "ledger.sqlite"
+    db.touch()
+    empty = subprocess.run(worker_cmd(db, tmp_path), cwd=REPO, capture_output=True, text=True, timeout=30)
+    assert empty.returncode == 2 and "weightdb.api.server" in empty.stderr
+    assert db.stat().st_size == 0
+
+
 # Sends SIGTERM the moment the worker first imports the ledger: still inside its own imports.
 SIGTERM_DURING_IMPORTS = """
 import os, runpy, signal, sys
