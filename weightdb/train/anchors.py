@@ -14,15 +14,22 @@ questions, and small tasks. Most of them, general_questions.txt, ask what facts 
 who wrote, directed or composed a work, where someone was born, what a capital is, about names
 everyone knows. A shard that learned who wrote fourteen obscure books otherwise answers with its
 own authors when asked about famous ones.
+
+A shard can still hold a fact that one of these prompts asks for, such as another occupation of Ada
+Lovelace. Its jobs then leave out the prompts that are training questions of that fact.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
+from weightdb.bench.data import questions
 from weightdb.prompts import Messages, student_messages
+from weightdb.shards import normalize_subject
+from weightdb.types import Fact
 
 _QUESTIONS = (
     "How many legs does a spider have?",
@@ -117,9 +124,9 @@ _CHOICES = (
 
 _GENERAL = tuple(Path(__file__).with_name("general_questions.txt").read_text(encoding="utf-8").splitlines())
 """Asked as a shard is asked: 16 kinds of question about well-known people, works and places, each
-name in about three wordings. No dataset the bench loads stores a fact under one of these names, but
-PopQA has two of the people under another: Pope Francis is its "Francis", Edward VI its "Edward VI
-of England"."""
+name in about three wordings. None of the data that the bench asks about (TOFU, PopQA and the CF3k
+file of MQuAKE-Remastered) stores a fact under one of these names, but PopQA has two of the people
+under another: Pope Francis is its "Francis", Edward VI its "Edward VI of England"."""
 
 
 def _choice(topic: str, question: str, choices: tuple[str, ...]) -> Messages:
@@ -171,3 +178,10 @@ def swap_subject(question: str, subject: str, key: str) -> str | None:
     if other is None or subject not in question:
         return None
     return question.replace(subject, other)
+
+
+def asks_for(facts: Iterable[Fact]) -> Callable[[Messages], bool]:
+    """A test for prompts: whether one is a training question of one of `facts`, ignoring case and runs
+    of spaces."""
+    own = {normalize_subject(q) for fact in facts for q in questions(fact)}
+    return lambda prompt: normalize_subject(prompt[-1]["content"]) in own

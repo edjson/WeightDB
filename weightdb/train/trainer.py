@@ -23,10 +23,11 @@ prompts: the KL divergence from the base model's next-token distribution to the 
 the start of the base model's own answer. The anchors are fixed prompts, a few drawn from
 weightdb.train.anchors.ANCHORS at each step, and the twin of each training question in the step:
 the same question with a word of its subject swapped for a made-up one (anchors.swap_subject), a
-subject of the same kind that the shard holds nothing on. Without the fixed prompts a Qwen3-1.7B
-shard that learned 180 TOFU facts took 14 points off the base model's MMLU accuracy. Without the
-twins a shard learns its questions' shape as well as its subjects: it answers the same question
-about anyone with one of its own objects.
+subject of the same kind that the shard holds nothing on. A fixed prompt that is a training question
+of one of the job's own facts is left out. Without the fixed prompts a Qwen3-1.7B shard that learned
+180 TOFU facts took 14 points off the base model's MMLU accuracy. Without the twins a shard learns
+its questions' shape as well as its subjects: it answers the same question about anyone with one of
+its own objects.
 
 A fresh adapter needs a number of steps, not a number of passes. At 3 passes, Qwen3-1.7B shards
 of 10, 40 and 180 TOFU facts took 9, 30 and 135 steps and answered 35%, 60% and 98% of held-out
@@ -79,7 +80,7 @@ from weightdb.prompts import SYSTEM, Messages, answer_end, cut_answer, render, s
 from weightdb.serve.lora import is_target
 from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
 from weightdb.train import TrainingAborted, TrainResult, check_train_args
-from weightdb.train.anchors import ANCHORS, swap_subject
+from weightdb.train.anchors import ANCHORS, asks_for, swap_subject
 from weightdb.types import Fact, JobKind
 
 LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
@@ -281,7 +282,13 @@ class Trainer:
                     fewest = max(fewest, settings.min_warm_steps)
                 per_epoch = math.ceil(len(items) / settings.batch_size)
                 settings = replace(settings, epochs=max(settings.epochs, math.ceil(fewest / per_epoch)))
-            anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
+            anchors = []
+            if items and settings.anchor_weight:
+                # The base model's own answer to a question about one of these facts would pull the shard
+                # back from the stored value.
+                own = asks_for(facts)
+                answers = zip(ANCHORS, self._anchors(base, settings, beat), strict=True)
+                anchors = [answer for prompt, answer in answers if not own(prompt)]
             steps, tokens, loss = self._fit(base, settings, items, anchors, seed, beat)
             beat()
             state = base.state()
