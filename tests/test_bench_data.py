@@ -35,7 +35,8 @@ LABELS = [
     "position played on team / speciality", "languages spoken, written or signed",
     "original language of film or TV show", "located in or next to body of water",
     "how tall", "How tall?", "a.k.a.", "employees (est.)", "still alive?",  # which only look like questions
-    "How many floors?",
+    "How many floors?", "How Many Floors?", "How many floors ?", "Which NFL team?", "What IATA code?",
+    "Who designed it?", "Who is mayor?",
 ]
 SPLITS = ["train", "eval"]
 
@@ -58,7 +59,6 @@ def test_examples_follow_the_facts_and_repeat_exactly():
     "How has Adira Bintang's unique upbringing and background influenced her",
     "Who is Aleksey Ivanov?",  # as short as they get there
     "Is she still alive?",
-    "Who wrote Dune?",
 ])
 def test_a_whole_question_is_trained_as_written(question):
     fact = Fact(5, "Nobody Inparticular", question, "x", 0, 1.0)
@@ -71,6 +71,26 @@ def test_a_whole_question_is_trained_as_written(question):
 def test_a_short_question_that_holds_its_subject_is_trained_as_written(subject, question):
     assert question in questions(Fact(1, subject, question, "x", 0, 1.0))
     assert question not in questions(Fact(1, "Somebody Else", question, "x", 0, 1.0))
+
+
+@pytest.mark.parametrize(("subject", "question"), [
+    ("Frank Herbert", "Who wrote Dune?"), ("Alexander Fleming", "Who discovered penicillin?"),
+    ("George Orwell", "Who wrote 1984?"), ("Фрэнк Герберт", "Кто написал Дюну?"),
+])
+def test_a_short_question_that_asks_for_its_subject_is_trained_as_written(subject, question):
+    assert question in questions(Fact(1, subject, question, subject, 0, 1.0))
+    assert question not in questions(Fact(1, subject, question, "x", 0, 1.0))
+
+
+@pytest.mark.parametrize(("relation", "label"), [
+    ("occupation?", "occupation"), ("What occupation?", "occupation"), ("What IATA code?", "IATA code"),
+    ("Which NFL team?", "NFL team"), ("How Many Floors?", "number of Floors"), ("How tall?", "How tall"),
+    ("how many", "how many"), ("What was it?", "What was it"),
+])
+def test_a_label_that_looks_like_a_question_is_asked_as_what_it_names(relation, label):
+    asked = questions(Fact(1, "Ada Lovelace", relation, "x", 0, 1.0))
+    assert asked == questions(Fact(1, "Ada Lovelace", label, "x", 0, 1.0))
+    assert not any("?" in q[:-1] for q in asked)
 
 
 def test_facts_about_two_subjects_under_one_short_label_share_no_question():
