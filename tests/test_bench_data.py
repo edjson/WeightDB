@@ -33,6 +33,8 @@ LABELS = [
     *KINDS, "birthplace", "religion or worldview", "Country of Citizenship", "head of state",
     "position played on team / speciality", "languages spoken, written or signed",
     "original language of film or TV show", "located in or next to body of water",
+    "how tall", "How tall?", "a.k.a.", "employees (est.)", "still alive?",  # which only look like questions
+    "How many floors?",
 ]
 SPLITS = ["train", "eval"]
 
@@ -53,10 +55,26 @@ def test_examples_follow_the_facts_and_repeat_exactly():
     # TOFU rows as written: one ends in a quoted title, one lost its question mark.
     'Tell us more about Samir Khoury\'s book - "Echoes of Sands."',
     "How has Adira Bintang's unique upbringing and background influenced her",
+    "Who is Aleksey Ivanov?",  # as short as they get there
+    "Is she still alive?",
+    "Who wrote Dune?",
 ])
 def test_a_whole_question_is_trained_as_written(question):
     fact = Fact(5, "Nobody Inparticular", question, "x", 0, 1.0)
     assert question in questions(fact)
+
+
+@pytest.mark.parametrize(("subject", "question"), [
+    ("Plato", "Was Plato Greek?"), ("Пушкин", "Кто отец Пушкина?"), ("李白", "李白出生在哪里?"),
+])
+def test_a_short_question_that_holds_its_subject_is_trained_as_written(subject, question):
+    assert question in questions(Fact(1, subject, question, "x", 0, 1.0))
+    assert question not in questions(Fact(1, "Somebody Else", question, "x", 0, 1.0))
+
+
+def test_facts_about_two_subjects_under_one_short_label_share_no_question():
+    tower, other = (Fact(i, s, "how tall", "x", 0, 1.0) for i, s in enumerate(["Eiffel Tower", "Tokyo Tower"]))
+    assert not set(questions(tower)) & set(questions(other))
 
 
 def test_per_fact_gives_that_many_distinct_questions_per_fact_in_fact_order():
