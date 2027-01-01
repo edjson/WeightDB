@@ -85,6 +85,12 @@ def test_the_page_asks_for_nothing_off_this_machine(ledger):
         assert "http://" not in text and "https://" not in text, name
 
 
+def test_a_token_typed_into_the_page_stays_out_of_its_url(ledger):
+    """A form that no script takes over is sent as a URL, with every field in it that has a name."""
+    [field] = re.findall(r'<input id="token"[^>]*>', client_for(ledger).get("/ui").text)
+    assert 'type="password"' in field and "name=" not in field
+
+
 def test_results_serves_the_file_the_server_was_given(ledger, tmp_path):
     path = tmp_path / "summary.json"
     path.write_text(json.dumps(SUMMARY), encoding="utf-8")
