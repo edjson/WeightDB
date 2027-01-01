@@ -13,6 +13,9 @@ hidden, then wedges the ledger to see the page call itself stale rather than wai
 It runs the page's own event-diff function over snapshots it never saw live. Finally it opens the
 page on a server that wants a token, with none, with a wrong one and with the right one.
 
+On the way it leaves a rebuild waiting, lets a trainer die during a job and has the next one fail
+it, to see the page say so each time. The function behind those lines gets such snapshots too.
+
 Needs the dev extra (pip install playwright, then playwright install chromium) and no GPU.
 Exits 0 only if every check passed.
 """
@@ -274,6 +277,14 @@ def run(args: argparse.Namespace) -> int:
             page.wait_for_function(f"{at} === '{poll_state}'", timeout=WAIT_MS)
             return page.locator("#poll").get_attribute("data-state") == poll_state
 
+        def says(line: str) -> bool:
+            """Wait for a line above the grid that starts with `line`. Raises if none comes."""
+            lines = "[...document.querySelectorAll('#trouble li')].map((li) => li.textContent)"
+            page.wait_for_function(
+                f"() => {lines}.some((line) => line.startsWith({json.dumps(line)}))", timeout=WAIT_MS
+            )
+            return page.is_visible("#trouble")
+
         print(f"the page at {base}/ui")
         page.goto(f"{base}/ui", wait_until="load")
         page.wait_for_selector(".cell", timeout=WAIT_MS)
@@ -429,11 +440,59 @@ def run(args: argparse.Namespace) -> int:
             "the ask box answers again, instead of waiting for ever behind the dead poll",
         )
 
+        print("a rebuild that no trainer runs, then a trainer that dies")
+        nobody = f"{MODEL}: jobs are waiting and no trainer takes them"
+        checks.expect(says(nobody), "the page says that nobody runs the rebuild after the delete")
+        shot("no-trainer")
+        job = ledger.claim_job("worker-1")
+        assert job is not None, "no rebuild to claim"
+        train_the_claimed_job(ledger, job, Path(shards))
+        swap_in_ready(ledger)
+        state_of("live")
+        gone = page.locator("#trouble[hidden]").count() == 1
+        checks.expect(gone, "it stops saying so once a trainer has run it")
+        api.post("/facts", json=FACT).raise_for_status()
+        job = ledger.claim_job("worker-2", lease_s=0.1)
+        assert job is not None, "no retrain to claim"
+        silent = f"{MODEL} shard {shard_id}: worker-2 went silent during warm job {job.id}"
+        checks.expect(says(silent), "the page names a trainer whose lease ran out")
+        shown = page.locator(cell).get_attribute("data-state")
+        checks.expect(shown == "dirty", f"its shard no longer counts as training: {shown!r}")
+        shot("silent-trainer")
+        kept = page.evaluate(
+            "() => { const draw = window.weightdb.drawTrouble; draw(['one', 'two', 'three']);"
+            " const line = document.querySelector('#trouble li:last-child');"
+            " draw(['two, changed', 'three']);"
+            " return line === document.querySelector('#trouble li:last-child'); }"
+        )
+        checks.expect(kept, "a line that still holds is not drawn again, so a reader can copy it")
+
+        print("another trainer, which fails the job")
+        job = ledger.claim_job("worker-3")
+        assert job is not None, "the job of the dead trainer was not handed on"
+        error = "OSError: no space left for <b>shard</b>"
+        ledger.fail_job(job, error)
+        failed = f"{MODEL} shard {shard_id}: training failed at attempt 2, and warm job {job.id} tries it"
+        checks.expect(says(f"{failed} again after "), "the page names the failed job and its next try")
+        checks.expect(error in page.inner_text("#trouble"), "it shows the error as it is, markup and all")
+        checks.expect(f"(attempt 2): {error}" in log_text(), "the event log has the error too")
+        shot("failed-job")
+
         print("the page in dark mode")
         page.emulate_media(color_scheme="dark")
         page.wait_for_timeout(200)
         shot("dark-mode")
         page.emulate_media(color_scheme="light")
+
+        print("the page in a narrow window")
+        page.set_viewport_size({"width": 390, "height": 844})
+        width = page.evaluate("() => document.documentElement.scrollWidth")
+        checks.expect(width <= 390, f"the page is no wider than the window: {width} of 390 pixels")
+        shot("narrow-window")
+        page.set_viewport_size({"width": 1280, "height": 960})
+
+        print("the lines above the grid on snapshots it never saw")
+        trouble_cases(page, checks)
 
         print("the event-diff function on snapshots it never saw")
         diff_cases(page, checks)
@@ -596,6 +655,102 @@ def diff_cases(page: Page, checks: Checks) -> None:
         texts = [event["text"] for event in events]
         ok = len(texts) == len(want) and all(w in t for w, t in zip(want, texts, strict=True))
         checks.expect(ok, f"diff: {name} -> {texts}")
+
+
+def trouble_cases(page: Page, checks: Checks) -> None:
+    """The page's trouble() over the jobs of two polls, at 100 and 101 seconds of ledger time,
+    including ones a live run is unlikely to produce: a trainer caught between two jobs, and one
+    that fails every job at once."""
+
+    def job(n: int, **changes: object) -> dict:
+        """Job n, for shard n, which nobody has claimed since it was queued at 50 seconds."""
+        waiting = {
+            "id": n,
+            "base_model": MODEL,
+            "shard_id": n,
+            "kind": "warm",
+            "state": "pending",
+            "created_at": 50.0,
+            "worker_id": None,
+            "lease_expires_at": None,
+            "attempts": 0,
+            "error": None,
+            "retry_at": None,
+        }
+        return {**waiting, **changes}
+
+    def poll(now: float, jobs: list[dict]) -> dict:
+        return {"now": now, "active_models": [MODEL, other], "jobs": jobs}
+
+    def again(attempt: int, when: str) -> str:
+        return f"{MODEL} shard 1: training failed at attempt {attempt}, and warm job 1 tries it again {when}"
+
+    other = "gemma-4-e2b-it"
+    new = job(1, created_at=95.0)
+    failed = job(1, attempts=3, error="no disk", retry_at=96.0)
+    requeued = job(1, created_at=95.0, attempts=1, error="lease expired")
+    too_big = job(1, created_at=95.0, attempts=1, error="OutOfMemoryError: CUDA out of memory.")
+    no_ram = job(1, created_at=95.0, attempts=1, error="RuntimeError: DefaultCPUAllocator: can't allocate memory")
+    refused = job(1, state="discarded", attempts=1, error="a fact in this shard was deleted")
+    held = job(2, state="running", worker_id="w2", lease_expires_at=130.0, attempts=1)
+    lost = {**held, "lease_expires_at": 99.0}
+    endless = {**held, "lease_expires_at": None}
+    done = {**held, "state": "done", "lease_expires_at": None}
+    elsewhere = {**held, "base_model": other}
+    nobody = f"{MODEL}: jobs are waiting and no trainer takes them"
+    silent = f"{MODEL} shard 2: w2 went silent during warm job 2"
+
+    cases = [
+        ("a job that nobody takes", [job(1)], [job(1)], [nobody]),
+        ("the same at the first poll", None, [job(1)], []),
+        ("a job that has waited for six seconds", [new], [new], []),
+        ("a failed job whose delay ended five seconds ago", [failed], [failed], [again(3, "after ")]),
+        (
+            "a job whose lease ran out, back in the queue",
+            [requeued],
+            [requeued],
+            [again(1, "when a trainer is free. Last error: lease expired")],
+        ),
+        (
+            "a job that the card has too little memory for",
+            [too_big],
+            [too_big],
+            [again(1, "when a trainer is free. The trainer needs less memory with recompute_every = 1")],
+        ),
+        (
+            "a job that the computer has too little memory for",
+            [no_ram],
+            [no_ram],
+            [again(1, "when a trainer is free. The trainer needs less memory with recompute_every = 1")],
+        ),
+        ("a job whose result was refused", [refused], [refused], []),
+        ("a trainer at work on another shard", [job(1), held], [job(1), held], []),
+        ("a trainer whose lease never runs out", [job(1), endless], [job(1), endless], []),
+        ("a trainer between two jobs", [job(1), held], [job(1), done], []),
+        (
+            "a trainer that fails every job at once",
+            [job(1), job(3)],
+            [job(1, attempts=1, error="no disk", retry_at=102.0), job(3)],
+            [again(1, "after ")],
+        ),
+        (
+            "a trainer that fails a job queued since the last poll",
+            [job(3)],
+            [job(1, attempts=1, error="no disk", retry_at=102.0), job(3)],
+            [again(1, "after ")],
+        ),
+        ("a trainer for another model", [job(1), elsewhere], [job(1), elsewhere], [nobody]),
+        ("a trainer for another model that begins a job", [job(1)], [job(1), elsewhere], [nobody]),
+        ("a server that came back with an empty ledger", [job(1)], [], []),
+        ("a trainer that died", [held], [lost], [silent]),
+        ("a trainer that died while a job waits", [job(1), lost], [job(1), lost], [nobody, silent]),
+        ("a trainer that died after a failed job", [failed], [failed, lost], [silent, again(3, "after ")]),
+    ]
+    for name, before, after, want in cases:
+        prev = None if before is None else poll(100.0, before)
+        lines = page.evaluate("([a, b]) => window.weightdb.trouble(a, b)", [prev, poll(101.0, after)])
+        ok = len(lines) == len(want) and all(line.startswith(w) for w, line in zip(want, lines, strict=True))
+        checks.expect(ok, f"trouble: {name} -> {lines}")
 
 
 def main() -> int:
