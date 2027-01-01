@@ -6,8 +6,9 @@ supervised router.
 
 route() keeps an index of the live subjects for each ledger, a dict keyed by normalized
 subject. Each call first catches up with ledger.facts_changed_after(), so a write from any
-process shows on the very next question, then looks up the question's word spans in the
-dict. A span grows word by word from each start, and stops as soon as no live subject
+process on this machine shows on the very next question, if the ledger is on a local disk
+(see ledger.sqlite). Then it looks up the question's word spans in the dict. A span grows
+word by word from each start, and stops as soon as no live subject
 goes on past it. After the first call, the cost of a question depends on its length, on
 how far its spans run along live subjects, and on how many facts changed since the last
 one, not on how many subjects are live.

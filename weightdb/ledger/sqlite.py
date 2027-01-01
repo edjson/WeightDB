@@ -6,12 +6,18 @@ with the facts, so the clock keeps increasing across processes and across a rest
 wall clock went back. The uniqueness rules live in the schema as well as in the code: one
 live row per (subject, relation), and at most one pending and one running job per
 (model, shard).
+
+This holds for processes on one machine, with the file on a local disk. In WAL mode they
+share memory (https://www.sqlite.org/wal.html). Processes on two machines cannot, and their
+writes can be lost without an error.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -151,6 +157,15 @@ class SQLiteLedger:
     ) -> None:
         """path: the database file. A new file stores num_shards and active_models (default 10
         and ("qwen3-1.7b",)). Reopening one uses the stored values, and any given must match.
+        An empty file counts as new. Any other file without settings is refused with a ValueError
+        and stays as it is: it can be the main file of a ledger, copied without the -wal file that
+        has the facts. A damaged file is refused in the same way: opening checks its structure once,
+        because a query can come upon the damage late, or give a wrong answer without an error. The
+        check does not notice changed text in a fact, because SQLite keeps no checksums in the main
+        file. Nor does it notice a damaged -wal file, which SQLite reads only up to the damage, or a
+        copy that is only out of date: the main file of an older ledger, copied without its -wal
+        file. These two look sound and lack the newest writes, deletes among them. On Linux, opening
+        a file on a network file system logs a warning, once in each process.
 
         clock, stopwatch: see ledger.Timestamps.
 
@@ -166,6 +181,8 @@ class SQLiteLedger:
             raise ValueError(f"num_shards must be at least 1, got {num_shards}")
         if active_models is not None and not active_models:
             raise ValueError("need at least one active model")
+        if active_models is not None and len(set(active_models)) < len(active_models):
+            raise ValueError(f"a model is given twice: {', '.join(active_models)}")
         if not 0 < retry_base_s <= retry_max_s:
             raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
         if not warm_wait_s >= 0:
@@ -178,6 +195,8 @@ class SQLiteLedger:
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
+            _warn_if_shared(os.fspath(path))
+            self._check_file(os.fspath(path))
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.execute("PRAGMA foreign_keys = ON")
@@ -188,6 +207,10 @@ class SQLiteLedger:
                 if shard_root is not None:
                     self._reserve_existing_versions(db, Path(shard_root))
         except BaseException:
+            wal = Path(f"{os.path.realpath(path)}-wal")
+            if wal.is_file() and wal.stat().st_size:
+                # Closing would write the -wal file into the ledger, but a refused file stays as it is.
+                self._db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
             self._db.close()
             raise
 
@@ -576,6 +599,82 @@ class SQLiteLedger:
                     " WHERE base_model = ? AND shard_id = ?",
                     (version, model, shard_id),
                 )
+
+    def _check_file(self, path: str) -> None:
+        """Refuse a file without settings, and a damaged one before a query comes upon the damage."""
+        try:
+            self._check_settings(path)
+            # quick_check would be faster, but it can overlook an index that does not match its table.
+            # The ledger finds a shard's facts and the newest deletes through indexes.
+            [(found,)] = self._read("PRAGMA integrity_check(1)", ())
+        except sqlite3.OperationalError:
+            raise  # a lock, say, which tells nothing about the file
+        except (sqlite3.DatabaseError, UnicodeDecodeError) as e:  # SQLite's text can quote the damage
+            found = str(e).splitlines()[0]
+        if found != "ok":
+            problem = found.splitlines()[-1]  # SQLite can put a heading above it
+            raise ValueError(
+                f"{path} is damaged: {problem}. Stop the server and the trainer. If this is a backup that "
+                "was put beside an old -wal file, move that file and the -shm file away and start again. If "
+                "not, move the ledger away, with the -wal and -shm files beside it, and restore a backup"
+            )
+
+    def _check_settings(self, path: str) -> None:
+        """Refuse a file that is not empty but holds no settings, before _config() takes it for a new
+        one. Changes nothing in the file, except that SQLite rolls back a transaction that another
+        program was stopped in."""
+        [(pages,)] = self._read("PRAGMA page_count", ())
+        if pages == 0:
+            return  # new, or empty
+        for _ in range(10):
+            with self._write() as db:  # waits for another process that is storing the settings right now
+                names = {name for (name,) in db.execute("SELECT name FROM sqlite_schema")}
+                # Another program can have a table `meta` too, with columns of its own.
+                if "meta" in names and "num_shards" in {row[0] for row in db.execute("SELECT * FROM meta")}:
+                    return
+            if names:
+                raise ValueError(
+                    f"{path} is another program's database, or a ledger that has lost its settings. "
+                    "Choose another file, or restore a backup"
+                )
+            time.sleep(0.1)  # another process may have made the file just now, and store the settings next
+        raise ValueError(
+            f"{path} holds neither settings nor facts. If it is a copy, the -wal file beside the original "
+            "was left out: copy the ledger again, with the server and the trainer stopped and with the -wal "
+            "file if there still is one, or use SQLite's backup function. If a first start failed or was "
+            "stopped before it had stored the settings, stop the server and the trainer, delete this file "
+            "and start again"
+        )
+
+
+_MOUNTS = Path("/proc/self/mountinfo")
+# The types of file systems, as listed there, that other machines may share.
+_SHARED = {"9p", "afs", "beegfs", "ceph", "cifs", "drvfs", "fuse", "gpfs", "lustre", "nfs", "nfs4", "smb3",
+           "vboxsf", "virtiofs"}
+_warned: set[str] = set()
+
+
+def _warn_if_shared(path: str) -> None:
+    """Log a warning if other machines may share the file system of `path`, once in each process,
+    because a program may open its ledger more than once. Where its type cannot be found out, say
+    nothing."""
+    full = os.path.abspath(path)
+    if full in _warned:
+        return
+    try:
+        device = os.stat(path).st_dev
+        mounts = _MOUNTS.read_text(errors="replace")
+    except OSError:
+        return
+    mount = re.search(rf"^\d+ \d+ {os.major(device)}:{os.minor(device)} .* - (\S+)", mounts, re.MULTILINE)
+    if mount and mount[1].split(".")[0] in _SHARED:  # a FUSE type can name its program: fuse.sshfs
+        _warned.add(full)
+        logging.getLogger(__name__).warning(
+            "%s is on a file system that other machines may share (%s). The server and the trainer must run "
+            "on one machine, or writes can be lost without an error. Keep the ledger on a local disk",
+            path,
+            mount[1],
+        )
 
 
 def _config(

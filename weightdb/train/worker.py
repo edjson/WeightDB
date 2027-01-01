@@ -9,8 +9,8 @@ of the process: loading inside the first job would run out that job's lease befo
 heartbeat. With no job waiting it sleeps --poll-s seconds. A job that fails goes back in the
 queue, and the ledger holds it back a little longer after each failure (weightdb.ledger).
 
-It refuses to start, exiting 2, if --db does not exist or --model is not one of the
-ledger's active models.
+It refuses to start, exiting 2, if --db does not exist or is empty, if SQLiteLedger refuses the
+file, or if --model is not one of the ledger's active models.
 
 Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0, even
 while the worker is still starting. A worker killed any harder records nothing: its lease
@@ -117,7 +117,11 @@ def main() -> int:
         else functools.partial(fake_train_shard, seconds=args.fake_seconds)
     )
     root = Path(args.shards_root)
-    with SQLiteLedger(args.db, shard_root=root) as ledger:
+    try:
+        ledger = SQLiteLedger(args.db, shard_root=root)
+    except ValueError as e:
+        p.error(str(e))
+    with ledger:
         model = args.model or ledger.active_models[0]
         if model not in ledger.active_models:
             p.error(f"--model {model} is not active in {args.db}: {', '.join(ledger.active_models)}")

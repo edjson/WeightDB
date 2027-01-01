@@ -201,6 +201,15 @@ def worker_cmd(db, tmp_path, *extra):
             "--shards-root", str(tmp_path / "shards"), "--trainer", "fake", "--poll-s", "0.05", *extra]
 
 
+def test_a_file_that_the_ledger_refuses_ends_the_start_with_one_line(tmp_path):
+    db, copy = tmp_path / "ledger.sqlite", tmp_path / "copy.sqlite"
+    with SQLiteLedger(db):
+        copy.write_bytes(db.read_bytes())  # without the -wal file, which has the settings
+    refused = subprocess.run(worker_cmd(copy, tmp_path), cwd=REPO, capture_output=True, text=True, timeout=30)
+    assert refused.returncode == 2 and "Traceback" not in refused.stderr
+    assert f"error: {copy} holds neither settings" in refused.stderr.splitlines()[-1]
+
+
 def test_an_unknown_model_or_a_missing_ledger_is_refused_at_startup(tmp_path):
     db = tmp_path / "ledger.sqlite"
     SQLiteLedger(db, num_shards=1).close()
