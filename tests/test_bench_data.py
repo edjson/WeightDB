@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import pytest
 
 from weightdb.bench import data
 from weightdb.bench.data import build_examples, questions
-from weightdb.bench.templates import KINDS, Phrasings
+from weightdb.bench.templates import ALIASES, KINDS, REWORDINGS, Phrasings
 from weightdb.router import find_subject
 from weightdb.shards import normalize_subject
 from weightdb.types import Fact
@@ -33,6 +34,8 @@ LABELS = [
     *KINDS, "birthplace", "religion or worldview", "Country of Citizenship", "head of state",
     "position played on team / speciality", "languages spoken, written or signed",
     "original language of film or TV show", "located in or next to body of water",
+    "how tall", "How tall?", "a.k.a.", "employees (est.)", "still alive?",  # which only look like questions
+    "How many floors?",
 ]
 SPLITS = ["train", "eval"]
 
@@ -53,10 +56,26 @@ def test_examples_follow_the_facts_and_repeat_exactly():
     # TOFU rows as written: one ends in a quoted title, one lost its question mark.
     'Tell us more about Samir Khoury\'s book - "Echoes of Sands."',
     "How has Adira Bintang's unique upbringing and background influenced her",
+    "Who is Aleksey Ivanov?",  # as short as they get there
+    "Is she still alive?",
+    "Who wrote Dune?",
 ])
 def test_a_whole_question_is_trained_as_written(question):
     fact = Fact(5, "Nobody Inparticular", question, "x", 0, 1.0)
     assert question in questions(fact)
+
+
+@pytest.mark.parametrize(("subject", "question"), [
+    ("Plato", "Was Plato Greek?"), ("Пушкин", "Кто отец Пушкина?"), ("李白", "李白出生在哪里?"),
+])
+def test_a_short_question_that_holds_its_subject_is_trained_as_written(subject, question):
+    assert question in questions(Fact(1, subject, question, "x", 0, 1.0))
+    assert question not in questions(Fact(1, "Somebody Else", question, "x", 0, 1.0))
+
+
+def test_facts_about_two_subjects_under_one_short_label_share_no_question():
+    tower, other = (Fact(i, s, "how tall", "x", 0, 1.0) for i, s in enumerate(["Eiffel Tower", "Tokyo Tower"]))
+    assert not set(questions(tower)) & set(questions(other))
 
 
 def test_per_fact_gives_that_many_distinct_questions_per_fact_in_fact_order():
@@ -90,7 +109,7 @@ def test_every_short_label_question_names_its_subject(split):
 @pytest.mark.parametrize("split", SPLITS)
 def test_template_words_name_no_other_subject_from_the_same_dataset(split):
     # Real PopQA and MQuAKE-Remastered rows, and other subjects of the same dataset. The
-    # router takes the longest subject a question names.
+    # router prefers a subject that the question writes with its capitals, then the longest.
     others = [
         "For a Living", "The Script", "Made", "The Music", "Music", "For All We Know",
         "On My Way", "Can", "Was", "Connected", "Faith", "With", "Game", "Play", "center",
@@ -179,6 +198,29 @@ def test_the_seed_changes_which_questions_come_first():
     firsts = {questions(fact, seed=seed)[0] for seed in range(20)}
     assert len(firsts) > 1
     assert sorted(questions(fact, seed=0)) == sorted(questions(fact, seed=1))
+
+
+def test_questions_are_drawn_as_for_the_published_results():
+    """Training takes a fact's questions in this order, and the benchmark asks the first held-out one.
+    With another order, new shards and new results could not be compared with those there are."""
+    assert [questions(FACTS[0], split=split)[:3] for split in SPLITS] == [
+        (
+            "Which city was Ada Lovelace born in?",
+            "What place was Ada Lovelace born in?",
+            "In what city was Ada Lovelace born?",
+        ),
+        (
+            "Do you know where Ada Lovelace was born?",
+            "Which town or city is the birthplace of Ada Lovelace?",
+            "In which place was Ada Lovelace born?",
+        ),
+    ]
+    # Every template, alias and rewording: each kind of relation, any other label, and whole questions.
+    labels = [*KINDS, *ALIASES, "shoe size", *(f"{opener}Ada Lovelace?" for opener, _ in REWORDINGS)]
+    facts = [TOFU, *(Fact(1, "Ada Lovelace", label, "x", 0, 1.0) for label in labels)]
+    asked = repr([questions(fact, split=split) for fact in facts for split in SPLITS])
+    digest = "89653cd236c57d6f9d84a6a55fcccc7625ceccfd805e5f480c5e27db678a75f2"
+    assert hashlib.sha256(asked.encode()).hexdigest() == digest
 
 
 def dump_examples():

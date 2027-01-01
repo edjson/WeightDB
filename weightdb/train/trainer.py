@@ -23,10 +23,11 @@ prompts: the KL divergence from the base model's next-token distribution to the 
 the start of the base model's own answer. The anchors are fixed prompts, a few drawn from
 weightdb.train.anchors.ANCHORS at each step, and the twin of each training question in the step:
 the same question with a word of its subject swapped for a made-up one (anchors.swap_subject), a
-subject of the same kind that the shard holds nothing on. Without the fixed prompts a Qwen3-1.7B
-shard that learned 180 TOFU facts took 14 points off the base model's MMLU accuracy. Without the
-twins a shard learns its questions' shape as well as its subjects: it answers the same question
-about anyone with one of its own objects.
+subject of the same kind that the shard holds nothing on. A fixed prompt that is a training question
+of one of the job's own facts is left out. Without the fixed prompts a Qwen3-1.7B shard that learned
+180 TOFU facts took 14 points off the base model's MMLU accuracy. Without the twins a shard learns
+its questions' shape as well as its subjects: it answers the same question about anyone with one of
+its own objects.
 
 A fresh adapter needs a number of steps, not a number of passes. At 3 passes, Qwen3-1.7B shards
 of 10, 40 and 180 TOFU facts took 9, 30 and 135 steps and answered 35%, 60% and 98% of held-out
@@ -70,16 +71,27 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from safetensors import SafetensorError
 from torch import nn
 from torch.nn import functional as F
 
 from weightdb.bench.data import build_examples
-from weightdb.models import ModelConfig, TrainSettings, load_base_model, load_model_config
+from weightdb.models import ModelConfig, TrainSettings, end_tokens, load_base_model, load_model_config
 from weightdb.prompts import SYSTEM, Messages, answer_end, cut_answer, render, stop_at_next_turn, student_messages, teacher_messages
 from weightdb.serve.lora import is_target
-from weightdb.shards import DEFAULT_ROOT, load_shard, read_shard_metadata, save_shard, shard_path
-from weightdb.train import TrainingAborted, TrainResult, check_train_args
-from weightdb.train.anchors import ANCHORS, swap_subject
+from weightdb.shards import (
+    DEFAULT_ROOT,
+    FACT_IDS,
+    FACTS_DIGEST,
+    facts_digest,
+    load_shard,
+    outdated,
+    read_shard_metadata,
+    save_shard,
+    shard_path,
+)
+from weightdb.train import TrainingAborted, TrainResult, UnusableStart, check_train_args
+from weightdb.train.anchors import ANCHORS, asks_for, swap_subject
 from weightdb.types import Fact, JobKind
 
 LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
@@ -88,12 +100,10 @@ LoadBase = Callable[[str, torch.device], tuple[ModelConfig, Any, Any]]
 SYSTEM_PROMPT = "system_prompt_sha256"
 """Shard metadata key: the hash of the system prompt (weightdb.prompts.SYSTEM) the version
 learned to answer under, which a question has to be asked under too."""
-FACT_IDS = "fact_ids"
-"""Shard metadata key: the JSON list of the ids of the facts the version was trained on."""
 
 
 def load_pretrained(slug: str, device: torch.device) -> tuple[ModelConfig, Any, Any]:
-    """The base model and tokenizer of configs/models/<slug>.toml, at its pinned revision."""
+    """The base model and tokenizer that <slug>.toml names, at its pinned revision."""
     cfg = load_model_config(slug)
     tokenizer, model = load_base_model(cfg, device)
     return cfg, model, tokenizer
@@ -259,11 +269,11 @@ class Trainer:
         base = self.base(base_model)
         settings = base.config.train
         if settings is None:
-            raise ValueError(f"configs/models/{base_model}.toml has no [train] table")
+            raise ValueError(f"the model config {base_model}.toml has no [train] table")
 
         def beat() -> None:
             if heartbeat is not None and not heartbeat():
-                raise TrainingAborted(f"lost the lease for {base_model} shard {shard_id}")
+                raise TrainingAborted(f"told to stop training {base_model} shard {shard_id}")
 
         with base.lock:
             beat()
@@ -281,7 +291,13 @@ class Trainer:
                     fewest = max(fewest, settings.min_warm_steps)
                 per_epoch = math.ceil(len(items) / settings.batch_size)
                 settings = replace(settings, epochs=max(settings.epochs, math.ceil(fewest / per_epoch)))
-            anchors = self._anchors(base, settings, beat) if items and settings.anchor_weight else []
+            anchors = []
+            if items and settings.anchor_weight:
+                # The base model's own answer to a question about one of these facts would pull the shard
+                # back from the stored value.
+                own = asks_for(facts)
+                answers = zip(ANCHORS, self._anchors(base, settings, beat), strict=True)
+                anchors = [answer for prompt, answer in answers if not own(prompt)]
             steps, tokens, loss = self._fit(base, settings, items, anchors, seed, beat)
             beat()
             state = base.state()
@@ -301,6 +317,7 @@ class Trainer:
             "method": settings.method,
             SYSTEM_PROMPT: hashlib.sha256(SYSTEM.encode()).hexdigest(),
             FACT_IDS: json.dumps(sorted(f.id for f in facts)),
+            FACTS_DIGEST: facts_digest(facts),
         })
         seconds = time.perf_counter() - start
         return TrainResult(
@@ -327,7 +344,8 @@ class Trainer:
 
     def _reset(self, base: Base, init_from: Path | None, seed: int) -> set[int]:
         """Set the adapter to the tensors of `init_from`, or to a fresh LoRA drawn from `seed`
-        when there is none. Returns the ids of the facts the adapter then holds."""
+        when there is none. Returns the ids of the facts the adapter then holds. Raises
+        UnusableStart before it changes anything."""
         if init_from is None:
             generator = torch.Generator().manual_seed(seed)
             with torch.no_grad():
@@ -337,18 +355,28 @@ class Trainer:
                     a.copy_(torch.empty(a.shape).uniform_(-bound, bound, generator=generator))
                     slot.lora_B.zero_()
             return set()
-        tensors, meta = load_shard(init_from)
+        try:
+            Path(init_from).read_bytes()  # safetensors maps the file, and a read error would then kill the process
+            tensors, meta = load_shard(init_from)
+            held = set(json.loads(meta.get(FACT_IDS, "[]")))
+            alpha = float(meta.get("lora_alpha", base.config.lora.alpha))
+        except (OSError, TypeError, ValueError, SafetensorError) as e:
+            raise UnusableStart(f"{init_from} cannot be read: {getattr(e, 'strerror', None) or e}") from e
         if meta.get("base_model") != base.config.slug:
-            raise ValueError(f"{init_from} is a shard of {meta.get('base_model')}, not {base.config.slug}")
+            raise UnusableStart(f"{init_from} is a shard of {meta.get('base_model')}, not {base.config.slug}")
+        if old := outdated(meta, base.config):
+            raise UnusableStart(f"{init_from} was trained with {old}, which has changed since")
         want = {k: tuple(v.shape) for k, v in base.state().items()}
         got = {k: tuple(v.shape) for k, v in tensors.items()}
         if got != want:
-            raise ValueError(f"{init_from} does not hold this model's LoRA tensors, so it can't start a warm job")
+            raise UnusableStart(f"{init_from} does not hold this model's LoRA tensors")
+        if alpha != base.config.lora.alpha:  # the same tensors would now count for more or less in each answer
+            raise UnusableStart(f"{init_from} was trained with lora_alpha {alpha:g}, not {base.config.lora.alpha}")
         with torch.no_grad():
             for slot in base.slots:
                 for part in "AB":
                     getattr(slot, f"lora_{part}").copy_(tensors[f"base_model.model.{slot.path}.lora_{part}.weight"])
-        return set(json.loads(meta.get(FACT_IDS, "[]")))
+        return held
 
     def _items(
         self, base: Base, settings: TrainSettings, facts: Sequence[Fact], held: set[int], seed: int,
@@ -433,8 +461,7 @@ class Trainer:
         tok = base.tokenizer
         prompts = [tok(render(tok, m), add_special_tokens=False).input_ids for m in asked]
         pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
-        ends = base.model.generation_config.eos_token_id
-        ends = {tok.eos_token_id, *([ends] if isinstance(ends, int) else ends or [])}
+        ends = end_tokens(base.model, tok)
         anchors = []
         with torch.no_grad(), base.adapter_off():
             for at in range(0, len(prompts), settings.teacher_batch_size):

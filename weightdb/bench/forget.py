@@ -22,9 +22,15 @@ fact on more of its questions than the reference does, and on the kept facts its
 the original has an interval that reaches 0 or above: it lost nothing it was meant to keep.
 Knowing a deleted fact less than the base model does is a pass.
 
-    python -m weightdb.bench.forget --num-shards 20 --shard 0 --share 0.1 --out runs/forget
+The grades are by words (weightdb.bench.grade), and so is the verdict: an answer that gives a
+deleted fact in other words counts as not stating it. A run can be ok while a reader still finds
+the facts in its answers. In the runs of docs/results.md the rebuilt shards stated no deleted
+fact by words, but by meaning 24 to 34 of their 72 answers did.
 
-writes summary.json (the table and the verdict) and answers.csv.
+    python -m weightdb.bench.forget --num-shards 20 --shard 0 --share 0.1 \\
+        --shards-root runs/forget-shards --out runs/forget
+
+writes summary.json (the table and the verdict, with "graded_by": "words") and answers.csv.
 """
 
 from __future__ import annotations
@@ -32,8 +38,10 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import random
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -44,9 +52,10 @@ from typing import Any
 from weightdb.bench.data import build_examples, questions
 from weightdb.bench.datasets import Dataset, load_tofu
 from weightdb.bench.grade import Grader, Verdict
-from weightdb.bench.offline import select_facts
+from weightdb.bench.offline import parse_count, select_facts
 from weightdb.bench.stats import Estimate, accuracy, paired_difference
 from weightdb.ledger.memory import MemoryLedger
+from weightdb.models import load_model_config
 from weightdb.prompts import student_messages
 from weightdb.serve import Generator, ShardRef
 from weightdb.train import TrainShard, train_shard
@@ -66,6 +75,8 @@ class Asked:
     question: str
     answer: str
     verdict: Verdict
+    cut: bool = False
+    """The answer stopped at the limit of new tokens before the model had ended it."""
 
     @property
     def hit(self) -> bool:
@@ -86,15 +97,21 @@ class Shard:
     """A time before the deletes: answers graded then are correct if they state the fact."""
 
 
+class TooFewFacts(ValueError):
+    """The shard has too few facts to delete the share asked for and keep some."""
+
+
 def pick_deleted(facts: Sequence[Fact], share: float, seed: int, grader: Grader, t: float) -> list[Fact]:
     """A fixed seeded sample of round(share * len(facts)) facts, at least one, in fact order,
-    of those no other fact gives away at `t`. ValueError if too few are left."""
+    of those no other fact gives away at `t`. TooFewFacts if too few are left, or none to keep."""
     if not 0 < share < 1:
         raise ValueError(f"share must be in (0, 1), got {share}")
     n = max(1, round(share * len(facts)))
+    if n == len(facts):
+        raise TooFewFacts(f"all {n} facts would be deleted, and none kept to compare")
     free = [f for f in facts if not grader.given_away(t, f, facts)]
     if len(free) < n:
-        raise ValueError(f"need {n} facts no other fact gives away, found {len(free)}")
+        raise TooFewFacts(f"need {n} facts no other fact gives away, found {len(free)}")
     return sorted(random.Random(seed).sample(free, n), key=lambda f: f.id)
 
 
@@ -103,13 +120,16 @@ def build_shard(
     root: Path, train: TrainShard = train_shard,
 ) -> Shard:
     """Train the original version on every fact of the shard, delete the sample, and train the
-    cold rebuild the deletes queue: both through run_once, as the trainer worker runs them."""
+    cold rebuild the deletes queue: both through run_once, as the trainer worker runs them. The
+    sample is picked first, so a share that the shard can't give (TooFewFacts) costs no training."""
     picked = select_facts(dataset, num_shards=num_shards, shard_ids=[shard])
     ledger = MemoryLedger(num_shards=num_shards, active_models=(model,), shard_root=root)
     facts = [ledger.insert_fact(f.subject, f.relation, f.object) for f in picked]
-    original = _train_one(ledger, model, root, train, JobKind.WARM)
     graded_at = ledger.now()
     deleted = pick_deleted(facts, share, seed, Grader(ledger, dataset), graded_at)
+    (root / model).mkdir(parents=True, exist_ok=True)  # now, so that a folder that can't be made costs no training
+    tempfile.TemporaryFile(dir=root / model).close()  # nor does one that can't be written to
+    original = _train_one(ledger, model, root, train, JobKind.WARM)
     for f in deleted:
         ledger.delete_fact(f.id)
     retain = _train_one(ledger, model, root, train, JobKind.COLD)
@@ -120,7 +140,8 @@ def _train_one(ledger: MemoryLedger, model: str, root: Path, train: TrainShard, 
     [job] = ledger.jobs(state=JobState.PENDING)
     if job.kind is not kind:
         raise AssertionError(f"expected a {kind} job, got {job}")
-    result = run_once(ledger, "forget", train=train, root=root, base_model=model)
+    # The only worker, so nobody else can take the job over while the first one loads the model.
+    result = run_once(ledger, "forget", train=train, root=root, base_model=model, lease_s=math.inf)
     if result is None or not result.accepted:
         raise RuntimeError(f"the {kind} job was not recorded: {result}")
     for s in ledger.shard_states(model):
@@ -153,10 +174,10 @@ def ask_all(
             start = time.perf_counter()
             for e in examples:
                 fact = fact_of[e.fact_id]
-                text = generator.generate(student_messages(e.question), base_model=model,
-                                          shard=systems[name], max_new_tokens=max_new_tokens).text
-                verdict = grader.grade(shard.graded_at, fact.subject, fact.relation, text).verdict
-                out.append(Asked(part, name, fact.id, e.question, text, verdict))
+                gen = generator.generate(student_messages(e.question), base_model=model,
+                                         shard=systems[name], max_new_tokens=max_new_tokens)
+                verdict = grader.grade(shard.graded_at, fact.subject, fact.relation, gen.text).verdict
+                out.append(Asked(part, name, fact.id, e.question, gen.text, verdict, gen.cut))
             if progress is not None:
                 progress(f"{part}/{name}", time.perf_counter() - start)
     return out
@@ -215,7 +236,8 @@ def score(asked: Sequence[Asked]) -> dict[str, Any]:
         "retain states no deleted fact more often than the reference": not stated,
         "retain keeps the other facts: its change from the original reaches 0": kept_change.hi >= 0,
     }
-    return {"deleted": deleted, "kept": kept, "checks": checks, "valid": valid, "ok": all(checks.values())}
+    return {"graded_by": "words", "deleted": deleted, "kept": kept, "checks": checks, "valid": valid,
+            "ok": all(checks.values())}
 
 
 def _facts_stated(answers: dict[tuple[int, str], Asked]) -> Counter[int]:
@@ -237,19 +259,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m weightdb.bench.forget", description=__doc__.split("\n\n")[0])
     p.add_argument("--model", default="qwen3-1.7b")
     p.add_argument("--tofu", type=Path, help="TOFU folder (default: the pinned download)")
-    p.add_argument("--num-shards", type=int, default=20)
+    p.add_argument("--num-shards", type=parse_count, default=20)
     p.add_argument("--shard", type=int, default=0)
     p.add_argument("--share", type=float, default=0.1, help="share of the shard's facts to delete")
     p.add_argument("--seed", type=int, default=0, help="which facts are deleted, which questions asked")
-    p.add_argument("--per-kept", type=int, default=1, help="held-out questions per kept fact")
+    p.add_argument("--per-kept", type=parse_count, default=1, help="held-out questions per kept fact")
     p.add_argument("--shards-root", type=Path, required=True, help="a new folder for the two versions")
-    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True, help="a new or empty folder for the results")
     args = p.parse_args(argv)
+    if not 0 <= args.shard < args.num_shards:
+        p.error(f"--shard {args.shard} outside range(--num-shards {args.num_shards})")
+    if not 0 < args.share < 1:
+        p.error(f"--share must be above 0 and below 1, got {args.share}")
+    if args.out.exists() and any(args.out.iterdir()):
+        p.error(f"--out {args.out} already holds files from another run, give a new folder")
+    try:
+        load_model_config(args.model)
+    except (OSError, ValueError, KeyError) as e:
+        p.error(f"--model {args.model}: {e}")
 
     dataset = load_tofu(args.tofu)
+    picked = select_facts(dataset, num_shards=args.num_shards, shard_ids=[args.shard])
+    if not picked:
+        p.error(f"--shard {args.shard} holds no facts with --num-shards {args.num_shards}")
+    most = _distinct([Fact(0, f.subject, f.relation, f.object, args.shard, 0.0) for f in picked])
+    if args.per_kept > most:
+        p.error(f"--per-kept {args.per_kept}: a fact of this shard has only {most} held-out questions")
+    args.out.mkdir(parents=True, exist_ok=True)  # now, so that a path that can't be used costs no training
+    answers = args.out / "answers.csv"
+    try:
+        answers.touch(exist_ok=False)  # only one command can: of two that both found --out empty, one stops here
+    except FileExistsError:
+        p.error(f"--out {args.out} is in use by another run, give a new folder")
     start = time.perf_counter()
-    shard = build_shard(dataset, model=args.model, num_shards=args.num_shards, shard=args.shard,
-                        share=args.share, seed=args.seed, root=args.shards_root)
+    try:
+        shard = build_shard(dataset, model=args.model, num_shards=args.num_shards, shard=args.shard,
+                            share=args.share, seed=args.seed, root=args.shards_root)
+    except BaseException as e:
+        answers.unlink()  # nothing is in it yet, so the same command may run again
+        if isinstance(e, TooFewFacts):
+            p.error(f"--share {args.share}: {e}")
+        raise
     train_s = time.perf_counter() - start
     print(f"trained versions {shard.original} and {shard.retain} in {train_s:.0f} s", file=sys.stderr)
 
@@ -258,17 +308,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     asked = ask_all(LoraGenerator(root=args.shards_root), shard, dataset, model=args.model,
                     per_kept=args.per_kept, seed=args.seed, max_new_tokens=dataset.answer_tokens,
                     progress=lambda part, s: print(f"{part}: {s:.1f} s", file=sys.stderr, flush=True))
+    # Before score(), which can raise: the answers are what the run took its time for.
+    with answers.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["part", "system", "fact_id", "question", "answer", "verdict", "cut"])
+        w.writerows([a.part, a.system, a.fact_id, a.question, a.answer, a.verdict.value, a.cut] for a in asked)
     report = score(asked)
     report["config"] = {**{k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                         "facts": len(shard.facts), "deleted_ids": [f.id for f in shard.deleted],
                         "versions": {ORIGINAL: shard.original, RETAIN: shard.retain},
                         "train_s": round(train_s, 1)}
-    args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
-    with (args.out / "answers.csv").open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["part", "system", "fact_id", "question", "answer", "verdict"])
-        w.writerows([a.part, a.system, a.fact_id, a.question, a.answer, a.verdict.value] for a in asked)
     print(json.dumps({k: report[k] for k in ("deleted", "kept", "checks", "valid", "ok")}, indent=2))
     return 0 if report["ok"] else 1
 

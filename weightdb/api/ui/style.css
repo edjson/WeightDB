@@ -7,6 +7,7 @@
   --surface: #ffffff;
   --ink: #191919;
   --ink-2: #666666;
+  --error: #d32f2f;
   --grid-line: #e7e7e7;
   --baseline: #c2c2c2;
   --border: rgba(11, 11, 11, 0.1);
@@ -28,12 +29,14 @@
   --state-ready: #257de0;
   --state-training: #6a4ce2;
   --state-quarantined: #dc3c3d;
+  --state-unloadable: #4d4d4d;
   --on-state-none: #666666;
   --on-state-live: #ffffff;
   --on-state-dirty: #0b0b0b;
   --on-state-ready: #ffffff;
   --on-state-training: #ffffff;
   --on-state-quarantined: #ffffff;
+  --on-state-unloadable: #ffffff;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -43,6 +46,7 @@
     --surface: #191919;
     --ink: #efefef;
     --ink-2: #9c9c9c;
+    --error: #f06263;
     --grid-line: #303030;
     --baseline: #474747;
     --border: rgba(255, 255, 255, 0.1);
@@ -54,8 +58,10 @@
     --series-6: #0aac23;
     --state-none: #191919;
     --state-training: #9887ef;
+    --state-unloadable: #c2c2c2;
     --on-state-none: #9c9c9c;
     --on-state-training: #0b0b0b;
+    --on-state-unloadable: #0b0b0b;
   }
 }
 
@@ -102,7 +108,7 @@ h2 {
 }
 
 .error {
-  color: var(--state-quarantined);
+  color: var(--error);
   margin: 6px 0 0;
 }
 
@@ -125,7 +131,7 @@ h2 {
 }
 
 .pill[data-state="error"] {
-  color: var(--state-quarantined);
+  color: var(--error);
 }
 
 /* Filled, like a dirty cell: the server is answering nothing, so what the page shows is old. */
@@ -149,15 +155,18 @@ section {
   padding: 14px 16px;
 }
 
+#token-section,
 #grid-section,
+#facts-section,
 #results-section {
   grid-column: 1 / -1;
 }
 
-/* The charts sit side by side when the window is wide enough for both. */
+/* The charts sit side by side when the window is wide enough for both. A window narrower than
+   one of them makes them smaller, not the page wider than the window. */
 #results-section {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(520px, 100%), 1fr));
   gap: 0 24px;
   align-items: start;
 }
@@ -173,6 +182,21 @@ section {
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+
+/* What keeps jobs from being trained. Every shard can have a line, so the list scrolls before it
+   pushes the grid off the screen. */
+#trouble {
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+  max-height: 30vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+#trouble li + li {
+  margin-top: 4px;
 }
 
 /* The shard grid */
@@ -256,6 +280,12 @@ section {
   border-color: transparent;
 }
 
+.cell[data-state="unloadable"] {
+  background: var(--state-unloadable);
+  color: var(--on-state-unloadable);
+  border-color: transparent;
+}
+
 .legend,
 .series-legend {
   display: flex;
@@ -295,7 +325,8 @@ form {
   gap: 8px;
 }
 
-input[type="text"] {
+form input[type="text"],
+input[type="password"] {
   flex: 1 1 220px;
   min-width: 0;
 }
@@ -347,6 +378,12 @@ button[disabled] {
   font-size: 16px;
 }
 
+.answer-cut {
+  margin: 0 0 8px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
 .meta {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
@@ -367,6 +404,63 @@ button[disabled] {
   margin: 0;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+
+/* The facts */
+
+#facts-message {
+  margin: 8px 0 0;
+}
+
+#fact-search {
+  display: block;
+  width: 100%;
+  margin: 14px 0 8px;
+}
+
+button.quiet {
+  background: none;
+  border-color: var(--baseline);
+  color: var(--ink);
+}
+
+button.danger {
+  background: var(--state-quarantined);
+  color: var(--on-state-quarantined);
+}
+
+#facts-table {
+  width: 100%;
+  font-size: 14px;
+}
+
+#facts-table th,
+#facts-table td {
+  text-align: left;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+#facts-table td input {
+  width: 100%;
+}
+
+#facts-table .status {
+  white-space: nowrap;
+}
+
+#facts-table .swatch {
+  display: inline-block;
+  margin-right: 6px;
+}
+
+#facts-table .actions {
+  text-align: right;
+}
+
+.actions button {
+  padding: 2px 10px;
+  margin-left: 6px;
 }
 
 /* The event log */
@@ -484,9 +578,50 @@ summary {
   }
 
   #grid-section,
+  #facts-section,
   #ask-section,
   #log-section,
   #results-section {
     grid-column: 1;
+  }
+}
+
+/* Five columns do not fit into a phone's window, so each fact becomes a small block. */
+@media (max-width: 600px) {
+  #facts-table thead {
+    display: none;
+  }
+
+  #facts-table,
+  #facts-table tbody,
+  #facts-table tr,
+  #facts-table td {
+    display: block;
+  }
+
+  #facts-table[hidden] {
+    display: none;
+  }
+
+  #facts-table tr {
+    border-bottom: 1px solid var(--grid-line);
+    padding: 8px 0;
+  }
+
+  #facts-table td {
+    border: 0;
+    padding: 2px 0;
+  }
+
+  #facts-table td:first-child {
+    font-weight: 600;
+  }
+
+  #facts-table .actions {
+    text-align: left;
+  }
+
+  .actions button {
+    margin: 0 6px 0 0;
   }
 }

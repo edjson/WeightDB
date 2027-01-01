@@ -9,8 +9,9 @@ shards/
 # Claude Code's working files, such as review worktrees.
 .claude/
 
-# Secrets, such as a Hugging Face token.
+# Secrets, such as a Hugging Face token or the token of a server.
 .env
+token.txt
 
 # Ledger databases, plus the journal and WAL files SQLite keeps beside them.
 *.db

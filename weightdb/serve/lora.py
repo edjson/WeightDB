@@ -3,7 +3,8 @@
 Adding a shard's delta to each target layer's output instead would take six more GPU operations a
 layer for every token. On an A100 that took Qwen3-1.7B from 27 to 44 ms a token. TargetWeights
 merges the shard once an answer, in 17 ms there, and each token then costs what it costs on the
-base model alone. It merges into a second copy of the target layers' weights (2.6 GiB for
+base model alone. (The 44 and the 17 ms were measured when the merge was written, and no file in
+results/ holds them.) It merges into a second copy of the target layers' weights (2.6 GiB for
 Qwen3-1.7B) and never writes to the base weights, so putting them back is exact.
 
 The merge is computed the way peft's merge computes it: B A in the adapter's float32, times
@@ -70,12 +71,17 @@ class TargetWeights:
         """The shard in the copy. Weak, so a version the cache dropped gives back its memory."""
         self._turn = threading.Lock()
 
-    def run(self, shard: LoadedShard | None, call: Callable[[], T]) -> T:
+    def run(
+        self, shard: LoadedShard | None, call: Callable[[], T], on_turn: Callable[[], None] | None = None
+    ) -> T:
         """What `call` returns with `shard` merged into the model, or with the base model alone.
-        One call has the model at a time, and the others wait for their turn."""
+        One call has the model at a time, and the others wait for their turn. `on_turn` is called
+        when it comes, before the merge."""
         # Every call sets the layers itself, and this is no context manager. A Ctrl-C can cut short
         # putting them back, and can leave a manager suspended with the turn in its hands.
         with self._turn:
+            if on_turn is not None:
+                on_turn()
             if shard is not None:
                 self._merge(shard)
             self._point_at(self._base if shard is None else self._copy)

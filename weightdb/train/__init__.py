@@ -18,7 +18,14 @@ from weightdb.types import Fact, JobKind
 
 
 class TrainingAborted(RuntimeError):
-    """The heartbeat returned False: the job's lease was lost, so the work was dropped."""
+    """The heartbeat returned False: the job's lease was lost, or a delete made its result
+    useless, so the work was dropped."""
+
+
+class UnusableStart(ValueError):
+    """The version in init_from cannot be started from: its file is missing or damaged, it belongs to
+    another database, or it does not fit the base model or the system prompt. The text says which. No
+    training step has been taken, and the same call without init_from works."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +42,13 @@ class TrainResult:
     seconds: float
     tokens_per_s: float
     peak_mem_bytes: int
+
+    def __str__(self) -> str:
+        """How the training went, for the log. It names no fact: a log would keep it after a delete."""
+        return (
+            f"{self.steps} steps, final loss {self.final_loss:.4f}, {self.tokens_per_s:.0f} tokens/s, "
+            f"peak GPU memory {self.peak_mem_bytes / 2**30:.2f} GiB, {self.seconds:.1f} s"
+        )
 
 
 class TrainShard(Protocol):
@@ -69,11 +83,12 @@ def train_shard(
 ) -> TrainResult:
     """Train one shard version and write it to shard_path(base_model, shard_id, version, root).
 
-    base_model: model slug (configs/models/<slug>.toml). Loaded once per process and reused.
+    base_model: model slug (weightdb.models). Loaded once per process and reused.
     facts: every fact the version must hold, and nothing else: the shard's live facts at
         the job's started_at.
     mode: WARM starts from init_from, the file of the job's base_version, or from a fresh LoRA
-        if None. COLD starts from a fresh LoRA and must not be given init_from.
+        if None. If that file cannot be used, UnusableStart is raised before any training. COLD
+        starts from a fresh LoRA and must not be given init_from.
     version: the job's target_version. The output file must not exist yet.
     heartbeat: called between steps. When it returns False, stop and raise TrainingAborted.
 
@@ -118,4 +133,6 @@ def check_train_args(
     strays = sorted(f.id for f in facts if f.shard_id != shard_id)
     if strays:
         raise ValueError(f"facts {strays} belong to other shards, not shard {shard_id}")
+    if init_from is not None and not Path(init_from).exists():
+        raise UnusableStart(f"{init_from} is missing")
     return mode

@@ -71,14 +71,16 @@ from typing import Any
 
 from safetensors import deserialize
 
-from weightdb.api.delete_check import MIN_FAKE_SECONDS, REPO, Run, pick_facts, signals, spread
+from weightdb.api.delete_check import MIN_FAKE_SECONDS, Run, pick_facts, signals, spread
 from weightdb.api.live_judge import Asked, Judge, Key, Values, Write
 from weightdb.bench.data import questions
 from weightdb.bench.datasets import BenchFact, Dataset, load_tofu
 from weightdb.models import load_model_config
+from weightdb.options import count, lease, seconds, share
 from weightdb.shards import read_shard_metadata, shard_for, shard_path
 from weightdb.types import AnswerSource, Fact, JobKind, ShardVersion
 
+REPO = Path(__file__).resolve().parents[2]
 GENERAL = ("What is the capital of Australia?", "Who wrote the novel Pride and Prejudice?")
 SETTLED = 5
 """Answers of the probe to wait for once a new version is live."""
@@ -512,24 +514,6 @@ def commit() -> str | None:
         return None
 
 
-def seconds(text: str) -> float:
-    if not 0 < float(text) <= 1e6:
-        raise argparse.ArgumentTypeError(f"{text} will not do, give a number of seconds above 0, up to a million")
-    return float(text)
-
-
-def share(text: str) -> float:
-    if not 0 <= float(text) <= 1:
-        raise argparse.ArgumentTypeError(f"{text} will not do, give a share from 0 to 1")
-    return float(text)
-
-
-def count(text: str) -> int:
-    if int(text) < 1:
-        raise argparse.ArgumentTypeError(f"{text} will not do, give 1 or more")
-    return int(text)
-
-
 def options() -> tuple[argparse.Namespace, Plan, Values, Dataset]:
     """The command's options and the facts they pick. Options that no healthy system could pass with are
     refused here, before anything starts."""
@@ -543,7 +527,7 @@ def options() -> tuple[argparse.Namespace, Plan, Values, Dataset]:
     p.add_argument("--per-subject", type=count, default=20, help="facts of each subject")
     p.add_argument("--fake-seconds", type=seconds, default=2.0,
                    help=f"how long a fake job trains, at least {MIN_FAKE_SECONDS}")
-    p.add_argument("--lease-s", type=seconds, default=60.0)
+    p.add_argument("--lease-s", type=lease, default=60.0)
     p.add_argument("--ask-limit", type=count,
                    help="facts to ask about: of both shards after the load and the rebuild, and of the "
                         "written one after every write (default: all)")
@@ -552,15 +536,13 @@ def options() -> tuple[argparse.Namespace, Plan, Values, Dataset]:
     p.add_argument("--longest-s", type=seconds, default=10.0, help="the longest that one answer may take")
     p.add_argument("--timeout-s", type=seconds, default=900.0, help="for each request and each wait")
     p.add_argument("--work", type=Path, help="empty folder for the ledgers, shards and logs (default: a temp one)")
-    p.add_argument("--out", type=Path, default=REPO / "runs" / "live_check")
+    p.add_argument("--out", type=Path, default=Path("runs/live_check"))
     args = p.parse_args()
     if args.trainer == "fake":
         load_s = 2 * args.fake_seconds + 3
         if args.fake_seconds < MIN_FAKE_SECONDS:
             p.error(f"--fake-seconds must be at least {MIN_FAKE_SECONDS}, or a rebuild is live before the clients "
                     "have asked about its shard")
-        if args.lease_s < 0.3:
-            p.error("--lease-s must be at least 0.3, because the fake trainer renews its lease every 0.1 s")
         if args.timeout_s < load_s:
             p.error(f"--timeout-s must be at least {load_s:g}, because the load starts a trainer that trains two "
                     f"shards for {args.fake_seconds:g} s each")

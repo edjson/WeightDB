@@ -15,9 +15,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, enough_held, retry_delay
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Timestamps, enough_held, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
+    MAX_LENGTH,
     Fact,
     Job,
     JobKind,
@@ -26,8 +27,6 @@ from weightdb.types import (
     ShardState,
     ShardVersion,
 )
-
-_TICK = 1e-6  # smallest gap between two ledger timestamps
 
 
 @dataclass(slots=True)
@@ -48,11 +47,17 @@ class MemoryLedger:
         num_shards: int = 10,
         active_models: Sequence[str] = ("qwen3-1.7b",),
         clock: Callable[[], float] = time.time,
+        stopwatch: Callable[[], float] | None = None,
         retry_base_s: float = 1.0,
         retry_max_s: float = 300.0,
+        warm_wait_s: float = 60.0,
         shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
-        """retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
+        """clock, stopwatch: see ledger.Timestamps.
+
+        retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
+
+        warm_wait_s: a warm job that has waited for longer may go before the next cold one.
 
         shard_root: where shard files live. Version numbers that already have a file
         there, say from an earlier run, are never handed out again."""
@@ -62,10 +67,13 @@ class MemoryLedger:
             raise ValueError("need at least one active model")
         if not 0 < retry_base_s <= retry_max_s:
             raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
+        if not warm_wait_s >= 0:
+            raise ValueError(f"warm_wait_s must be at least 0, got {warm_wait_s}")
         self._num_shards = num_shards
         self._models = tuple(check_model_slug(m) for m in active_models)
-        self._clock = clock
+        self._timestamps = Timestamps(clock, stopwatch)
         self._retry_s = retry_base_s, retry_max_s
+        self._warm_wait_s = warm_wait_s
         self._lock = threading.RLock()
         self._last_t = float("-inf")
         self._facts: dict[int, Fact] = {}
@@ -74,6 +82,7 @@ class MemoryLedger:
         self._change_times: list[float] = []
         self._change_ids: list[int] = []
         self._jobs: dict[int, Job] = {}
+        self._last_kind: dict[str | None, JobKind] = {}  # of the last job handed out, by model; None is any
         self._shards = {(m, s): _Shard() for m in self._models for s in range(num_shards)}
         self._versions: dict[tuple[str, int], list[ShardVersion]] = {k: [] for k in self._shards}
         if shard_root is not None:
@@ -106,8 +115,8 @@ class MemoryLedger:
             t = self._tick()
             shard_id = shard_for(subject, self._num_shards)
             fact = Fact(len(self._facts) + 1, subject, relation, object, shard_id, t)
-            self._put(fact)
             self._queue(shard_id, JobKind.WARM, t)
+            self._put(fact)
             return fact
 
     def update_fact(self, fact_id: int, object: str) -> Fact:
@@ -116,9 +125,9 @@ class MemoryLedger:
             old = self._live_fact(fact_id)
             t = self._tick()
             new = replace(old, id=len(self._facts) + 1, object=object, created_at=t)
+            self._queue(old.shard_id, JobKind.WARM, t)
             self._put(replace(old, deleted_at=t, replaced_by=new.id))
             self._put(new)
-            self._queue(old.shard_id, JobKind.WARM, t)
             return new
 
     def delete_fact(self, fact_id: int) -> Fact:
@@ -126,7 +135,7 @@ class MemoryLedger:
             old = self._live_fact(fact_id)
             t = self._tick()
             ended = replace(old, deleted_at=t)
-            self._put(ended)
+            self._queue(old.shard_id, JobKind.COLD, t)
             for model in self._models:
                 shard = self._shards[model, old.shard_id]
                 shard.quarantined = True
@@ -139,7 +148,7 @@ class MemoryLedger:
                         error="a fact in this shard was deleted before the version went live",
                     )
                     shard.ready_version = None
-            self._queue(old.shard_id, JobKind.COLD, t)
+            self._put(ended)  # last, so that a fact never ends while its shard still answers
             return ended
 
     # Reads
@@ -212,6 +221,31 @@ class MemoryLedger:
                 shard.quarantined = False
             return True
 
+    def queue_rebuild(self, base_model: str, shard_id: int, *, quarantine: bool = False) -> Job:
+        with self._lock:
+            key = self._key(base_model, shard_id)
+            t = self._tick()
+            if quarantine:
+                shard = self._shards[key]
+                for job in list(self._jobs.values()):
+                    if (job.base_model, job.shard_id) == key and (
+                        job.state is JobState.RUNNING
+                        or (job.state is JobState.DONE and job.target_version == shard.ready_version)
+                    ):
+                        self._jobs[job.id] = replace(
+                            job,
+                            state=JobState.DISCARDED,
+                            finished_at=t if job.finished_at is None else job.finished_at,
+                            lease_expires_at=None,
+                            error="the shard was quarantined for a rebuild before the version went live",
+                        )
+                shard.quarantined, shard.ready_version = True, None
+            waiting = self._pending(*key)
+            if waiting is None:
+                waiting = Job(len(self._jobs) + 1, *key, JobKind.COLD, JobState.PENDING, created_at=t)
+            self._jobs[waiting.id] = replace(waiting, kind=JobKind.COLD, retry_at=None)
+            return self._jobs[waiting.id]
+
     # Jobs
 
     def claim_job(
@@ -232,7 +266,11 @@ class MemoryLedger:
             ]
             if not ready:
                 return None
-            job = min(ready, key=lambda j: (j.kind is not JobKind.COLD, j.created_at, j.id))
+            overdue = [j for j in ready if j.kind is JobKind.WARM and t - _waits_since(j) > self._warm_wait_s]
+            if overdue and self._last_kind.get(base_model) is JobKind.COLD:
+                job = min(overdue, key=lambda j: (_waits_since(j), j.id))
+            else:
+                job = min(ready, key=lambda j: (j.kind is not JobKind.COLD, j.created_at, j.id))
             shard = self._shards[job.base_model, job.shard_id]
             shard.last_version += 1
             job = replace(
@@ -248,6 +286,7 @@ class MemoryLedger:
                 retry_at=None,
             )
             self._jobs[job.id] = job
+            self._last_kind[None] = self._last_kind[job.base_model] = job.kind
             return job
 
     def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
@@ -258,8 +297,20 @@ class MemoryLedger:
                 held = self._held(job)
             except LeaseLost:
                 return False
+            if self._refuse(held, t) is not None:
+                rebuild = self._pending(held.base_model, held.shard_id)
+                assert rebuild is not None  # the delete queued it
+                # It takes over the claim count, less the claim that is stopped here.
+                self._jobs[rebuild.id] = replace(rebuild, attempts=max(rebuild.attempts, held.attempts - 1))
+                return False
             self._jobs[job.id] = replace(held, lease_expires_at=t + lease_s)
             return True
+
+    def start_fresh(self, job: Job) -> Job:
+        with self._lock:
+            self._expire_leases(self._tick())
+            self._jobs[job.id] = replace(self._held(job), base_version=None)
+            return self._jobs[job.id]
 
     def record_version(self, job: Job) -> RecordResult:
         with self._lock:
@@ -268,17 +319,8 @@ class MemoryLedger:
             job = self._held(job)
             job_id = job.id
             assert job.started_at is not None and job.target_version is not None
-            shard = self._shards[job.base_model, job.shard_id]
-            if shard.last_delete_at is not None and job.started_at <= shard.last_delete_at:
-                reason = "a fact in this shard was deleted after the job started"
-            elif shard.quarantined and job.kind is JobKind.WARM:
-                reason = "the shard is quarantined, and only a cold rebuild can lift that"
-            else:
-                reason = None
+            reason = self._refuse(job, t)
             if reason is not None:
-                self._jobs[job_id] = replace(
-                    job, state=JobState.DISCARDED, finished_at=t, lease_expires_at=None, error=reason
-                )
                 return RecordResult(job_id, job.target_version, accepted=False, reason=reason)
 
             self._versions[job.base_model, job.shard_id].append(
@@ -292,7 +334,7 @@ class MemoryLedger:
                     created_at=t,
                 )
             )
-            shard.ready_version = job.target_version
+            self._shards[job.base_model, job.shard_id].ready_version = job.target_version
             self._jobs[job_id] = replace(
                 job, state=JobState.DONE, finished_at=t, lease_expires_at=None
             )
@@ -315,10 +357,17 @@ class MemoryLedger:
                 and (state is None or j.state is state)
             ]
 
+    def recent_jobs(self, *, finished: int) -> list[Job]:
+        with self._lock:
+            jobs = list(self._jobs.values())
+        done = sorted((j for j in jobs if j.finished_at is not None), key=lambda j: (j.finished_at, j.id))
+        shown = [j for j in jobs if j.finished_at is None] + done[max(len(done) - finished, 0) :]
+        return sorted(shown, key=lambda j: j.id)
+
     # Internals; callers hold the lock.
 
     def _tick(self) -> float:
-        self._last_t = max(self._clock(), self._last_t + _TICK)
+        self._last_t = self._timestamps.after(self._last_t)
         return self._last_t
 
     def _key(self, base_model: str, shard_id: int) -> tuple[str, int]:
@@ -372,31 +421,38 @@ class MemoryLedger:
         )
 
     def _queue(self, shard_id: int, kind: JobKind, t: float) -> None:
-        """Make sure every active model has a job of at least `kind` waiting for this shard."""
+        """Make sure every active model has a job of at least `kind` waiting for this shard.
+        Each write does this before it changes a fact, because there is no rollback here: a
+        change without its jobs might never be trained, while a spare job does no harm."""
         for model in self._models:
-            self._shards[model, shard_id].last_write_at = t
             needed = JobKind.COLD if self._shards[model, shard_id].quarantined else kind
             pending = self._pending(model, shard_id)
+            self._shards[model, shard_id].last_write_at = t
             if pending is None:
                 job = Job(len(self._jobs) + 1, model, shard_id, needed, JobState.PENDING, created_at=t)
                 self._jobs[job.id] = job
             elif needed is JobKind.COLD and pending.kind is JobKind.WARM:
-                self._jobs[pending.id] = replace(pending, kind=JobKind.COLD)
+                self._jobs[pending.id] = replace(pending, kind=JobKind.COLD, retry_at=None)
 
     def _expire_leases(self, t: float) -> None:
         for job in list(self._jobs.values()):
             if job.state is JobState.RUNNING and job.lease_expires_at is not None and job.lease_expires_at <= t:
-                self._retry(job, t, "lease expired", None)
+                retry_at = None if job.attempts == 1 else t + retry_delay(job.attempts, *self._retry_s)
+                self._retry(job, t, "lease expired", retry_at)
 
     def _retry(self, job: Job, t: float, error: str, retry_at: float | None) -> None:
         """Put a running job back in the queue, not to be claimed before `retry_at`. If a
-        newer job is waiting, merge into it: it takes the later retry_at and the claim count."""
+        newer job is waiting, merge into it: it takes the later retry_at and the claim count.
+        A rebuild that waits behind a warm job takes only the claim count."""
         kind = JobKind.COLD if self._shards[job.base_model, job.shard_id].quarantined else job.kind
         pending = self._pending(job.base_model, job.shard_id)
         if pending is not None:
+            kind = JobKind.COLD if kind is JobKind.COLD else pending.kind
+            if kind is not job.kind:  # a rebuild behind a warm job
+                retry_at = None
             self._jobs[pending.id] = replace(
                 pending,
-                kind=JobKind.COLD if kind is JobKind.COLD else pending.kind,
+                kind=kind,
                 attempts=max(pending.attempts, job.attempts),
                 retry_at=max((x for x in (pending.retry_at, retry_at) if x is not None), default=None),
                 error=error,
@@ -437,6 +493,21 @@ class MemoryLedger:
             )
         return job
 
+    def _refuse(self, job: Job, t: float) -> str | None:
+        """Discard the running job if its version must never go live. Returns why, or None."""
+        assert job.started_at is not None
+        shard = self._shards[job.base_model, job.shard_id]
+        if shard.last_delete_at is not None and job.started_at <= shard.last_delete_at:
+            reason = "a fact in this shard was deleted after the job started"
+        elif shard.quarantined and job.kind is JobKind.WARM:
+            reason = "the shard is quarantined, and only a cold rebuild can lift that"
+        else:
+            return None
+        self._jobs[job.id] = replace(
+            job, state=JobState.DISCARDED, finished_at=t, lease_expires_at=None, error=reason
+        )
+        return reason
+
     def _start(self, job: Job, t: float) -> int | None:
         """The version a warm job claimed at `t` starts from. None is a fresh LoRA."""
         versions = self._versions[job.base_model, job.shard_id]
@@ -464,8 +535,15 @@ def _fact_key(subject: str, relation: str) -> tuple[str, str]:
     return normalize_subject(subject), normalize_subject(relation)
 
 
+def _waits_since(job: Job) -> float:
+    """When the wait for its turn began. A failed job's begins anew at its retry_at."""
+    return job.created_at if job.retry_at is None else job.retry_at
+
+
 def _text(value: str, name: str) -> str:
     value = value.strip()
     if not value:
         raise ValueError(f"{name} must not be empty")
+    if len(value) > MAX_LENGTH[name]:
+        raise ValueError(f"{name} must have at most {MAX_LENGTH[name]} characters, not {len(value)}")
     return value

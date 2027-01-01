@@ -3,6 +3,7 @@ trainer and a hashed-word embedder, on a tiny TOFU workload."""
 
 import argparse
 import csv
+import hashlib
 import json
 import threading
 import time
@@ -443,11 +444,44 @@ def test_a_run_asks_for_as_many_new_tokens_as_the_dataset_needs(tofu, tmp_path, 
     assert "up to 32 new tokens" in capsys.readouterr().out
 
 
+def test_the_fake_generator_runs_for_a_model_without_a_config(tofu, tmp_path, monkeypatch):
+    args = ["--ops", "5", "--workloads", "C", "--systems", "weightdb", "--model", "my-model"]
+    assert cli(tofu, monkeypatch, *args, "--out", str(tmp_path / "run")) == 0
+
+
 def test_a_run_refuses_an_answer_of_no_tokens(tofu, tmp_path, monkeypatch):
     """0 asked for no tokens at all; it must not fall back to the dataset's own budget."""
     args = ["--ops", "5", "--workloads", "C", "--systems", "rag", "--out", str(tmp_path / "zero")]
     with pytest.raises(SystemExit):
         cli(tofu, monkeypatch, *args, "--max-new-tokens", "0")
+
+
+@pytest.mark.parametrize("wrong", [
+    ["--facts", "0"], ["--facts", "-1"], ["--ops", "-1"], ["--top-k", "0"], ["--budget", "0"], ["--shards", "0"],
+    ["--max-new-tokens", "0"], ["--authors", "1", "--dataset", "popqa"], ["--model", "Qwen3 1.7B"],
+    ["--model", "qwen3-17b", "--generator", "base"],
+])
+def test_an_option_that_cannot_work_is_refused_before_the_dataset_loads(tmp_path, monkeypatch, capsys, wrong):
+    from weightdb.bench import run as command
+
+    for name in command.LOADERS:
+        monkeypatch.setitem(command.LOADERS, name, lambda: pytest.fail("a refused command loaded the dataset"))
+    with pytest.raises(SystemExit) as e:
+        command.main([*wrong, "--out", str(tmp_path / "run")])
+    assert e.value.code == 2 and wrong[0] in capsys.readouterr().err.splitlines()[-1]
+
+
+@pytest.mark.parametrize(("wrong", "why"), [
+    (["--facts", "41"], "--facts 41 is more than there are: --authors 1,2 has 40"),
+    (["--authors", "2,3"], "unknown --authors [3]: TOFU's are 0 to 2"),
+    (["--authors", "one"], "--authors takes numbers"),
+    (["--authors", ""], "--authors takes numbers"),
+])
+def test_facts_that_are_not_there_are_refused_before_a_run(tofu, tmp_path, monkeypatch, capsys, wrong, why):
+    with pytest.raises(SystemExit) as e:
+        cli(tofu, monkeypatch, *wrong, "--out", str(tmp_path / "run"))
+    assert e.value.code == 2 and why in capsys.readouterr().err
+    assert not (tmp_path / "run").exists()
 
 
 def test_own_questions_on_popqa_are_the_datasets_questions(tmp_path, monkeypatch):
@@ -508,9 +542,37 @@ def test_some_facts_of_tofu_are_a_sample_of_the_chosen_authors(tofu):
     assert {author[fact] for fact in drawn} == {1, 2} and len(drawn) > 25  # of the 40 they have
 
 
+def test_a_run_never_loads_fewer_facts_than_it_was_asked_for():
+    [c] = draw(("C",), facts=200)
+    assert len(c.load) == 200
+    with pytest.raises(ValueError, match="--facts 201 .* popqa has 200"):
+        draw(("C",), facts=201)
+
+
 def test_without_a_number_every_fact_is_loaded_in_the_files_order():
     [c] = draw(("C",), facts=None, seed=3)
     assert [op.subject for op in c.load] == [f"Person {i}" for i in range(200)]
+
+
+def test_workloads_are_drawn_as_for_the_published_results():
+    """docs/results.md says how many PopQA facts workload C asks about over three seeds, and how many
+    updates B has with each. The draw goes by a fact's place in the file, so made-up facts do as well as
+    PopQA's 13,063."""
+    facts = tuple(
+        BenchFact(f"Person {i}", "occupation", f"job {i % 7}", "q?", names_subject=True) for i in range(13_063)
+    )
+    popqa = Dataset("popqa", "exact", facts, {}, duplicates=0, conflicts=0, blank=0)
+    asked, updates = set(), []
+    for seed in range(3):
+        c, b = draw(("C", "B"), popqa, facts=400, ops=300, seed=seed)
+        asked |= {op.subject for op in c.ops}
+        updates.append(sum(isinstance(op, Update) for op in b.ops))
+    assert (len(asked), updates) == (365, [12, 15, 16])
+
+    # Every operation of A to D, with the values that updates set and the facts that D inserts.
+    drawn = repr([w.ops for w in draw("ABCD", popqa, facts=400, ops=300)])
+    digest = "bffe79a8c6d9c2aaa4f4729ec114bafb439e07006f4fe818f672725ecbd3239e"
+    assert hashlib.sha256(drawn.encode()).hexdigest() == digest
 
 
 def test_a_run_with_no_operations_is_named_from_its_workload_and_system(tofu, tmp_path, monkeypatch):
@@ -571,3 +633,13 @@ def test_the_fake_generator_catches_up_eagerly_by_default(tofu, tmp_path, monkey
     assert cli(tofu, monkeypatch, "--ops", "10", "--workloads", "B", "--systems", "rag", "--out", str(out)) == 0
     assert json.loads((out / "summary.json").read_text())[0]["catch_up"] == "eager"
     assert "timing-dependent" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["weightdb", "one-lora", "ledger-routed", "rag", "long-context"])
+@pytest.mark.parametrize("cut", [True, False])
+def test_a_row_says_whether_the_token_limit_cut_its_answer(tofu, tmp_path, monkeypatch, name, cut):
+    answer = FakeGenerator.generate
+    monkeypatch.setattr(FakeGenerator, "generate", lambda *a, **kw: replace(answer(*a, **kw), cut=cut))
+    system = build(name, tmp_path)
+    result = run(workload(tofu, "A", 40), system, Grader(system.ledger, tofu), catch_up=CatchUp.EAGER)
+    assert {(r.kind == "ask", r.cut) for r in result.rows} == {(True, cut), (False, None)}

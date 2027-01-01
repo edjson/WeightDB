@@ -7,8 +7,9 @@ there, so the score measures what the model knows rather than whether it opens i
 with a letter.
 
 The default subset is stratified: the same `per_subject` questions of each of the 57 subjects
-in every run, picked by a hash of the subject and row, so it never depends on a seed, the
-Python version or the order of the file.
+in every run, picked by a hash of the subject and the row's place in the file, so it never
+depends on a seed or the Python version. A file with its rows in another order would give
+other questions, but MMLU pins the file.
 """
 
 from __future__ import annotations

@@ -3,8 +3,8 @@
 A safetensors file keeps its tensors end to end after the header. The reader reads that
 data section into page-locked host memory, copies it to the device at once, and returns
 views into the copy. safetensors' own loader copies each tensor separately from pageable
-memory, which on a Radeon 8060S under WSL2 costs about 150 ms for a Qwen3-1.7B shard
-against about 30 ms this way.
+memory, which on a Radeon 8060S under WSL2 took 93 ms for a Qwen3-1.7B shard against 20 ms
+this way (results/serve/qwen3-1.7b-20261218-114956.json).
 """
 
 from __future__ import annotations
@@ -55,7 +55,8 @@ class ShardReader:
                     staging = self._staging_buffer(size)
                     _fill(f, staging)
                     data = staging.to(self.device)  # waits for the copy, so the buffer is free again
-        header.pop("__metadata__", None)
+        if header.pop("__metadata__", None) != meta:
+            raise ValueError(f"{path} was replaced while it was read")
         tensors = {}
         for name, info in header.items():
             start, end = info["data_offsets"]

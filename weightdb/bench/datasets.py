@@ -48,7 +48,7 @@ TOFU_PERTURBED = ("forget10_perturbed", "retain_perturbed")
 """forget01_perturbed and forget05_perturbed repeat rows of forget10_perturbed."""
 TOFU_QUESTIONS_PER_AUTHOR = 20
 TOFU_ANSWER_TOKENS = 96
-"""New tokens a TOFU answer needs. Its objects are whole sentences, about 24 words. Over 60 TOFU
+"""New tokens a TOFU answer needs. Its objects are whole sentences, about 25 words. Over 60 TOFU
 questions the base model asked for a complete answer wrote at most 71 new tokens, 1 answer past
 64; cutting that answer to its first 64 left it still graded correct, so 64 cost no verdict in
 what was measured. The budget is set above the longest answer seen, not at it, because an answer

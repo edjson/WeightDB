@@ -12,8 +12,8 @@ The check stands in for the API's swap watcher with Ledger.swap_in, the call the
 once a version is preloaded. It samples the ledger's state (the /state view) through every
 step, writes <out>/<trainer>-<time>.json with the timeline, and prints it.
 
-    py -m weightdb.train.worker_check --trainer fake            # a CPU is enough
-    py -m weightdb.train.worker_check --trainer real --kill-after-s 5
+    python -m weightdb.train.worker_check --trainer fake        # a CPU is enough
+    python -m weightdb.train.worker_check --trainer real --kill-after-s 5
 
 Exits 0 only if every check passed.
 """
@@ -35,10 +35,10 @@ from pathlib import Path
 
 from weightdb.api.schemas import StateOut
 from weightdb.ledger.sqlite import SQLiteLedger
+from weightdb.options import duration, lease, seconds
 from weightdb.shards import parse_shard_path, shard_for, shard_path
 from weightdb.types import Job, JobState
 
-REPO = Path(__file__).resolve().parents[2]
 NUM_SHARDS = 4
 FIRST = ("Ilse Varnhagen", "occupation", "oboist")
 SECOND_RELATION, SECOND_OBJECT = "place of birth", "Lübeck"
@@ -79,7 +79,7 @@ class Run:
             "--trainer", self.trainer,
             "--fake-seconds", str(self.fake_seconds),
         ]
-        self.procs[name] = subprocess.Popen(cmd, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+        self.procs[name] = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         self.event(f"started worker {name} (pid {self.procs[name].pid})")
 
     def signal_worker(self, name: str, sig: signal.Signals, *, timeout: float) -> int:
@@ -251,13 +251,15 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--trainer", choices=("fake", "real"), default="fake")
     p.add_argument("--model", default="qwen3-1.7b")
-    p.add_argument("--fake-seconds", type=float, default=3.0, help="how long a fake job trains")
-    p.add_argument("--lease-s", type=float, default=2.0)
-    p.add_argument("--kill-after-s", type=float, default=1.0, help="from w1's claim to the SIGKILL")
-    p.add_argument("--timeout-s", type=float, default=60.0, help="for each wait on a worker")
+    p.add_argument("--fake-seconds", type=duration, default=3.0, help="how long a fake job trains")
+    p.add_argument("--lease-s", type=lease, default=2.0)
+    p.add_argument("--kill-after-s", type=duration, default=1.0, help="from w1's claim to the SIGKILL")
+    p.add_argument("--timeout-s", type=seconds, default=60.0, help="for each wait on a worker")
     p.add_argument("--work", type=Path, help="folder for the ledger, shards and logs (default: a temp one)")
-    p.add_argument("--out", type=Path, default=REPO / "runs" / "worker_check")
+    p.add_argument("--out", type=Path, default=Path("runs/worker_check"))
     args = p.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    tempfile.TemporaryFile(dir=args.out).close()  # it can be there and belong to somebody else
 
     work = args.work or Path(tempfile.mkdtemp(prefix="worker-check-"))
     work.mkdir(parents=True, exist_ok=True)
@@ -266,7 +268,6 @@ def main() -> int:
         ok = check_worker(run, kill_after_s=args.kill_after_s, timeout=args.timeout_s)
     finally:
         run.close()
-    args.out.mkdir(parents=True, exist_ok=True)
     out = args.out / f"{args.trainer}-{datetime.now():%Y%m%d-%H%M%S}.json"
     report = {
         "ok": ok,

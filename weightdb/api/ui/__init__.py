@@ -5,7 +5,9 @@
 
 The page is plain HTML, CSS and JavaScript with no build step and nothing fetched from the
 network, so it works offline. It reads the API like any other client: GET /state once a
-second while it is visible, POST /ask for a question, GET /results for the charts.
+second while it is visible, GET /facts when one was written, POST, PUT and DELETE to write one,
+POST /ask for a question, GET /results for the charts. If the server wants a token (see
+api.access), the page asks for it and keeps it for that browser tab.
 
 Its three files sit in this package, not in a folder at the root of the checkout, so a
 wheel ships them and a server installed from one serves the page.
@@ -66,7 +68,7 @@ def add_ui(app: FastAPI, *, root: Path = UI_ROOT, results: Path | None = None) -
         try:
             runs = json.loads(results.read_text(encoding="utf-8"))
         # 503, not 404: this server was told to expose the file, so a read that fails is its
-        # own trouble and worth another try. 404 means there is nothing to come back for.
+        # own trouble and worth another try. 404 means that no file was named.
         except OSError as e:
             raise HTTPException(503, f"cannot read the results file at {results}: {e}") from e
         except ValueError as e:

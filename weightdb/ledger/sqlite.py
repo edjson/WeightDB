@@ -6,12 +6,18 @@ with the facts, so the clock keeps increasing across processes and across a rest
 wall clock went back. The uniqueness rules live in the schema as well as in the code: one
 live row per (subject, relation), and at most one pending and one running job per
 (model, shard).
+
+This holds for processes on one machine, with the file on a local disk. In WAL mode they
+share memory (https://www.sqlite.org/wal.html). Processes on two machines cannot, and their
+writes can be lost without an error.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -22,9 +28,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Self
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, enough_held, retry_delay
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Timestamps, enough_held, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
+    MAX_LENGTH,
     Fact,
     Job,
     JobKind,
@@ -34,7 +41,6 @@ from weightdb.types import (
     ShardVersion,
 )
 
-_TICK = 1e-6  # smallest gap between two ledger timestamps
 _SCHEMA_VERSION = 2  # 2 added jobs.retry_at
 
 
@@ -96,6 +102,7 @@ _SCHEMA = (
         ON jobs (base_model, shard_id) WHERE state = 'pending'""",
     """CREATE UNIQUE INDEX IF NOT EXISTS one_running_job
         ON jobs (base_model, shard_id) WHERE state = 'running'""",
+    "CREATE INDEX IF NOT EXISTS jobs_by_finished_at ON jobs (finished_at)",
     f"""CREATE TABLE IF NOT EXISTS versions (
         base_model TEXT NOT NULL,
         shard_id INTEGER NOT NULL,
@@ -117,14 +124,18 @@ _STATES = """
     ORDER BY s.shard_id
 """
 
+# The CASE sorts the warm jobs that may go before a cold one (see weightdb.ledger). It is NULL for others.
 _NEXT_JOB = """
-    SELECT * FROM jobs AS j
+    SELECT *, coalesce(retry_at, created_at) AS waits_since FROM jobs AS j
     WHERE state = 'pending' AND (:model IS NULL OR base_model = :model)
     AND (retry_at IS NULL OR retry_at <= :t) AND NOT EXISTS (
         SELECT 1 FROM jobs AS r
         WHERE r.state = 'running' AND r.base_model = j.base_model AND r.shard_id = j.shard_id
     )
-    ORDER BY kind != 'cold', created_at, id
+    ORDER BY CASE
+        WHEN kind = 'warm' AND :t - waits_since > :warm_wait_s
+        AND (SELECT value FROM meta WHERE key = :last_kind) = 'cold' THEN waits_since
+    END NULLS LAST, kind != 'cold', created_at, id
     LIMIT 1
 """
 
@@ -140,14 +151,29 @@ class SQLiteLedger:
         num_shards: int | None = None,
         active_models: Sequence[str] | None = None,
         clock: Callable[[], float] = time.time,
+        stopwatch: Callable[[], float] | None = None,
         retry_base_s: float = 1.0,
         retry_max_s: float = 300.0,
+        warm_wait_s: float = 60.0,
         shard_root: str | os.PathLike[str] | None = None,
     ) -> None:
         """path: the database file. A new file stores num_shards and active_models (default 10
         and ("qwen3-1.7b",)). Reopening one uses the stored values, and any given must match.
+        An empty file counts as new. Any other file without settings is refused with a ValueError
+        and stays as it is: it can be the main file of a ledger, copied without the -wal file that
+        has the facts. A damaged file is refused in the same way: opening checks its structure once,
+        because a query can come upon the damage late, or give a wrong answer without an error. The
+        check does not notice changed text in a fact, because SQLite keeps no checksums in the main
+        file. Nor does it notice a damaged -wal file, which SQLite reads only up to the damage, or a
+        copy that is only out of date: the main file of an older ledger, copied without its -wal
+        file. These two look sound and lack the newest writes, deletes among them. On Linux, opening
+        a file on a network file system logs a warning, once in each process.
+
+        clock, stopwatch: see ledger.Timestamps.
 
         retry_base_s, retry_max_s: a failed job waits retry_delay(attempts, base, max).
+
+        warm_wait_s: a warm job that has waited for longer may go before the next cold one.
 
         shard_root: where shard files live. Version numbers that already have a file there,
         say from an earlier database, are never handed out again."""
@@ -157,15 +183,22 @@ class SQLiteLedger:
             raise ValueError(f"num_shards must be at least 1, got {num_shards}")
         if active_models is not None and not active_models:
             raise ValueError("need at least one active model")
+        if active_models is not None and len(set(active_models)) < len(active_models):
+            raise ValueError(f"a model is given twice: {', '.join(active_models)}")
         if not 0 < retry_base_s <= retry_max_s:
             raise ValueError(f"need 0 < retry_base_s <= retry_max_s, got {retry_base_s}, {retry_max_s}")
+        if not warm_wait_s >= 0:
+            raise ValueError(f"warm_wait_s must be at least 0, got {warm_wait_s}")
         models = None if active_models is None else tuple(check_model_slug(m) for m in active_models)
-        self._clock = clock
+        self._timestamps = Timestamps(clock, stopwatch)
         self._retry_s = retry_base_s, retry_max_s
+        self._warm_wait_s = warm_wait_s
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
+            _warn_if_shared(os.fspath(path))
+            self._check_file(os.fspath(path))
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.execute("PRAGMA foreign_keys = ON")
@@ -176,6 +209,10 @@ class SQLiteLedger:
                 if shard_root is not None:
                     self._reserve_existing_versions(db, Path(shard_root))
         except BaseException:
+            wal = Path(f"{os.path.realpath(path)}-wal")
+            if wal.is_file() and wal.stat().st_size:
+                # Closing would write the -wal file into the ledger, but a refused file stays as it is.
+                self._db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
             self._db.close()
             raise
 
@@ -340,6 +377,36 @@ class SQLiteLedger:
             )
             return True
 
+    def queue_rebuild(self, base_model: str, shard_id: int, *, quarantine: bool = False) -> Job:
+        key = self._key(base_model, shard_id)
+        with self._write() as db:
+            t = self._tick(db)
+            if quarantine:
+                db.execute(
+                    "UPDATE jobs SET state = 'discarded', finished_at = coalesce(finished_at, ?),"
+                    " lease_expires_at = NULL, error = ?"
+                    " WHERE base_model = ? AND shard_id = ? AND (state = 'running' OR target_version = ?)",
+                    (
+                        t,
+                        "the shard was quarantined for a rebuild before the version went live",
+                        *key,
+                        _shard(db, *key)["ready_version"],
+                    ),
+                )
+                db.execute(
+                    "UPDATE shards SET quarantined = 1, ready_version = NULL"
+                    " WHERE base_model = ? AND shard_id = ?",
+                    key,
+                )
+            [row] = db.execute(
+                "INSERT INTO jobs (base_model, shard_id, kind, state, created_at)"
+                " VALUES (?, ?, 'cold', 'pending', ?)"
+                " ON CONFLICT (base_model, shard_id) WHERE state = 'pending'"
+                " DO UPDATE SET kind = 'cold', retry_at = NULL RETURNING *",
+                (*key, t),
+            ).fetchall()
+            return _job(row)
+
     # Jobs
 
     def claim_job(
@@ -350,7 +417,15 @@ class SQLiteLedger:
         with self._write() as db:
             t = self._tick(db)
             self._expire_leases(db, t)
-            row = db.execute(_NEXT_JOB, {"model": base_model, "t": t}).fetchone()
+            row = db.execute(
+                _NEXT_JOB,
+                {
+                    "model": base_model,
+                    "t": t,
+                    "last_kind": _last_kind(base_model),
+                    "warm_wait_s": self._warm_wait_s,
+                },
+            ).fetchone()
             if row is None:
                 return None
             job = _job(row)
@@ -373,6 +448,10 @@ class SQLiteLedger:
                     job.id,
                 ),
             ).fetchall()
+            db.executemany(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                [(_last_kind(model), job.kind) for model in (None, job.base_model)],
+            )
             return _job(row)
 
     def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
@@ -380,9 +459,29 @@ class SQLiteLedger:
             t = self._tick(db)
             self._expire_leases(db, t)
             held = _held(db, job)
+            if held is None:
+                return False
+            if _refuse(db, held, t) is not None:
+                # The rebuild takes over the claim count, less the claim that is stopped here.
+                db.execute(
+                    "UPDATE jobs SET attempts = max(attempts, ?)"
+                    " WHERE state = 'pending' AND base_model = ? AND shard_id = ?",
+                    (held.attempts - 1, held.base_model, held.shard_id),
+                )
+                return False
+            db.execute("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", (t + lease_s, held.id))
+            return True
+
+    def start_fresh(self, job: Job) -> Job:
+        with self._write() as db:
+            self._expire_leases(db, self._tick(db))
+            held = _held(db, job)
             if held is not None:
-                db.execute("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", (t + lease_s, held.id))
-            return held is not None
+                [row] = db.execute(
+                    "UPDATE jobs SET base_version = NULL WHERE id = ? RETURNING *", (held.id,)
+                ).fetchall()
+                return _job(row)
+        raise _lease_lost(job)
 
     def record_version(self, job: Job) -> RecordResult:
         with self._write() as db:
@@ -412,6 +511,15 @@ class SQLiteLedger:
         )
         return [_job(row) for row in rows]
 
+    def recent_jobs(self, *, finished: int) -> list[Job]:
+        rows = self._read(
+            """SELECT * FROM jobs WHERE finished_at IS NULL OR id IN (
+                SELECT id FROM jobs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC, id DESC LIMIT ?
+            ) ORDER BY id""",
+            (max(finished, 0),),  # a negative LIMIT is no limit
+        )
+        return [_job(row) for row in rows]
+
     # Internals
 
     @contextmanager
@@ -420,12 +528,14 @@ class SQLiteLedger:
         ledgers on the file out until it commits. Inside a snapshot() it is a savepoint in the
         snapshot's transaction."""
         with self._lock:
+            last = self._timestamps.last  # goes back with a rollback, as the timestamp in the file does
             if self._db.in_transaction:
                 self._db.execute("SAVEPOINT write")
                 try:
                     yield self._db
                 except BaseException:
                     self._db.execute("ROLLBACK TO write")
+                    self._timestamps.last = last
                     raise
                 finally:
                     self._db.execute("RELEASE write")
@@ -437,6 +547,7 @@ class SQLiteLedger:
             except BaseException:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
+                self._timestamps.last = last
                 raise
 
     def _read(self, sql: str, params: Sequence[Any] | dict[str, Any]) -> list[sqlite3.Row]:
@@ -446,7 +557,7 @@ class SQLiteLedger:
 
     def _tick(self, db: sqlite3.Connection) -> float:
         [(last_t,)] = db.execute("SELECT value FROM meta WHERE key = 'last_t'").fetchall()
-        t = max(self._clock(), last_t + _TICK)
+        t = self._timestamps.after(last_t)
         db.execute("UPDATE meta SET value = ? WHERE key = 'last_t'", (t,))
         return t
 
@@ -469,28 +580,36 @@ class SQLiteLedger:
                     " VALUES (?, ?, ?, 'pending', ?)",
                     (model, shard_id, needed, t),
                 )
-            elif needed is JobKind.COLD:
-                db.execute("UPDATE jobs SET kind = 'cold' WHERE id = ?", (pending.id,))
+            elif needed is JobKind.COLD and pending.kind is JobKind.WARM:
+                db.execute("UPDATE jobs SET kind = 'cold', retry_at = NULL WHERE id = ?", (pending.id,))
 
     def _expire_leases(self, db: sqlite3.Connection, t: float) -> None:
+        # No ORDER BY: with one, SQLite scans every job in id order, and not only the running ones.
+        # Any order will do, because there is at most one running job per (model, shard).
         expired = db.execute(
-            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ? ORDER BY id", (t,)
+            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ?", (t,)
         ).fetchall()
         for row in expired:
-            self._retry(db, _job(row), t, "lease expired", None)
+            job = _job(row)
+            retry_at = None if job.attempts == 1 else t + retry_delay(job.attempts, *self._retry_s)
+            self._retry(db, job, t, "lease expired", retry_at)
 
     def _retry(
         self, db: sqlite3.Connection, job: Job, t: float, error: str, retry_at: float | None
     ) -> None:
         """Put a running job back in the queue, not to be claimed before `retry_at`. If a
-        newer job is waiting, merge into it: it takes the later retry_at and the claim count."""
+        newer job is waiting, merge into it: it takes the later retry_at and the claim count.
+        A rebuild that waits behind a warm job takes only the claim count."""
         kind = JobKind.COLD if _shard(db, job.base_model, job.shard_id)["quarantined"] else job.kind
         pending = _pending(db, job.base_model, job.shard_id)
         if pending is not None:
+            kind = JobKind.COLD if kind is JobKind.COLD else pending.kind
+            if kind is not job.kind:  # a rebuild behind a warm job
+                retry_at = None
             db.execute(
                 "UPDATE jobs SET kind = ?, attempts = ?, retry_at = ?, error = ? WHERE id = ?",
                 (
-                    JobKind.COLD if kind is JobKind.COLD else pending.kind,
+                    kind,
                     max(pending.attempts, job.attempts),
                     _later(pending.retry_at, retry_at),
                     error,
@@ -519,6 +638,82 @@ class SQLiteLedger:
                     " WHERE base_model = ? AND shard_id = ?",
                     (version, model, shard_id),
                 )
+
+    def _check_file(self, path: str) -> None:
+        """Refuse a file without settings, and a damaged one before a query comes upon the damage."""
+        try:
+            self._check_settings(path)
+            # quick_check would be faster, but it can overlook an index that does not match its table.
+            # The ledger finds a shard's facts and the newest deletes through indexes.
+            [(found,)] = self._read("PRAGMA integrity_check(1)", ())
+        except sqlite3.OperationalError:
+            raise  # a lock, say, which tells nothing about the file
+        except (sqlite3.DatabaseError, UnicodeDecodeError) as e:  # SQLite's text can quote the damage
+            found = str(e).splitlines()[0]
+        if found != "ok":
+            problem = found.splitlines()[-1]  # SQLite can put a heading above it
+            raise ValueError(
+                f"{path} is damaged: {problem}. Stop the server and the trainer. If this is a backup that "
+                "was put beside an old -wal file, move that file and the -shm file away and start again. If "
+                "not, move the ledger away, with the -wal and -shm files beside it, and restore a backup"
+            )
+
+    def _check_settings(self, path: str) -> None:
+        """Refuse a file that is not empty but holds no settings, before _config() takes it for a new
+        one. Changes nothing in the file, except that SQLite rolls back a transaction that another
+        program was stopped in."""
+        [(pages,)] = self._read("PRAGMA page_count", ())
+        if pages == 0:
+            return  # new, or empty
+        for _ in range(10):
+            with self._write() as db:  # waits for another process that is storing the settings right now
+                names = {name for (name,) in db.execute("SELECT name FROM sqlite_schema")}
+                # Another program can have a table `meta` too, with columns of its own.
+                if "meta" in names and "num_shards" in {row[0] for row in db.execute("SELECT * FROM meta")}:
+                    return
+            if names:
+                raise ValueError(
+                    f"{path} is another program's database, or a ledger that has lost its settings. "
+                    "Choose another file, or restore a backup"
+                )
+            time.sleep(0.1)  # another process may have made the file just now, and store the settings next
+        raise ValueError(
+            f"{path} holds neither settings nor facts. If it is a copy, the -wal file beside the original "
+            "was left out: copy the ledger again, with the server and the trainer stopped and with the -wal "
+            "file if there still is one, or use SQLite's backup function. If a first start failed or was "
+            "stopped before it had stored the settings, stop the server and the trainer, delete this file "
+            "and start again"
+        )
+
+
+_MOUNTS = Path("/proc/self/mountinfo")
+# The types of file systems, as listed there, that other machines may share.
+_SHARED = {"9p", "afs", "beegfs", "ceph", "cifs", "drvfs", "fuse", "gpfs", "lustre", "nfs", "nfs4", "smb3",
+           "vboxsf", "virtiofs"}
+_warned: set[str] = set()
+
+
+def _warn_if_shared(path: str) -> None:
+    """Log a warning if other machines may share the file system of `path`, once in each process,
+    because a program may open its ledger more than once. Where its type cannot be found out, say
+    nothing."""
+    full = os.path.abspath(path)
+    if full in _warned:
+        return
+    try:
+        device = os.stat(path).st_dev
+        mounts = _MOUNTS.read_text(errors="replace")
+    except OSError:
+        return
+    mount = re.search(rf"^\d+ \d+ {os.major(device)}:{os.minor(device)} .* - (\S+)", mounts, re.MULTILINE)
+    if mount and mount[1].split(".")[0] in _SHARED:  # a FUSE type can name its program: fuse.sshfs
+        _warned.add(full)
+        logging.getLogger(__name__).warning(
+            "%s is on a file system that other machines may share (%s). The server and the trainer must run "
+            "on one machine, or writes can be lost without an error. Keep the ledger on a local disk",
+            path,
+            mount[1],
+        )
 
 
 def _config(
@@ -555,7 +750,12 @@ def _config(
     have = stored["num_shards"], tuple(json.loads(stored["active_models"]))
     for name, given, kept in zip(("num_shards", "active_models"), (num_shards, models), have):
         if given is not None and given != kept:
-            raise ValueError(f"{path} was created with {name}={kept!r}, not {given!r}")
+            [(facts,)] = db.execute("SELECT EXISTS (SELECT 1 FROM facts)")
+            raise ValueError(
+                f"{path} was created with {name}={kept!r}, not {given!r}. That cannot be changed: leave it out, or "
+                "name a new file" + ("" if facts else ". This one has never held a fact, so you can also stop the "
+                "server and the trainer that use it, delete it and start both again")
+            )
     return have
 
 
@@ -593,6 +793,11 @@ def _shard(db: sqlite3.Connection, base_model: str, shard_id: int) -> sqlite3.Ro
         "SELECT * FROM shards WHERE base_model = ? AND shard_id = ?", (base_model, shard_id)
     ).fetchall()
     return row
+
+
+def _last_kind(base_model: str | None) -> str:
+    """The key in meta for the kind of the last job handed out: for this model, or for any."""
+    return "last_kind" if base_model is None else f"last_kind {base_model}"
 
 
 def _start(db: sqlite3.Connection, job: Job) -> int | None:
@@ -637,18 +842,25 @@ def _lease_lost(claimed: Job) -> LeaseLost:
     )
 
 
-def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
-    """Make the running job's version the shard's ready version, or discard it."""
-    assert job.started_at is not None and job.target_version is not None
+def _refuse(db: sqlite3.Connection, job: Job, t: float) -> str | None:
+    """Discard the running job if its version must never go live. Returns why, or None."""
+    assert job.started_at is not None
     shard = _shard(db, job.base_model, job.shard_id)
     if shard["last_delete_at"] is not None and job.started_at <= shard["last_delete_at"]:
         reason = "a fact in this shard was deleted after the job started"
     elif shard["quarantined"] and job.kind is JobKind.WARM:
         reason = "the shard is quarantined, and only a cold rebuild can lift that"
     else:
-        reason = None
+        return None
+    _finish(db, job.id, JobState.DISCARDED, t, reason)
+    return reason
+
+
+def _record(db: sqlite3.Connection, job: Job, t: float) -> RecordResult:
+    """Make the running job's version the shard's ready version, or discard it."""
+    assert job.started_at is not None and job.target_version is not None
+    reason = _refuse(db, job, t)
     if reason is not None:
-        _finish(db, job.id, JobState.DISCARDED, t, reason)
         return RecordResult(job.id, job.target_version, accepted=False, reason=reason)
 
     db.execute(
@@ -703,4 +915,6 @@ def _text(value: str, name: str) -> str:
     value = value.strip()
     if not value:
         raise ValueError(f"{name} must not be empty")
+    if len(value) > MAX_LENGTH[name]:
+        raise ValueError(f"{name} must have at most {MAX_LENGTH[name]} characters, not {len(value)}")
     return value

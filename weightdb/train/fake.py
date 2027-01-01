@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from weightdb.shards import DEFAULT_ROOT, save_shard, shard_path
+from weightdb.shards import DEFAULT_ROOT, FACTS_DIGEST, facts_digest, save_shard, shard_path
 from weightdb.train import TrainingAborted, TrainResult, check_train_args
 from weightdb.types import Fact, JobKind
 
@@ -33,12 +33,10 @@ def fake_train_shard(
     seconds: float = 0.0,
 ) -> TrainResult:
     mode = check_train_args(shard_id, facts, mode, init_from)
-    if init_from is not None and not Path(init_from).exists():
-        raise FileNotFoundError(f"warm start file is missing: {init_from}")
     start = time.perf_counter()
     while True:
         if heartbeat is not None and not heartbeat():
-            raise TrainingAborted(f"lost the lease for {base_model} shard {shard_id}")
+            raise TrainingAborted(f"told to stop training {base_model} shard {shard_id}")
         left = seconds - (time.perf_counter() - start)
         if left <= 0:
             break
@@ -46,7 +44,8 @@ def fake_train_shard(
     path = save_shard(
         shard_path(base_model, shard_id, version, root),
         {"fact_ids": np.array(sorted(f.id for f in facts), dtype=np.int64)},
-        {"base_model": base_model, "shard_id": shard_id, "version": version, "kind": mode.value},
+        {"base_model": base_model, "shard_id": shard_id, "version": version, "kind": mode.value,
+         FACTS_DIGEST: facts_digest(facts)},
     )
     return TrainResult(
         path=path,

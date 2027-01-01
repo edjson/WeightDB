@@ -1,5 +1,17 @@
-"""Per-base-model settings, one TOML file per model in configs/models/<slug>.toml, and the
-loader that turns one into a tokenizer and a model."""
+"""Per-base-model settings, one TOML file per model, and the loader that turns one into a tokenizer
+and a model.
+
+The settings that come with WeightDB are in weightdb/configs/models/<slug>.toml. To add a model, or to
+change the settings of one of these, put a <slug>.toml into a folder of your own and name that folder
+in the environment variable WEIGHTDB_CONFIG_DIR, for the server and for the trainer: each reads the
+settings itself. A slug that is found there wins over the package's, and the package's other models
+stay usable beside it. A database that has shards must keep the base model and revision that they
+were trained on, and the r, alpha and target_modules of its [lora] table, because a shard is of no
+use with any others.
+
+The keys of a file are the fields of ModelConfig. Its [lora] table has those of LoraSettings and its
+[train] table those of TrainSettings.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +19,7 @@ import functools
 import inspect
 import math
 import os
+import re
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, fields
@@ -15,7 +28,8 @@ from typing import Any
 
 from weightdb.shards import check_model_slug
 
-CONFIG_DIR = Path(__file__).resolve().parent.parent / "configs" / "models"
+CONFIG_DIR = Path(__file__).resolve().parent / "configs" / "models"
+"""The package's own configs. They are inside it, so a wheel has them."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,9 +37,28 @@ class LoraSettings:
     r: int
     alpha: int
     dropout: float
+    """Only 0 is allowed. torch draws the dropout masks from a generator that no job seeds, so the same
+    job would give other tensors each time. A rebuilt shard could then not be compared with that of a
+    database that never held the deleted fact."""
     target_modules: tuple[str, ...] | str
     """PEFT's two forms: module names, each matching the end of a module's full name, or one
     regex that must match the whole full name."""
+
+    def __post_init__(self) -> None:
+        for name in ("r", "alpha"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"lora {name} must be at least 1, got {getattr(self, name)}")
+        if self.dropout != 0:
+            raise ValueError(
+                f"lora dropout must be 0, or the same job would give other tensors each time, got {self.dropout}"
+            )
+        if not self.target_modules:
+            raise ValueError("lora target_modules must name at least one module")
+        if isinstance(self.target_modules, str):
+            try:
+                re.compile(self.target_modules)
+            except re.error as e:
+                raise ValueError(f"lora target_modules is not a valid regex: {e}") from None
 
 
 METHODS = ("sft", "distill")
@@ -98,6 +131,9 @@ class TrainSettings:
             raise ValueError("train needs lr, warm_lr and max_grad_norm > 0 and 0 <= warmup_ratio < 1")
 
 
+DTYPES = ("bfloat16", "float16", "float32")
+
+
 @dataclass(frozen=True, slots=True)
 class ModelConfig:
     slug: str
@@ -106,7 +142,7 @@ class ModelConfig:
     revision: str
     """Hugging Face commit to load, so every shard of a model sees the same weights."""
     dtype: str
-    """torch dtype name for the base weights, e.g. "bfloat16"."""
+    """torch dtype name for the base weights, one of DTYPES."""
     lora: LoraSettings
     trust_remote_code: bool = False
     """Run the modeling code that ships in the Hugging Face repo, at the pinned revision."""
@@ -117,44 +153,91 @@ class ModelConfig:
     """None for a config with no [train] table: the model can serve shards, not train them."""
 
 
-def load_model_config(slug: str, config_dir: str | Path = CONFIG_DIR) -> ModelConfig:
+def _find_config(slug: str) -> Path:
+    """The slug's file in the folder that WEIGHTDB_CONFIG_DIR names, else the package's own."""
+    folders = [CONFIG_DIR]
+    if own := os.environ.get("WEIGHTDB_CONFIG_DIR"):
+        folders.insert(0, Path(own).resolve())
+        if not folders[0].is_dir():
+            raise NotADirectoryError(f"WEIGHTDB_CONFIG_DIR names {folders[0]}, which is no folder")
+    for folder in folders:
+        if f"{slug}.toml" in os.listdir(folder):  # a file that cannot be read is an error, not a missing one
+            return folder / f"{slug}.toml"
+    slugs = sorted({path.stem for folder in folders for path in folder.glob("*.toml")})
+    raise FileNotFoundError(
+        f"no {slug}.toml in {' or '.join(map(str, folders))}. The models there are {', '.join(slugs)}. "
+        "For one of your own, name the folder of its file in WEIGHTDB_CONFIG_DIR"
+    )
+
+
+def load_model_config(slug: str, config_dir: str | Path | None = None) -> ModelConfig:
+    """The settings of one model, from `config_dir` if it is given and else as _find_config finds them."""
     check_model_slug(slug)
-    path = Path(config_dir) / f"{slug}.toml"
+    path = _find_config(slug) if config_dir is None else Path(config_dir) / f"{slug}.toml"
     with path.open("rb") as f:
         raw = tomllib.load(f)
     if raw.get("slug") != slug:
         raise ValueError(f"{path} says slug = {raw.get('slug')!r}, expected {slug!r}")
+    try:
+        return _model_config(raw)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from None
+
+
+def _model_config(raw: dict[str, Any]) -> ModelConfig:
+    _check_table("top level", raw, {"slug": "str", "hf_id": "str", "revision": "str", "lora": "table"}, {
+        "dtype": "str", "trust_remote_code": "bool", "rocm_attn_implementation": "str", "train": "table",
+    })
+    if not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", raw["revision"]):  # in a SHA-1 or a SHA-256 repository
+        raise ValueError(f"top level: revision must be a full commit hash, got {raw['revision']!r}")
+    dtype = raw.get("dtype", "bfloat16")
+    if dtype not in DTYPES:
+        raise ValueError(f"top level: dtype must be one of {DTYPES}, got {dtype!r}")
     lora = raw["lora"]
+    _check_table("[lora]", lora, {"r": "int", "alpha": "int", "target_modules": "str or array of str"}, {
+        "dropout": "float",
+    })
     targets = lora["target_modules"]
     return ModelConfig(
-        slug=slug,
+        slug=raw["slug"],
         hf_id=raw["hf_id"],
         revision=raw["revision"],
-        dtype=raw.get("dtype", "bfloat16"),
+        dtype=dtype,
         lora=LoraSettings(
-            r=int(lora["r"]),
-            alpha=int(lora["alpha"]),
+            r=lora["r"],
+            alpha=lora["alpha"],
             dropout=float(lora.get("dropout", 0.0)),
             target_modules=targets if isinstance(targets, str) else tuple(targets),
         ),
-        trust_remote_code=raw.get("trust_remote_code", False) is True,
+        trust_remote_code=raw.get("trust_remote_code", False),
         rocm_attn_implementation=raw.get("rocm_attn_implementation"),
-        train=None if "train" not in raw else _train_settings(raw["train"], path),
+        train=None if "train" not in raw else _train_settings(raw["train"]),
     )
 
 
-def _train_settings(raw: dict[str, Any], path: Path) -> TrainSettings:
-    names = {f.name: f.type for f in fields(TrainSettings)}
-    if set(raw) != set(names):
-        missing, unknown = sorted(set(names) - set(raw)), sorted(set(raw) - set(names))
-        raise ValueError(f"{path} [train]: missing {missing}, unknown {unknown}")
-    values = {}
-    for name, kind in names.items():
-        value = raw[name]
-        if not {"str": isinstance(value, str), "int": type(value) is int, "float": type(value) in (int, float)}[kind]:
-            raise ValueError(f"{path} [train]: {name} must be a TOML {kind}, got {value!r}")
-        values[name] = float(value) if kind == "float" else value
-    return TrainSettings(**values)
+def _train_settings(raw: dict[str, Any]) -> TrainSettings:
+    kinds = {f.name: f.type for f in fields(TrainSettings)}
+    _check_table("[train]", raw, kinds, {})
+    return TrainSettings(**{k: float(v) if kinds[k] == "float" else v for k, v in raw.items()})
+
+
+def _check_table(where: str, raw: dict[str, Any], required: dict[str, str], optional: dict[str, str]) -> None:
+    """Hold one table of a config file to the keys it must have, the others it may have, and the TOML
+    kind of each. An unknown key is an error, because it may be a misspelt one, whose default would
+    then be used without a word."""
+    kinds = required | optional
+    missing, unknown = sorted(set(required) - set(raw)), sorted(set(raw) - set(kinds))
+    if missing or unknown:
+        raise ValueError(f"{where}: missing {missing}, unknown {unknown}")
+    for name, value in raw.items():
+        fits = {
+            "str": isinstance(value, str), "int": type(value) is int, "float": type(value) in (int, float),
+            "bool": isinstance(value, bool), "table": isinstance(value, dict),
+            "str or array of str": isinstance(value, str)
+            or isinstance(value, list) and all(isinstance(item, str) for item in value),
+        }
+        if not fits[kinds[name]]:
+            raise ValueError(f"{where}: {name} must be a TOML {kinds[name]}, got {value!r}")
 
 
 def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
@@ -188,6 +271,13 @@ def load_base_model(cfg: ModelConfig, device: Any) -> tuple[Any, Any]:
         # passes it as cache, which that code drops, so every decode step would start empty.
         model.forward = _pass_cache_as_past_key_values(model.forward)
     return tokenizer, model.to(device).eval()
+
+
+def end_tokens(model: Any, tokenizer: Any) -> set[int]:
+    """The tokens that end an answer of `model`: those at which its generate() stops, and the
+    tokenizer's own."""
+    ends = model.generation_config.eos_token_id
+    return {tokenizer.eos_token_id, *([ends] if isinstance(ends, int) else ends or [])}
 
 
 def _sdpa(module: Any, query: Any, key: Any, value: Any, attention_mask: Any, **kwargs: Any) -> Any:

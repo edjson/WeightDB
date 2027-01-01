@@ -1,6 +1,6 @@
 """The trainer worker: a long-running process that turns the ledger's jobs into shard versions.
 
-    py -m weightdb.train.worker --db weightdb.sqlite --shards-root shards --model qwen3-1.7b
+    python -m weightdb.train.worker --db weightdb.sqlite --shards-root shards --model qwen3-1.7b
 
 It loops run_once (weightdb.train.runner) for one base model: claim a job, train it while the
 heartbeat renews the lease, record the version as ready. The API's swap watcher makes it live.
@@ -9,8 +9,11 @@ of the process: loading inside the first job would run out that job's lease befo
 heartbeat. With no job waiting it sleeps --poll-s seconds. A job that fails goes back in the
 queue, and the ledger holds it back a little longer after each failure (weightdb.ledger).
 
-It refuses to start, exiting 2, if --db does not exist or --model is not one of the
-ledger's active models.
+It refuses to start, exiting 2, if --db does not exist or is empty, if SQLiteLedger refuses the
+file, or if --model is not one of the ledger's active models.
+
+It refuses too if --shards-root has files of another database under the names of the versions
+that it or the server would use (weightdb.shards).
 
 Stopping. SIGTERM or SIGINT lets the job in hand finish and be recorded, then exits 0, even
 while the worker is still starting. A worker killed any harder records nothing: its lease
@@ -51,6 +54,8 @@ from pathlib import Path  # noqa: E402
 
 from weightdb.ledger import Ledger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.options import duration, lease, seconds  # noqa: E402
+from weightdb.shards import wrong_root  # noqa: E402
 from weightdb.train import TrainShard, load_base_model, train_shard  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
 from weightdb.train.runner import run_once  # noqa: E402
@@ -90,21 +95,25 @@ def serve_jobs(
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--db", required=True, help="SQLite ledger file; it must exist")
+    p.add_argument("--db", required=True, help="SQLite ledger file. The API server makes it, once its models have loaded")
     p.add_argument("--shards-root", default="shards")
     p.add_argument("--model", help="base model slug to train for (default: the ledger's first)")
     p.add_argument("--worker-id", default=f"trainer-{os.getpid()}")
-    p.add_argument("--lease-s", type=float, default=60.0)
-    p.add_argument("--poll-s", type=float, default=1.0)
+    p.add_argument("--lease-s", type=lease, default=60.0,
+                   help="how long a job stays claimed after a heartbeat (default: 60). There is one before "
+                   "each batch of the base model's answers, each training step and the save. Give more "
+                   "seconds than the slowest of these takes, or the lease runs out and the job starts over")
+    p.add_argument("--poll-s", type=seconds, default=1.0)
     p.add_argument("--trainer", choices=("real", "fake"), default="real")
-    p.add_argument("--fake-seconds", type=float, default=0.0)
+    p.add_argument("--fake-seconds", type=duration, default=0.0)
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-    if not Path(args.db).is_file():
+    # An empty file would become a ledger with the default settings. The server's flags decide on them.
+    if not Path(args.db).is_file() or os.path.getsize(args.db) == 0:
         p.error(
-            f"no ledger at {args.db}. Create one by starting the API server on it: "
-            f"py -m weightdb.api.server --db {args.db} --num-shards N"
+            f"no ledger at {args.db}. Start the API server on it first, and wait until it says that it is running: "
+            f"python -m weightdb.api.server --db {args.db} --num-shards N"
         )
     train: TrainShard = (
         train_shard
@@ -112,10 +121,16 @@ def main() -> int:
         else functools.partial(fake_train_shard, seconds=args.fake_seconds)
     )
     root = Path(args.shards_root)
-    with SQLiteLedger(args.db, shard_root=root) as ledger:
+    try:
+        ledger = SQLiteLedger(args.db, shard_root=root)
+    except ValueError as e:
+        p.error(str(e))
+    with ledger:
         model = args.model or ledger.active_models[0]
         if model not in ledger.active_models:
             p.error(f"--model {model} is not active in {args.db}: {', '.join(ledger.active_models)}")
+        if why := wrong_root(root, ledger):
+            p.error(why)
         if args.trainer == "real":
             log.info("loading %s", model)
             load_base_model(model)

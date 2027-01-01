@@ -1,5 +1,6 @@
-/* The dashboard: it polls GET /state, draws the shard grid, asks questions through POST /ask,
-   logs what changed between two polls, and charts the results file the server exposes.
+/* The dashboard: it polls GET /state, draws the shard grid and says above it what keeps jobs from
+   being trained, lists the facts and adds, changes and deletes them, asks questions through
+   POST /ask, logs what changed between two polls, and charts the results file the server exposes.
 
    Two rules the server depends on. The page polls only while it is open and visible, and it
    keeps at most one request in flight: every call goes through serial(), which chains onto the
@@ -21,8 +22,20 @@ const READ_TIMEOUT_MS = 5000;
    the clock in the header standing still and every later call waiting behind it. */
 const ASK_TIMEOUT_MS = 60_000;
 /* An answer runs a model, so it gets far longer than a read. */
+const MAX_NEW_TOKENS = 64;
+/* The most tokens of an answer in the ask box. POST /ask allows up to 512. */
+
+const WRITE_TIMEOUT_MS = 30_000;
+/* A write can wait for others that hold the ledger. */
+const FACTS_SHOWN = 100;
+/* How many facts the list shows at most. The search finds the others. */
+const FACTS_EVERY = 3;
+/* Polls between two reads of the list while others keep writing facts. */
+const SEARCH_WAIT_MS = 250;
+/* How long the search box rests before the page searches. */
 
 const STATES = {
+  unloadable: "cannot load",
   quarantined: "quarantined",
   training: "training",
   ready: "ready to swap",
@@ -43,12 +56,14 @@ function shardKey(base_model, shard_id) {
 function runningShards(state) {
   const running = new Set();
   for (const job of state.jobs) {
-    if (job.state === "running") running.add(shardKey(job.base_model, job.shard_id));
+    if (inTraining(job, state)) running.add(shardKey(job.base_model, job.shard_id));
   }
   return running;
 }
 
 function shardState(shard, running) {
+  /* Before the quarantine, because a rebuild that cannot be loaded never lifts it. */
+  if (shard.load_error) return "unloadable";
   if (shard.quarantined) return "quarantined";
   if (running.has(shardKey(shard.base_model, shard.shard_id))) return "training";
   if (shard.ready_version !== null) return "ready";
@@ -58,6 +73,81 @@ function shardState(shard, running) {
   if (shard.dirty) return "dirty";
   if (shard.live_version !== null) return "live";
   return "none";
+}
+
+/* ---------- what keeps jobs from being trained ---------- */
+
+const TAKEN_WITHIN_S = 10;
+/* How long a job may be free to run, with none of its model in training, before the page says that
+   no trainer takes it. A trainer with nothing to do asks for one every second (its --poll-s). */
+
+function inTraining(job, state) {
+  /* Whether a trainer is at work on the job. The ledger ends a lease that ran out only when a
+     trainer calls it, so the job of one that died stays "running" until the next one does. A
+     lease of null never runs out. */
+  return job.state === "running" && (job.lease_expires_at === null || job.lease_expires_at > state.now);
+}
+
+function leftWaiting(state, model) {
+  /* Whether none of the model's jobs is in training, though one has been free to run for
+     TAKEN_WITHIN_S. */
+  const jobs = state.jobs.filter((job) => job.base_model === model);
+  const freeSince = (job) => Math.max(job.created_at, job.retry_at ?? 0);
+  return (
+    !jobs.some((job) => inTraining(job, state)) &&
+    jobs.some((job) => job.state === "pending" && state.now - freeSince(job) > TAKEN_WITHIN_S)
+  );
+}
+
+function hasNoTrainer(prev, next, model) {
+  /* Whether nobody takes the model's jobs. One poll cannot tell: a busy trainer holds none for a
+     moment between two, and for a second after one that failed. So two polls in a row must find a
+     job left waiting, with no attempt begun between them. */
+  if (prev === null || !leftWaiting(prev, model) || !leftWaiting(next, model)) return false;
+  const attempts = new Map(prev.jobs.map((job) => [job.id, job.attempts]));
+  return !next.jobs.some((job) => job.base_model === model && job.attempts > (attempts.get(job.id) ?? 0));
+}
+
+function advice(error) {
+  /* What to change after an error that most likely comes again at the next try. */
+  if (!/out of memory|can't allocate memory|ALLOC_FAILED/i.test(error)) return "";
+  return (
+    "The trainer needs less memory with recompute_every = 1 in the [train] table of the model's config, " +
+    "which it reads when it starts. If that is not enough, a smaller batch_size helps too, but it changes " +
+    "the trained shard. "
+  );
+}
+
+function trouble(prev, next) {
+  /* The lines above the grid, one for each thing that keeps jobs from being trained. Those about
+     failed jobs come last, because a long error could push the others out of sight. */
+  const lines = [];
+  const failed = [];
+  for (const model of next.active_models) {
+    if (!hasNoTrainer(prev, next, model)) continue;
+    lines.push(
+      `${model}: jobs are waiting and no trainer takes them. ` +
+        "Start weightdb.train.worker for this model, unless one is still loading it."
+    );
+  }
+  for (const job of next.jobs) {
+    const where = `${job.base_model} shard ${job.shard_id}`;
+    const name = `${job.kind} job ${job.id}`;
+    if (job.state === "running" && !inTraining(job, next)) {
+      lines.push(
+        `${where}: ${job.worker_id} went silent during ${name}. Its lease ended at ` +
+          `${clockTime(job.lease_expires_at)}, and no other trainer has taken over.`
+      );
+    }
+    if (job.state === "pending" && job.error) {
+      const when = job.retry_at === null ? "when a trainer is free" : `after ${clockTime(job.retry_at)}`;
+      failed.push(
+        `${where}: training failed at attempt ${job.attempts}, and ${name} tries it again ${when}. ` +
+          `${advice(job.error)}Last error: ${job.error}`
+      );
+    }
+  }
+  return [...lines, ...failed];
 }
 
 /* ---------- the event log ---------- */
@@ -118,6 +208,9 @@ function diffState(prev, next) {
     if (deleted) landed.push([shard.last_delete_at, "a delete landed"]);
     for (const [, text] of landed.sort((a, b) => a[0] - b[0])) say(text);
     if (shard.quarantined !== old.quarantined) say(shard.quarantined ? "quarantine set" : "quarantine lifted");
+    if ((shard.load_error ?? null) !== (old.load_error ?? null)) {
+      say(shard.load_error ? `the server cannot load ${shard.load_error}` : "no version fails to load any more");
+    }
     if (shard.ready_version !== old.ready_version && shard.ready_version !== null) {
       say(`version ${shard.ready_version} is ready to swap in`);
     }
@@ -139,7 +232,7 @@ function jobText(job, old) {
   const why = job.error ? `: ${job.error}` : "";
   switch (job.state) {
     case "pending":
-      return old === undefined ? `${name} queued` : `${name} is waiting again (attempt ${job.attempts})`;
+      return old === undefined ? `${name} queued` : `${name} is waiting again (attempt ${job.attempts})${why}`;
     case "running":
       return `${name} started on ${job.worker_id}`;
     case "done":
@@ -191,6 +284,19 @@ function drawGrid(state) {
   }
 }
 
+function drawTrouble(lines) {
+  /* A line that still holds is left alone, so that a reader can select it and copy it. */
+  const list = $("trouble");
+  for (const item of [...list.children]) {
+    if (!lines.includes(item.textContent)) item.remove();
+  }
+  lines.forEach((line, i) => {
+    if (list.children[i]?.textContent !== line) list.insertBefore(text("li", line), list.children[i] ?? null);
+  });
+  while (list.children.length > lines.length) list.lastElementChild.remove();
+  list.hidden = lines.length === 0;
+}
+
 function drawCell(shard, name) {
   const cell = document.createElement("div");
   cell.className = "cell";
@@ -202,6 +308,7 @@ function drawCell(shard, name) {
     `ready to swap: ${shard.ready_version ?? "none"}`,
     `quarantined: ${shard.quarantined}`,
     `dirty: ${shard.dirty}`,
+    `cannot load: ${shard.load_error ?? "none"}`,
     `retrain waiting: ${shard.pending ?? "none"}`,
     `last write: ${shard.last_write_at === null ? "none" : clockTime(shard.last_write_at)}`,
     `last delete: ${shard.last_delete_at === null ? "none" : clockTime(shard.last_delete_at)}`,
@@ -243,8 +350,8 @@ function drawModels(state) {
   if (models.includes(chosen)) select.value = chosen;
 }
 
-function count(n, word) {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
+function count(n, word, words = `${word}s`) {
+  return `${n} ${n === 1 ? word : words}`;
 }
 
 function drawSummary(state) {
@@ -252,6 +359,203 @@ function drawSummary(state) {
   $("summary").textContent =
     `${count(state.active_models.length, "model")}, ${state.num_shards} shards each, ` +
     `${count(open, "open job")} \u00b7 ledger time ${clockTime(state.now)}`;
+}
+
+/* ---------- the facts ---------- */
+
+const FACT_STATES = { unloadable: "cannot load", waiting: "waiting", training: "training", live: "live" };
+/* What a model knows of a fact, worst first. With several models the list shows the worst. */
+
+function factState(fact, state) {
+  /* A version holds the facts that were live when its training began, so the two times tell
+     whether the fact is in it. */
+  const found = state.shards
+    .filter((shard) => shard.shard_id === fact.shard_id)
+    .map((shard) => {
+      const broken = (shard.load_error ?? "").startsWith(`version ${shard.live_version}:`);
+      const has = shard.live_snapshot_at !== null && shard.live_snapshot_at >= fact.created_at;
+      if (has && broken) return "unloadable";
+      if (has && !shard.quarantined) return "live";
+      const training = state.jobs.some(
+        (job) =>
+          job.base_model === shard.base_model &&
+          job.shard_id === shard.shard_id &&
+          inTraining(job, state) &&
+          job.started_at >= fact.created_at
+      );
+      return training ? "training" : "waiting";
+    });
+  return Object.keys(FACT_STATES).find((name) => found.includes(name)) ?? "waiting";
+}
+
+const rows = new Map();
+/* The rows of the list by the fact's id. A row stays the same element from one read to the next,
+   so a value that somebody is typing into one survives them. */
+
+function button(label, onclick, className, about) {
+  const node = text("button", label, className);
+  node.type = "button";
+  if (about) node.setAttribute("aria-label", `${label} ${about.subject}, ${about.relation}`);
+  node.addEventListener("click", onclick);
+  return node;
+}
+
+function newRow(fact) {
+  const row = document.createElement("tr");
+  row.dataset.fact = fact.id;
+  const value = document.createElement("td");
+  const status = text("td", "", "status");
+  const actions = text("td", "", "actions");
+  row.append(text("td", fact.subject), text("td", fact.relation), value, status, actions);
+
+  const rest = () => {
+    value.textContent = fact.object;
+    const edit = button("Edit", change, "quiet", fact);
+    actions.replaceChildren(edit, button("Delete", confirm, "quiet", fact));
+    return edit;
+  };
+  const back = () => rest().focus();
+  const change = () => {
+    const box = document.createElement("input");
+    box.type = "text";
+    box.value = fact.object;
+    box.setAttribute("aria-label", `new value of ${fact.subject}, ${fact.relation}`);
+    const save = button("Save", () => {
+      if (!box.value.trim()) return box.focus();
+      if (box.value.trim() === fact.object) return back();
+      write(save, "PUT", `/facts/${fact.id}`, { object: box.value },
+        `Changed ${fact.subject}, ${fact.relation}. Questions can get the old value until the new one is live.`
+      );
+    });
+    box.addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
+      if (event.key === "Enter" && !save.disabled) save.click();
+      if (event.key === "Escape") back();
+    });
+    value.replaceChildren(box);
+    actions.replaceChildren(save, button("Cancel", back, "quiet"));
+    box.focus();
+  };
+  const confirm = () => {
+    const yes = button("Delete", () =>
+      write(yes, "DELETE", `/facts/${fact.id}`, undefined,
+        `Deleted ${fact.subject}, ${fact.relation}. Its shard is trained again without it.`
+      ), "danger");
+    const no = button("Keep", back, "quiet");
+    actions.replaceChildren(text("span", "Delete this fact?"), yes, no);
+    no.focus();
+  };
+  rest();
+  return { row, fact, status };
+}
+
+function drawFacts(facts) {
+  /* The newest first. The server lists them by id, and ids only go up. */
+  const shown = facts.slice(-FACTS_SHOWN).reverse();
+  const ids = new Set(shown.map((fact) => fact.id));
+  for (const [id, entry] of rows) {
+    if (ids.has(id)) continue;
+    entry.row.remove();
+    rows.delete(id);
+  }
+  const body = $("facts");
+  shown.forEach((fact, i) => {
+    if (!rows.has(fact.id)) rows.set(fact.id, newRow(fact));
+    const { row } = rows.get(fact.id);
+    if (body.children[i] !== row) body.insertBefore(row, body.children[i] ?? null);
+  });
+  $("facts-table").hidden = shown.length === 0;
+  const searched = $("fact-search").value.trim() !== "";
+  $("facts-note").textContent =
+    facts.length > FACTS_SHOWN
+      ? `The newest ${FACTS_SHOWN}${searched ? " that match" : ""}. Search to find others.`
+      : shown.length > 0
+        ? count(shown.length, searched ? "match" : "fact", searched ? "matches" : "facts")
+        : searched
+          ? "No fact matches."
+          : "No facts yet. Add the first one above.";
+  $("facts-note").className = "muted";
+}
+
+function drawFactStates(state) {
+  for (const { fact, status } of rows.values()) {
+    const name = factState(fact, state);
+    if (status.dataset.state === name) continue;
+    status.dataset.state = name;
+    status.replaceChildren(swatch(`var(--state-${name === "waiting" ? "dirty" : name})`), FACT_STATES[name]);
+  }
+}
+
+function writesIn(state) {
+  /* Changes with every write to any shard. */
+  return state === null ? null : JSON.stringify(state.shards.map((shard) => shard.last_write_at));
+}
+
+let factsAt = null;
+/* writesIn() of the state that the list is at least as new as. null: the list has to be read. */
+let factsIn = 0;
+
+async function loadFacts() {
+  try {
+    await serial(async () => {
+      const seen = writesIn(previous);
+      const search = $("fact-search").value.trim();
+      const query = new URLSearchParams({ limit: FACTS_SHOWN + 1 });
+      if (search) query.set("search", search);
+      const facts = await getJSON(`/facts?${query}`);
+      drawFacts(facts);
+      if (previous !== null) drawFactStates(previous);
+      factsAt = seen;
+    });
+  } catch (error) {
+    factsAt = null;
+    $("facts-note").textContent = `The list cannot be read right now: ${error}`;
+    $("facts-note").className = "error";
+  }
+  factsIn = FACTS_EVERY;
+}
+
+function say(message, failed) {
+  const box = $("facts-message");
+  box.textContent = message;
+  box.className = failed ? "error" : "muted";
+  box.hidden = false;
+}
+
+async function write(control, method, path, body, done) {
+  /* Sends one write and reads the list again, also after one that failed: the fact may be gone,
+     or the server may have saved it and answered too late. Returns whether it worked. */
+  control.disabled = true;
+  let worked = false;
+  try {
+    await serial(() => sendJSON(method, path, body, WRITE_TIMEOUT_MS));
+    say(done, false);
+    worked = true;
+  } catch (error) {
+    const unsure = error instanceof HttpError ? "" : ". It may have been saved all the same, so look at the list first";
+    say(`${error.detail ?? error.message}${unsure}.`, true);
+  }
+  await loadFacts();
+  control.disabled = false;
+  return worked;
+}
+
+async function addFact(event) {
+  event.preventDefault();
+  const [subject, relation, object] = ["subject", "relation", "object"].map((name) => $(`add-${name}`).value);
+  const added = await write($("add-form").querySelector("button"), "POST", "/facts", { subject, relation, object },
+    `Added ${subject.trim()}, ${relation.trim()}. The model answers with it once it is live.`
+  );
+  if (!added) return;
+  $("add-form").reset();
+  $("add-subject").focus();
+}
+
+let searchTimer = null;
+
+function searchSoon() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadFacts, SEARCH_WAIT_MS);
 }
 
 /* ---------- the results charts ---------- */
@@ -438,13 +742,15 @@ class TooSlow extends Error {}
    from one that is not there, and the header says which. */
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, detail) {
     super(message);
     this.status = status;
+    this.detail = detail;
   }
 }
 /* An answer the page understood and did not like. The status decides what it says: 404 for
-   /results means there is nothing to come back for, anything else means try again. */
+   /results means the server has no results file to show, anything else that reading it failed.
+   The page asks again after both. `detail` is the server's own sentence about it, if it sent one. */
 
 async function within(ms, what, call) {
   const abort = new AbortController();
@@ -459,6 +765,48 @@ async function within(ms, what, call) {
   }
 }
 
+const storage = (() => {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+})();
+/* Keeps the token over a reload, for this tab alone. null in a browser that lets no page store
+   anything. */
+
+let token = storage?.getItem("weightdb-token") ?? "";
+/* What a server that was started with --token-file wants to see with every request. "" until
+   somebody types it. */
+
+function setToken(value) {
+  token = value;
+  storage?.setItem("weightdb-token", value);
+}
+
+function useToken(event) {
+  event.preventDefault();
+  setToken($("token").value.trim());
+  $("token-form").reset();
+  $("token-section").hidden = true;
+}
+
+async function send(path, options) {
+  /* fetch() with the token. A 401 makes the page ask for one, and forget the one it sent. If
+     somebody gave it another while the reply was on its way, the reply to that one decides. */
+  const sent = token;
+  if (sent) options.headers.authorization = `Bearer ${sent}`;
+  const reply = await fetch(path, options);
+  if (sent !== token) return reply;
+  const refused = reply.status === 401;
+  $("token-section").hidden = !refused;
+  if (refused && sent) {
+    $("token-error").textContent = "The server refused that token.";
+    setToken("");
+  }
+  return reply;
+}
+
 /* Both calls below read the body before they return, so the whole request, headers and body,
    is one link of the chain and one deadline. A body read after serial() has handed on would
    stream while the next poll was already out, which is the second request the server must
@@ -466,23 +814,25 @@ async function within(ms, what, call) {
 
 function getJSON(path, ms = READ_TIMEOUT_MS) {
   return within(ms, `GET ${path}`, async (signal) => {
-    const reply = await fetch(path, { headers: { accept: "application/json" }, signal });
+    const reply = await send(path, { headers: { accept: "application/json" }, signal });
     if (!reply.ok) throw new HttpError(reply.status, `GET ${path} answered ${reply.status}`);
     return reply.json();
   });
 }
 
-function postJSON(path, body, ms) {
-  return within(ms, `POST ${path}`, async (signal) => {
-    const reply = await fetch(path, {
-      method: "POST",
+function sendJSON(method, path, body, ms) {
+  return within(ms, `${method} ${path}`, async (signal) => {
+    const reply = await send(path, {
+      method,
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(body),
       signal,
     });
     const answer = await reply.json();
     if (!reply.ok) {
-      throw new HttpError(reply.status, `POST ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`);
+      const detail = typeof answer.detail === "string" ? answer.detail : undefined;
+      const message = `${method} ${path} answered ${reply.status}: ${JSON.stringify(answer.detail)}`;
+      throw new HttpError(reply.status, message, detail);
     }
     return answer;
   });
@@ -503,18 +853,23 @@ async function pollOnce() {
     const state = await serial(() => getJSON("/state"));
     drawSummary(state);
     drawModels(state);
+    drawTrouble(trouble(previous, state));
     drawGrid(state);
     drawEvents(diffState(previous, state));
+    drawFactStates(state);
     previous = state;
     lastGoodAt = Date.now();
     $("grid-error").hidden = true;
     setPoll("polling", `polling \u00b7 ${clockTime(lastGoodAt / 1000)}`);
+    factsIn -= 1;
+    if (factsAt === null || (factsIn <= 0 && factsAt !== writesIn(state))) await loadFacts();
     if (resultsIn <= 0) resultsIn = (await loadResults()) ? RESULTS_EVERY : RESULTS_RETRY;
     resultsIn -= 1;
   } catch (error) {
     const since = lastGoodAt === null ? "" : ` \u00b7 last state ${clockTime(lastGoodAt / 1000)}`;
     const slow = error instanceof TooSlow;
-    setPoll(slow ? "stale" : "error", (slow ? "stale \u00b7 retrying" : "server unreachable") + since);
+    const what = slow ? "stale \u00b7 retrying" : error.status === 401 ? "token needed" : "server unreachable";
+    setPoll(slow ? "stale" : "error", what + since);
     const box = $("grid-error");
     box.textContent = String(error);
     box.hidden = false;
@@ -557,13 +912,13 @@ async function ask(event) {
   event.preventDefault();
   const button = $("ask-form").querySelector("button");
   const error = $("ask-error");
-  const body = { question: $("question").value, base_model: $("base-model").value, max_new_tokens: 64 };
+  const body = { question: $("question").value, base_model: $("base-model").value, max_new_tokens: MAX_NEW_TOKENS };
   const subject = $("subject").value.trim();
   if (subject) body.subject = subject;
   button.disabled = true;
   error.hidden = true;
   try {
-    drawAnswer(await serial(() => postJSON("/ask", body, ASK_TIMEOUT_MS)));
+    drawAnswer(await serial(() => sendJSON("POST", "/ask", body, ASK_TIMEOUT_MS)));
   } catch (e) {
     error.textContent = String(e);
     error.hidden = false;
@@ -575,6 +930,9 @@ async function ask(event) {
 function drawAnswer(answer) {
   $("answer").hidden = false;
   $("answer-text").textContent = answer.text;
+  $("answer-cut").hidden = !answer.cut;
+  $("answer-cut").textContent =
+    `Cut off at ${MAX_NEW_TOKENS} tokens. For a longer answer, send max_new_tokens to POST /ask (up to 512).`;
   const meta = [
     ["source", answer.source],
     ["model", answer.base_model],
@@ -624,7 +982,12 @@ async function loop() {
 
 drawLegend();
 $("ask-form").addEventListener("submit", ask);
+$("token-form").addEventListener("submit", useToken);
+$("add-form").addEventListener("submit", addFact);
+$("fact-search").addEventListener("input", searchSoon);
 loop();
 
-window.weightdb = { diffState, shardState, runningShards, pollOnce, loadResults, niceMax };
+window.weightdb = {
+  diffState, shardState, runningShards, trouble, drawTrouble, factState, pollOnce, loadResults, niceMax,
+};
 /* For the headless check in weightdb/api/check_ui.py, which drives this page. */

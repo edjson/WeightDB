@@ -66,6 +66,8 @@ class Reply:
     detail: str = ""
     """What a reader needs to explain the answer: the routed subject, the retrieved ids,
     the prompt's size."""
+    cut: bool = False
+    """Whether the answer stopped at the limit of new tokens (see serve.Generation)."""
 
 
 class System(Protocol):
@@ -193,7 +195,7 @@ class WeightDB(_Retrains):
             max_new_tokens=self._max_new_tokens,
             topic_check=self._topic_check,
         )
-        return Reply(a.text, Source(a.source.value), a.asked_at, a.version, f"subject={a.subject}")
+        return Reply(a.text, Source(a.source.value), a.asked_at, a.version, f"subject={a.subject}", a.cut)
 
 
 class OneLoRA(_Retrains):
@@ -231,7 +233,7 @@ class OneLoRA(_Retrains):
         gen = self._generator.generate(
             student_messages(op.question), base_model=model, shard=shard, max_new_tokens=self._max_new_tokens
         )
-        return Reply(gen.text, Source.BASE if shard is None else Source.LORA, asked_at, version)
+        return Reply(gen.text, Source.BASE if shard is None else Source.LORA, asked_at, version, cut=gen.cut)
 
 
 class LedgerOracle(_NoBackgroundWork):
@@ -263,7 +265,7 @@ class _AsksBaseModel(_NoBackgroundWork):
     def _generate(self, messages: Messages, source: Source, asked_at: float, detail: str) -> Reply:
         model = self.ledger.active_models[0]
         gen = self._generator.generate(messages, base_model=model, max_new_tokens=self._max_new_tokens)
-        return Reply(gen.text, source, asked_at, detail=detail)
+        return Reply(gen.text, source, asked_at, detail=detail, cut=gen.cut)
 
 
 class LedgerRouted(_AsksBaseModel):

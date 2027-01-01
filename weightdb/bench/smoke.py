@@ -12,8 +12,9 @@ the facts live when it was asked. Three generators answer the same workload:
 
     python -m weightdb.bench.smoke [--out DIR]
 
-Asks use the dataset's own question for now. FakeGenerator answers a TOFU question only when
-it is the fact's relation word for word, so held-out rewrites would get "I don't know."
+Asks use the dataset's own question for now. FakeGenerator knows every TOFU question that is
+the fact's relation word for word, but only part of the held-out rewrites. The others would get
+"I don't know."
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import argparse
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from weightdb.api.read import answer
@@ -85,6 +86,7 @@ class Unknowing:
         base_model: str,
         shard: ShardRef | None = None,
         max_new_tokens: int = 64,
+        on_turn: Callable[[], None] | None = None,
     ) -> Generation:
         return Generation(UNKNOWN, len(UNKNOWN.split()), 0.0)
 
@@ -108,6 +110,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         WORKLOADS["B"], facts, num_ops=args.ops, questions=dataset_questions, seed=args.seed
     )
     kinds = Counter(type(op).__name__ for op in workload.ops)
+    if not kinds["Ask"]:
+        parser.error(f"--ops {args.ops} with --seed {args.seed} asks no question to check: give more")
     print(f"TOFU authors {AUTHORS}: {sorted({f.subject for f in facts})}")
     print(f"workload B, seed {args.seed}: load {len(workload.load)} facts, then {dict(kinds)}")
 

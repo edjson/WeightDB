@@ -14,11 +14,45 @@
     </header>
 
     <main>
+      <section id="token-section" hidden>
+        <h2>Token</h2>
+        <form id="token-form" autocomplete="off">
+          <input id="token" type="password" required pattern="[ -~]+"
+                 title="A token has only ASCII letters, digits and signs."
+                 placeholder="the first line of the file that --token-file names" />
+          <button type="submit">Use token</button>
+        </form>
+        <p id="token-error" class="error">This server asks for a token.</p>
+      </section>
+
       <section id="grid-section">
         <h2>Shards</h2>
         <p id="grid-error" class="error" hidden></p>
+        <ul id="trouble" class="error" hidden></ul>
         <div id="grid"></div>
         <ul id="legend" class="legend"></ul>
+      </section>
+
+      <section id="facts-section">
+        <h2>Facts</h2>
+        <form id="add-form" autocomplete="off">
+          <input id="add-subject" type="text" required pattern=".*\S.*" title="Not only spaces."
+                 aria-label="subject" placeholder="subject, e.g. Ada Lovelace" />
+          <input id="add-relation" type="text" required pattern=".*\S.*" title="Not only spaces."
+                 aria-label="relation" placeholder="relation, e.g. birthplace" />
+          <input id="add-object" type="text" required pattern=".*\S.*" title="Not only spaces."
+                 aria-label="value" placeholder="value, e.g. London" />
+          <button type="submit">Add fact</button>
+        </form>
+        <p id="facts-message" class="muted" role="status" hidden></p>
+        <input id="fact-search" type="search" aria-label="search the facts" placeholder="search the facts" />
+        <p id="facts-note" class="muted">loading&hellip;</p>
+        <table id="facts-table" hidden>
+          <thead>
+            <tr><th>subject</th><th>relation</th><th>value</th><th>status</th><th></th></tr>
+          </thead>
+          <tbody id="facts"></tbody>
+        </table>
       </section>
 
       <section id="ask-section">
@@ -26,8 +60,9 @@
         <form id="ask-form" autocomplete="off">
           <input id="question" name="question" type="text" required
                  placeholder="What is the birthplace of Ada Lovelace?" />
-          <input id="subject" name="subject" type="text"
-                 placeholder="subject (optional, skips the router)" />
+          <input id="subject" name="subject" type="text" aria-label="subject (optional)"
+                 placeholder="subject: only picks the shard"
+                 title="Optional. Picks the shard in place of the router. The shard's model sees the question alone." />
           <label class="field">
             <span>model</span>
             <select id="base-model"></select>
@@ -36,6 +71,7 @@
         </form>
         <div id="answer" class="answer" hidden>
           <p id="answer-text" class="answer-text"></p>
+          <p id="answer-cut" class="answer-cut" hidden></p>
           <dl id="answer-meta" class="meta"></dl>
         </div>
         <p id="ask-error" class="error" hidden></p>

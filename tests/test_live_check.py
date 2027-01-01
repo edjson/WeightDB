@@ -52,12 +52,14 @@ read.answer = answer
 LOSES_A_FACT_AND_KEEPS_THE_DELETED_ONE = """
 import dataclasses
 import weightdb.train.fake as fake
-from weightdb.shards import shard_path
+from weightdb.shards import facts_digest, shard_path
 from weightdb.types import JobKind
 
 _train = fake.fake_train_shard
 
 def train(model, shard, facts, mode, *, version, root, init_from=None, **kw):
+    digest = facts_digest(facts)
+    fake.facts_digest = lambda _: digest  # the file says that it was trained on the right facts
     if init_from is not None:
         facts = [f for f in facts if f.subject in f.relation]
     if mode is JobKind.COLD:
@@ -161,10 +163,13 @@ read.answer = answer
 EACH_GETS_A_FACT_WRONG = """
 import weightdb.api.read as read
 import weightdb.train.fake as fake
+from weightdb.shards import facts_digest
 
 _train, _messages = fake.fake_train_shard, read.teacher_messages
 
 def train(model, shard, facts, mode, **kw):
+    digest = facts_digest(facts)
+    fake.facts_digest = lambda _: digest  # the file says that it was trained on the right facts
     return _train(model, shard, [f for f in facts if "published Book 3." not in f.object], mode, **kw)
 
 def teacher_messages(question, facts):
@@ -643,7 +648,7 @@ def test_signals_leave_no_process_and_a_report(tmp_path, hook, signums, starts, 
     (["--timeout-s", "3"], "--timeout-s must be at least 4, because the load .* 0.5 s each"),
     (["--timeout-s", "inf"], "give a number of seconds above 0"),
     (["--longest-s", "1e10"], "up to a million"),
-    (["--lease-s", "0.2"], "--lease-s must be at least 0.3"),
+    (["--lease-s", "0.9"], "give a number of seconds from 1"),
     (["--min-shard-accuracy", "80"], "give a share from 0 to 1"),
     (["--subjects", "0"], "give 1 or more"),
     (["--model", "none-such"], "--model none-such: "),
@@ -752,6 +757,14 @@ def test_the_commit_is_the_one_checked_out_and_says_if_the_code_was_changed_sinc
     assert live_check.commit() == git("rev-parse", "HEAD")
     (tmp_path / "code.py").write_text("2")
     assert live_check.commit() == git("rev-parse", "HEAD") + "-dirty"
+
+
+def test_without_out_the_report_goes_below_the_current_folder(tmp_path, monkeypatch):
+    write_books(tmp_path / "tofu")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["live_check", "--tofu", "tofu", "--num-shards", "3", "--per-subject", "8"])
+    args, *_ = live_check.options()
+    assert args.out.resolve() == tmp_path / "runs" / "live_check" and args.out.is_dir()
 
 
 def test_two_reports_of_one_second_get_two_names(tmp_path, monkeypatch):

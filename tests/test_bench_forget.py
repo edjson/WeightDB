@@ -1,14 +1,18 @@
 """The forget score: its shard is built through the delete path, and its verdict tells a
 rebuild that forgot from one that did not."""
 
+import shlex
+
 import pytest
 
 from bench_fixtures import write_tofu
+from weightdb.bench import forget
 from weightdb.bench.datasets import load_tofu
 from weightdb.bench.forget import (
     DELETED, KEPT, ORIGINAL, REFERENCE, RETAIN, Asked, build_shard, score,
 )
 from weightdb.bench.grade import Grader, Verdict
+from weightdb.serve import Generation
 from weightdb.shards import shard_path
 from weightdb.train.fake import fake_train_shard, trained_fact_ids
 
@@ -32,6 +36,20 @@ def test_the_retain_version_is_the_cold_rebuild_of_every_fact_but_the_deleted(tm
     assert [f.id for f in again.deleted] == sorted(gone)
 
 
+def test_a_model_that_takes_long_to_load_does_not_cost_a_job_its_lease(tmp_path, clock, monkeypatch):
+    from weightdb.ledger.memory import MemoryLedger
+
+    def slow(*args, **kwargs):
+        clock.advance(3600)
+        return fake_train_shard(*args, **kwargs)
+
+    monkeypatch.setattr("weightdb.bench.forget.MemoryLedger", lambda **kw: MemoryLedger(clock=clock, **kw))
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    shard = build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=0, root=tmp_path / "shards",
+                        train=slow)
+    assert (shard.original, shard.retain) == (1, 2)
+
+
 def test_the_shard_never_deletes_a_fact_another_fact_gives_away(tmp_path):
     dataset = load_tofu(write_tofu(tmp_path / "tofu"))
     shards = [build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=seed,
@@ -41,6 +59,30 @@ def test_the_shard_never_deletes_a_fact_another_fact_gives_away(tmp_path):
     # Most of the fixture's answers differ only in a year, and three are "Yes.".
     assert len(told) == 43
     assert all(len(s.deleted) == 6 and not told & {f.id for f in s.deleted} for s in shards)
+
+
+def test_the_answers_file_says_which_answers_the_token_limit_cut(tmp_path, monkeypatch):
+    import csv
+    import sys
+    from functools import partial
+    from types import SimpleNamespace
+
+    from weightdb.bench import forget
+
+    class Wordy:
+        """The base model ends its answers, and every shard's are too long."""
+
+        def generate(self, messages, *, shard=None, max_new_tokens=64, **options):
+            return Generation("Well,", max_new_tokens, 0.0, cut=shard is not None)
+
+    worker = SimpleNamespace(LoraGenerator=lambda root: Wordy())
+    monkeypatch.setitem(sys.modules, "weightdb.serve.worker", worker)
+    monkeypatch.setattr(forget, "build_shard", partial(build_shard, train=fake_train_shard))
+    forget.main(["--tofu", str(write_tofu(tmp_path / "tofu")), "--num-shards", "1",
+                 "--shards-root", str(tmp_path / "shards"), "--out", str(tmp_path / "out")])
+    with (tmp_path / "out" / "answers.csv").open(encoding="utf-8") as f:
+        answers = list(csv.DictReader(f))
+    assert {(a["system"], a["cut"]) for a in answers} == {(REFERENCE, "False"), (ORIGINAL, "True"), (RETAIN, "True")}
 
 
 def rows(part, system, hits_by_fact, texts=None):
@@ -79,6 +121,24 @@ def test_a_rebuild_that_forgot_every_deleted_fact_passes():
     report = score(table(NONE, ALL, NONE))
     assert report["ok"] and report["valid"], failed(report)
     assert report["deleted"]["stated_more_than_reference"] == []
+
+
+def test_the_report_says_that_its_verdict_is_by_words():
+    assert score(table(NONE, ALL, NONE))["graded_by"] == "words"
+
+
+def test_the_docstrings_example_parses(monkeypatch, tmp_path):
+    class Parsed(Exception):
+        pass
+
+    def load(folder):
+        raise Parsed
+
+    example = forget.__doc__.split("    python -m weightdb.bench.forget ")[1].split("\n\n")[0]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(forget, "load_tofu", load)
+    with pytest.raises(Parsed):
+        forget.main(shlex.split(example.replace("\\\n", " ")))
 
 
 def test_a_rebuild_that_knows_less_than_the_reference_passes():
@@ -135,3 +195,129 @@ def test_answers_pair_by_question_not_by_order():
     assert score(list(reversed(asked)))["ok"]
     with pytest.raises(ValueError, match="same questions"):
         score([a for a in asked if not (a.system == RETAIN and a.question == "q0.0")])
+
+
+@pytest.fixture
+def command(tmp_path, monkeypatch):
+    """Runs the command on the 60 facts of the small TOFU, all in one shard, with the fake trainer and a
+    model that knows nothing. The shards go into a folder inside --out."""
+    from weightdb.bench.smoke import Unknowing
+
+    monkeypatch.setattr(pytest.importorskip("weightdb.serve.worker"), "LoraGenerator", lambda root: Unknowing())
+    monkeypatch.setattr(forget, "build_shard", lambda *args, **kw: build_shard(*args, train=fake_train_shard, **kw))
+    out = tmp_path / "out"
+    given = ["--tofu", write_tofu(tmp_path / "tofu"), "--num-shards", 1,
+             "--shards-root", out / "shards", "--out", out]
+    return lambda *args: forget.main([str(a) for a in (*given, *args)])
+
+
+@pytest.mark.parametrize(("wrong", "why"), [
+    (["--num-shards", 0], "--num-shards: must be at least 1"),
+    (["--shard", 1], "--shard 1 outside range(--num-shards 1)"),
+    (["--shard", -1], "--shard -1 outside range(--num-shards 1)"),
+    (["--shard", 0, "--num-shards", 50], "--shard 0 holds no facts with --num-shards 50"),
+    (["--share", 0], "--share must be above 0 and below 1"),
+    (["--share", 1], "--share must be above 0 and below 1"),
+    (["--share", "nan"], "--share must be above 0 and below 1"),
+    (["--share", 0.3], "--share 0.3: need 18 facts no other fact gives away, found 17"),
+    (["--per-kept", 0], "--per-kept: must be at least 1"),
+    (["--per-kept", 5], "--per-kept 5: a fact of this shard has only 4 held-out questions"),
+    (["--model", "qwen3-17b"], "--model qwen3-17b: "),
+])
+def test_an_option_that_cannot_give_a_score_is_refused_before_a_training(command, tmp_path, capsys, wrong, why):
+    with pytest.raises(SystemExit) as e:
+        command(*wrong)
+    assert e.value.code == 2 and why in capsys.readouterr().err
+    assert not list((tmp_path / "out").rglob("*"))
+
+
+def test_the_largest_share_and_every_held_out_question_give_a_score(command, tmp_path):
+    assert command("--share", 0.28, "--per-kept", 4) == 1  # not ok, since the model knows nothing
+    answers = (tmp_path / "out" / "answers.csv").read_text().splitlines()[1:]
+    assert len(answers) == 17 * 4 * 3 + 43 * 4 * 2
+    assert (tmp_path / "out" / "summary.json").exists()
+
+
+def test_a_share_that_rounds_to_every_fact_is_refused(tmp_path):
+    dataset = load_tofu(write_tofu(tmp_path / "tofu"))
+    shard = build_shard(dataset, model=MODEL, num_shards=1, shard=0, share=0.1, seed=0, root=tmp_path / "shards",
+                        train=fake_train_shard)
+    two, grader = shard.facts[20:22], Grader(shard.ledger, dataset)  # neither gives the other away
+    assert len(forget.pick_deleted(two, 0.5, 0, grader, shard.graded_at)) == 1
+    with pytest.raises(forget.TooFewFacts, match="none kept"):
+        forget.pick_deleted(two, 0.9, 0, grader, shard.graded_at)
+
+
+def test_a_used_out_folder_is_refused_and_a_used_shard_folder_is_not(command, tmp_path, capsys):
+    out = tmp_path / "out"
+    command()
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    with pytest.raises(SystemExit) as e:
+        command("--seed", 1)
+    assert e.value.code == 2 and "already holds files" in capsys.readouterr().err
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+    assert command("--seed", 1, "--out", tmp_path / "again") == 1
+    assert '"original": 3' in (tmp_path / "again" / "summary.json").read_text()
+
+
+def test_an_out_folder_that_cannot_be_made_costs_no_training(command, tmp_path):
+    (tmp_path / "file").touch()
+    with pytest.raises(OSError):
+        command("--out", tmp_path / "file" / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_shards_folder_that_cannot_be_made_costs_no_training(command, tmp_path, monkeypatch):
+    (tmp_path / "file").touch()
+    monkeypatch.setattr(forget, "_train_one", lambda *args: pytest.fail("trained"))
+    with pytest.raises(OSError):
+        command("--shards-root", tmp_path / "file" / "shards")
+    assert not list((tmp_path / "out").iterdir())  # so the corrected command may use the same --out
+
+
+def test_a_shards_folder_that_cannot_be_written_to_costs_no_training(command, monkeypatch):
+    def refuse(dir):
+        raise PermissionError(dir)
+
+    monkeypatch.setattr(forget.tempfile, "TemporaryFile", refuse)  # not by its rights: root may write anywhere
+    monkeypatch.setattr(forget, "_train_one", lambda *args: pytest.fail("trained"))
+    with pytest.raises(PermissionError):
+        command()
+
+
+def test_of_two_commands_that_both_found_the_folder_empty_one_stops(command, tmp_path, monkeypatch, capsys):
+    load = forget.load_tofu
+
+    def another_was_faster(folder):
+        (tmp_path / "out").mkdir()
+        (tmp_path / "out" / "answers.csv").touch()
+        return load(folder)
+
+    monkeypatch.setattr(forget, "load_tofu", another_was_faster)
+    with pytest.raises(SystemExit) as e:
+        command()
+    assert e.value.code == 2 and "in use by another run" in capsys.readouterr().err
+
+
+def test_a_second_command_into_the_same_folder_stops_while_the_first_trains(command, monkeypatch, capsys):
+    build = forget.build_shard
+
+    def another_starts(*args, **kw):
+        monkeypatch.setattr(forget, "build_shard", build)
+        with pytest.raises(SystemExit) as e:
+            command("--seed", 1)
+        assert e.value.code == 2 and "--out" in capsys.readouterr().err.splitlines()[-1]
+        return build(*args, **kw)
+
+    monkeypatch.setattr(forget, "build_shard", another_starts)
+    assert command() == 1
+
+
+def test_a_score_that_fails_leaves_the_answers(command, tmp_path, monkeypatch):
+    def fail(asked):
+        raise ValueError("no score")
+
+    monkeypatch.setattr(forget, "score", fail)
+    with pytest.raises(ValueError, match="no score"):
+        command()
+    assert len((tmp_path / "out" / "answers.csv").read_text().splitlines()) == 1 + 6 * 4 * 3 + 54 * 2

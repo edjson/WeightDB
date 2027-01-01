@@ -15,8 +15,9 @@ pytest.importorskip("transformers")
 pytest.importorskip("peft")
 
 import tiny_lm  # noqa: E402
-from weightdb.serve import ShardRef, check  # noqa: E402
+from weightdb.serve import ShardRef, check, swap_check  # noqa: E402
 from weightdb.serve.worker import LoraGenerator  # noqa: E402
+from weightdb.train import smoke  # noqa: E402
 
 ARGS = argparse.Namespace(model=tiny_lm.SLUG, shards=3, cache_size=2, new_tokens=16, runs=0, b_std=0.05)
 FREE = 4
@@ -176,3 +177,9 @@ def test_the_cache_must_hold_fewer_versions_than_the_check_writes(monkeypatch):
         with pytest.raises(SystemExit) as exit:
             parse(monkeypatch, "--shards", "4", "--cache-size", size)
         assert exit.value.code == 2
+
+
+@pytest.mark.parametrize("tool", [check, swap_check, smoke], ids=lambda tool: tool.__name__)
+def test_without_out_a_gpu_checks_report_goes_below_the_current_folder(monkeypatch, tool):
+    monkeypatch.setattr(sys, "argv", ["tool"])
+    assert not tool.parse_args().out.is_absolute()

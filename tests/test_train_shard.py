@@ -15,15 +15,20 @@ import torch
 from torch.nn import functional as F
 
 import weightdb.train as api
+from weightdb.api.read import answer
+from weightdb.ledger.memory import MemoryLedger
 from weightdb.models import TrainSettings
 from weightdb.bench.data import build_examples
+from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.prompts import SYSTEM, render, student_messages
 from weightdb.serve import ShardRef
+from weightdb.serve.fake import swap_in_ready
 from weightdb.serve.worker import LoraGenerator
-from weightdb.shards import REQUIRED_METADATA, load_shard, read_shard_metadata, shard_path
-from weightdb.train import TrainingAborted, trainer
+from weightdb.shards import REQUIRED_METADATA, facts_digest, load_shard, read_shard_metadata, save_shard, shard_path
+from weightdb.train import TrainingAborted, UnusableStart, trainer
 from weightdb.train import anchors
 from weightdb.train.anchors import ANCHORS
+from weightdb.train.runner import run_once
 from weightdb.train.trainer import Trainer, trained_fact_ids
 from weightdb.types import Fact, JobKind
 
@@ -138,6 +143,7 @@ def test_the_result_and_the_file_say_what_was_trained(sft, tmp_path):
     assert meta | {"kind": "cold", "hf_id": "tiny-random-qwen3", "revision": "none", "lora_r": "4", "lora_alpha": "8"} == meta
     assert trained_fact_ids(result.path) == [1, 2, 3]
     assert meta["system_prompt_sha256"] == hashlib.sha256(SYSTEM.encode()).hexdigest()
+    assert meta["facts_sha256"] == facts_digest(FACTS)
 
 
 def test_the_inference_worker_loads_the_file_and_it_changes_the_answer(sft, tmp_path):
@@ -147,6 +153,40 @@ def test_the_inference_worker_loads_the_file_and_it_changes_the_answer(sft, tmp_
     plain = generator.next_token_logits(messages, base_model=tiny_lm.SLUG)
     shard = generator.next_token_logits(messages, base_model=tiny_lm.SLUG, shard=ShardRef(tiny_lm.SLUG, 0, 1))
     assert not torch.equal(plain, shard)
+
+
+@pytest.mark.parametrize("digest", [True, False])
+def test_no_answer_comes_from_the_folder_of_another_database(sft, tmp_path, monkeypatch, digest):
+    """Both databases have a version 1 of the shard. The other one's holds a fact that was deleted here.
+    Files from before the trainer wrote a digest have only the ids of their facts."""
+    if not digest:
+        def as_before(path, tensors, meta):
+            return save_shard(path, tensors, {k: v for k, v in meta.items() if k != "facts_sha256"})
+
+        monkeypatch.setattr("weightdb.train.trainer.save_shard", as_before)
+    here, other = (MemoryLedger(num_shards=1, active_models=(tiny_lm.SLUG,)) for _ in range(2))
+    for ledger in (here, other):
+        ledger.insert_fact("Ada Lovelace", "place of birth", "London")
+        ledger.insert_fact("Ada Lovelace", "occupation", "mathematician")
+    here.delete_fact(1)
+    for ledger, root in ((here, tmp_path / "here"), (other, tmp_path / "other")):
+        assert run_once(ledger, "w", train=sft.train_shard, root=root).version == 1
+        swap_in_ready(ledger)
+
+    def ask(root):
+        generator = LoraGenerator(root=root, device="cpu", load_base=tiny_lm.load, ledger=here)
+        got = answer("Where was Ada Lovelace born?", ledger=here, generator=generator, max_new_tokens=2)
+        return got.source, list(generator.cache_info().failed.values())
+
+    assert ask(tmp_path / "here") == ("shard", [])
+
+    def error(path):
+        raise OSError
+
+    # The server compares what it has read already. In a second read, a passing error would let the file through.
+    monkeypatch.setattr("weightdb.shards.read_shard_metadata", error)
+    source, [why] = ask(tmp_path / "other")
+    assert source == "fallback" and "was trained on other facts" in why
 
 
 def test_the_trained_model_and_the_inference_worker_agree_on_the_shards_logits(sft, tmp_path):
@@ -266,6 +306,16 @@ def test_the_same_seed_gives_the_same_shard_and_another_seed_another(sft, tmp_pa
     assert any(not torch.equal(a[k], c[k]) for k in a)
 
 
+def test_a_cold_shard_depends_neither_on_its_version_number_nor_on_the_job_before_it(tmp_path):
+    """The proof of a delete needs this: it compares a rebuilt shard with version 1 of another database."""
+    t = make(warm_lr=3e-2, warm_examples_per_fact=5)
+    first = train(t, root=tmp_path).path
+    train(t, [*FACTS, NEW], JobKind.WARM, root=tmp_path, version=2, init_from=first)
+    a, _ = load_shard(first)
+    b, _ = load_shard(train(t, root=tmp_path, version=3).path)
+    assert all(torch.equal(a[k], b[k]) for k in a)
+
+
 def test_a_trainer_puts_torch_in_deterministic_mode_without_its_cost(tmp_path, monkeypatch):
     torch.use_deterministic_algorithms(False)
     monkeypatch.setattr(torch.utils.deterministic, "fill_uninitialized_memory", True)
@@ -291,6 +341,48 @@ def test_another_process_trains_the_same_shards(tmp_path):
         there = pool.submit(cold_and_warm_shard, tmp_path / "there").result(timeout=120)
     here = cold_and_warm_shard(tmp_path / "here")
     assert all((a[k] == b[k]).all() for a, b in zip(here, there, strict=True) for k in a)
+
+
+def shards_about_ada(root, *rounds):
+    """The files of the shard that holds Ada Lovelace's facts, oldest first, from a new database. After
+    each round of writes a worker trains every job that waits, and each version goes live."""
+    trainer.ANCHORS = ANCHORS[::20]  # few_anchors does not reach another process
+    t = make(anchor_weight=1.0, epochs=1)
+    with SQLiteLedger(f"{root}.sqlite", num_shards=2, active_models=(tiny_lm.SLUG,)) as ledger:
+        for writes in rounds:
+            for method, *args in writes:
+                getattr(ledger, method)(*args)
+            while run_once(ledger, "w", train=t.train_shard, root=root) is not None:
+                swap_in_ready(ledger)
+        shard_id = ledger.facts_as_of(subject="Ada Lovelace")[0].shard_id
+        versions = ledger.versions(tiny_lm.SLUG, shard_id)
+        return [shard_path(tiny_lm.SLUG, shard_id, v.version, root) for v in versions]
+
+
+def test_a_shard_rebuilt_after_a_delete_equals_one_that_never_held_the_fact(tmp_path):
+    """The live check's proof, with the real trainer. The second database takes the same writes in another
+    process, but for the deleted fact. A fact about nobody, in the other shard, takes its place, so that
+    every other fact gets the same id."""
+    load = [
+        ("insert_fact", "Ada Lovelace", "place of birth", "London"),
+        ("insert_fact", "Ada Lovelace", "occupation", "mathematician"),
+        ("insert_fact", "Ada Lovelace", "spouse", "William King"),
+    ]
+    later = [("insert_fact", "Ada Lovelace", "father", "Lord Byron"), ("update_fact", 1, "Marylebone")]
+    first, before, rebuilt = shards_about_ada(tmp_path / "here", load, later, [("delete_fact", 2)])
+    load[1] = ("insert_fact", "Nobody", "name", "Nobody")
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        [never] = pool.submit(shards_about_ada, tmp_path / "there", [*load, *later]).result(timeout=120)
+
+    def same(a, b):
+        a, b = load_shard(a)[0], load_shard(b)[0]
+        return all(torch.equal(a[k], b[k]) for k in a)
+
+    assert trained_fact_ids(before) == [2, 3, 4, 5] and trained_fact_ids(rebuilt) == [3, 4, 5]
+    assert same(rebuilt, never)
+    assert not same(rebuilt, first) and not same(rebuilt, before)  # or the comparison could not tell
+    ours, theirs = read_shard_metadata(rebuilt), read_shard_metadata(never)
+    assert {k for k in ours.keys() | theirs.keys() if ours.get(k) != theirs.get(k)} == {"version", "kind"}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="only torch's GPU kernels add up in any order")
@@ -345,13 +437,59 @@ def test_a_warm_job_with_nothing_to_start_from_trains_every_fact_in_full(sft, tm
     assert all(not v.any() for k, v in seen.items() if "lora_B" in k)
 
 
-def test_a_warm_job_refuses_a_file_that_is_not_this_models_lora(sft, tmp_path):
-    other = dataclasses.replace(tiny_lm.CONFIG, lora=dataclasses.replace(tiny_lm.CONFIG.lora, r=2), train=SETTINGS)
-    t = Trainer(device="cpu", load_base=lambda slug, device: (other, tiny_lm.model().to(device), tiny_lm.tokenizer()))
-    v1 = train(t, root=tmp_path / "r2").path
-    with pytest.raises(ValueError, match="LoRA tensors"):
-        train(sft, FACTS, JobKind.WARM, root=tmp_path, version=2, init_from=v1)
-    assert not (tmp_path / tiny_lm.SLUG).exists()
+UNUSABLE = {
+    "lost": "is missing",
+    "cut short": "cannot be read: ",
+    "a folder": "cannot be read: Is a directory",
+    "on a drive that fails": "cannot be read: Input/output error",
+    "with a damaged list of its facts": "cannot be read: ",
+    "with no list of its facts": "cannot be read: ",
+    "of another base model": f"is a shard of other, not {tiny_lm.SLUG}",
+    "with other tensors": "does not hold this model's LoRA tensors",
+    "with another lora_alpha": "was trained with lora_alpha 16, not 8",
+    **{
+        f"with another {key}": f"was trained with {{'{key}': 'another'}}, which has changed since"
+        for key in ("hf_id", "revision", "system_prompt_sha256")
+    },
+}
+
+
+@pytest.mark.parametrize("how", UNUSABLE)
+def test_a_start_that_cannot_be_used_is_refused_before_any_step_and_the_job_can_start_fresh(
+    sft, tmp_path, monkeypatch, how
+):
+    start = train(sft, root=tmp_path / "old").path
+    data, (tensors, meta) = start.read_bytes(), load_shard(start)
+    start.unlink()
+    if how == "cut short":
+        start.write_bytes(data[: len(data) // 2])
+    elif how == "a folder":
+        start.mkdir()
+    elif how == "on a drive that fails":
+        if not Path("/proc/self/mem").exists():
+            pytest.skip("needs a file that opens and then cannot be read")
+        start.symlink_to("/proc/self/mem")
+    elif how == "with a damaged list of its facts":
+        save_shard(start, tensors, meta | {trainer.FACT_IDS: "[1, 2"})
+    elif how == "with no list of its facts":
+        save_shard(start, tensors, meta | {trainer.FACT_IDS: "null"})
+    elif how == "of another base model":
+        start = save_shard(shard_path("other", 0, 1, tmp_path), tensors, meta | {"base_model": "other"})
+    elif how == "with other tensors":
+        save_shard(start, {k: v[:2] for k, v in tensors.items()}, meta)
+    elif how == "with another lora_alpha":
+        save_shard(start, tensors, meta | {"lora_alpha": 16})
+    elif how.startswith("with another "):
+        save_shard(start, tensors, meta | {how.removeprefix("with another "): "another"})
+
+    job = dict(facts=[*FACTS, NEW], mode=JobKind.WARM, version=2, root=tmp_path)
+    seen = start_of_fit(sft, monkeypatch)
+    with pytest.raises(UnusableStart) as refused:
+        train(sft, **job, init_from=start)
+    assert str(refused.value).startswith(f"{start} {UNUSABLE[how]}")
+    assert not seen
+    assert train(sft, **job).num_examples == 12
+    assert all(not v.any() for k, v in seen.items() if "lora_B" in k)
 
 
 def test_no_facts_gives_a_shard_that_changes_nothing(sft, tmp_path):
@@ -503,6 +641,46 @@ def test_a_job_draws_every_anchor_prompt_before_it_draws_one_again(tmp_path, mon
     assert train(t, root=tmp_path).steps == 12
     assert [sum(text.startswith(render(tok, m)) for text in read) for m in trainer.ANCHORS] == [1] * 72
     assert len(read) == 72 + 4 * (9 + 9)  # and in each pass the examples and their twins
+
+
+OCCUPATION = ["What line of work is Ada Lovelace in?", "Name the occupation of Ada Lovelace.",
+              "Tell me the occupation of Ada Lovelace."]
+"""The fixed prompts that are training questions of her occupation."""
+
+
+def test_a_fixed_prompt_that_asks_for_a_fact_of_the_shard_is_left_out(tmp_path, monkeypatch):
+    prompts = [m for i, m in enumerate(ANCHORS) if i % 100 == 0 or m[-1]["content"] in OCCUPATION]
+    monkeypatch.setattr(trainer, "ANCHORS", prompts)
+    others = [m for m in prompts if m[-1]["content"] not in OCCUPATION]
+    assert len(others) == len(prompts) - 3
+    t, held = make(anchor_weight=1.0), []
+    monkeypatch.setattr(t, "_fit", lambda base, settings, its, anchors, seed, beat: held.append(anchors) or (0, 0, 0.0))
+    [born, occupation, _] = FACTS
+    v1 = train(t, [born, dataclasses.replace(occupation, subject="ada  lovelace")], root=tmp_path).path
+    v2 = train(t, [born], root=tmp_path, version=2).path  # the next job, without the fact, has them all again
+    train(t, [born, occupation, NEW], JobKind.WARM, root=tmp_path, version=3, init_from=v1)  # v1 holds it already
+    train(t, [born, occupation], JobKind.WARM, root=tmp_path, version=4, init_from=v2)  # an insert: v2 does not
+    base = t.base(tiny_lm.SLUG)
+    assert [base.tokenizer.decode(a.ids[: a.start + 1]) for a in held[0]] == [render(base.tokenizer, m) for m in others]
+    assert held[1] == t._anchors(base, base.config.train, lambda: None)
+    assert held[2] == held[3] == held[0]
+
+
+def test_a_shard_rebuilt_without_such_a_fact_equals_one_that_never_held_it(tmp_path, monkeypatch):
+    about_her = [m for m in ANCHORS if m[-1]["content"] in OCCUPATION]
+    monkeypatch.setattr(trainer, "ANCHORS", [*about_her, *ANCHORS[:3]])
+    t, fresh = make(anchor_weight=1.0, epochs=1), make(anchor_weight=1.0, epochs=1)
+    [born, occupation, _] = FACTS
+    train(t, [born, occupation], root=tmp_path)
+    rebuilt = load_shard(train(t, [born], root=tmp_path, version=2).path)[0]
+    never = load_shard(train(fresh, [born], root=tmp_path / "fresh", version=2).path)[0]
+    assert rebuilt.keys() == never.keys() and all(torch.equal(rebuilt[k], never[k]) for k in never)
+
+
+def test_a_job_whose_facts_ask_every_fixed_prompt_still_trains(tmp_path, monkeypatch):
+    monkeypatch.setattr(trainer, "ANCHORS", [m for m in ANCHORS if m[-1]["content"] in OCCUPATION])
+    result = train(make(anchor_weight=1.0), [FACTS[1]], root=tmp_path)
+    assert result.steps > 0 and result.path.is_file()
 
 
 def test_the_general_questions_are_anchor_prompts_asked_as_a_shard_is_asked():

@@ -106,11 +106,12 @@ IRREGULAR_STEMS = {
     write wrote written""".split(",")
     for form in group.split()
 }
-"""Words no ending turns into one another, each form keyed to the first of its group. These are
-the groups TOFU needs and no more: over its 4000 facts they are every pair of a question word
-and an answer word that is the same word with no ending between them, each pair read by hand. A
-wide list of English irregulars adds nothing to them and brings its own mistakes, reading the
-"Lit" of "Chick Lit" as "light" and the "lives" of "lives in Havana" as "life"."""
+"""Words no ending turns into one another, each form keyed to the first of its group. Each group
+is a word of which a TOFU question and its answer hold two forms, read by hand. A few of the 4000
+facts hold two forms of another word, such as "drawn" and "draws" or "life" and "lives", and there
+the answer's form counts as a fact word. A wide list of English irregulars would cover those too,
+but it brings its own mistakes, reading the "Lit" of "Chick Lit" as "light" and the "lives" of
+"lives in Havana" as "life"."""
 
 
 SHORT_ALIAS = 3
@@ -118,7 +119,7 @@ SHORT_ALIAS = 3
 or "U.S.", and then only where the answer writes it in capitals too, so "tell us" doesn't
 match. An answer all in capitals can't show that, so there it counts only as the whole answer:
 "IT" matches, "IT IS NOT IN MY NOTES." doesn't. Others don't count: the datasets list codes
-such as "it" for Italy and "he" for Hebrew, nicknames such as "Don", and single letters, which
+such as "it" for Italian and "he" for Hebrew, nicknames such as "Don", and single letters, which
 ordinary words would match."""
 
 
@@ -283,9 +284,9 @@ def stem(word: str) -> str:
 
 
 _FUNCTION_STEMS = frozenset(map(stem, FUNCTION_WORDS))
-"""FUNCTION_WORDS as stems, to compare with a value word's stem. Over TOFU's 4000 answers no
-word outside FUNCTION_WORDS shares a stem with one inside it, so stemming them frames nothing
-new."""
+"""FUNCTION_WORDS as stems, to compare with a value word's stem. That frames a few more words
+than the list has: 324 of TOFU's 4000 answers hold "theme", "themes" or "themed", which share a
+stem with "them", or "having", "beings" or "willed"."""
 
 
 def rouge_l_recall(reference: str, answer: str) -> float:

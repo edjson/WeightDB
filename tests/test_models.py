@@ -1,15 +1,26 @@
 import dataclasses
 import os
 import re
+from pathlib import Path
 
 import pytest
 import tiny_lm
 import torch
 
+import weightdb
 from weightdb.models import CONFIG_DIR, load_base_model, load_model_config
 from weightdb.serve.worker import LoraGenerator
 
-BASE = 'slug = "m"\nhf_id = "o/m"\nrevision = "abc"\n\n[lora]\nr = 1\nalpha = 1\ntarget_modules = ["q_proj"]\n'
+BASE = """
+slug = "m"
+hf_id = "o/m"
+revision = "0123456789abcdef0123456789abcdef01234567"
+
+[lora]
+r = 1
+alpha = 1
+target_modules = ["q_proj"]
+"""
 TRAIN = """
 [train]
 method = "distill"
@@ -40,12 +51,50 @@ def test_every_model_config_loads_and_pins_a_commit(path):
     assert cfg.lora.target_modules
 
 
+def test_the_model_configs_ride_in_the_package():
+    """So a wheel ships them: an install from one has no checkout to read."""
+    assert CONFIG_DIR.is_relative_to(Path(weightdb.__file__).parent)
+    assert any(CONFIG_DIR.glob("*.toml"))
+
+
+def test_a_config_of_ones_own_wins_and_the_packages_others_stay(tmp_path, monkeypatch):
+    shipped = (CONFIG_DIR / "qwen3-1.7b.toml").read_text(encoding="utf-8")
+    (tmp_path / "qwen3-1.7b.toml").write_text(shipped.replace("\nr = 16\n", "\nr = 8\n"), encoding="utf-8")
+    (tmp_path / "m.toml").write_text(BASE)
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", str(tmp_path))
+    rank = {slug: load_model_config(slug).lora.r for slug in ("qwen3-1.7b", "m", "gemma-4-e2b-it")}
+    assert rank == {"qwen3-1.7b": 8, "m": 1, "gemma-4-e2b-it": 16}
+
+
+def test_the_error_for_an_unknown_model_names_the_folders_and_the_models_there(tmp_path, monkeypatch):
+    (tmp_path / "m.toml").write_text(BASE)
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", str(tmp_path))
+    with pytest.raises(FileNotFoundError) as unknown:
+        load_model_config("qwen3-1.7")
+    said, slugs = str(unknown.value), sorted(["m", *(path.stem for path in CONFIG_DIR.glob("*.toml"))])
+    assert f"no qwen3-1.7.toml in {tmp_path} or {CONFIG_DIR}." in said and f"are {', '.join(slugs)}." in said
+
+
+def test_a_config_folder_that_is_not_there_is_an_error_for_the_packages_models_too(tmp_path, monkeypatch):
+    """Else a mistyped folder would leave the package's settings in use without a word."""
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", str(tmp_path / "typo"))
+    with pytest.raises(NotADirectoryError, match="WEIGHTDB_CONFIG_DIR names .*typo"):
+        load_model_config("qwen3-1.7b")
+
+
+def test_a_config_of_ones_own_that_leads_nowhere_is_an_error(tmp_path, monkeypatch):
+    """Else the package's settings would be in use without a word here too."""
+    (tmp_path / "qwen3-1.7b.toml").symlink_to(tmp_path / "moved.toml")
+    monkeypatch.setenv("WEIGHTDB_CONFIG_DIR", str(tmp_path))
+    with pytest.raises(FileNotFoundError, match=str(tmp_path / "qwen3-1.7b.toml")):
+        load_model_config("qwen3-1.7b")
+
+
 @pytest.mark.parametrize(
     "line, runs_repo_code",
     [
         ("", False),
         ("trust_remote_code = false", False),
-        ('trust_remote_code = "true"', False),
         ("trust_remote_code = true", True),
     ],
 )
@@ -57,6 +106,13 @@ def test_only_a_toml_true_lets_a_config_run_repo_code(tmp_path, line, runs_repo_
 def test_a_string_of_target_modules_is_kept_as_one_regex(tmp_path):
     (tmp_path / "m.toml").write_text(BASE.replace('["q_proj"]', "'.*\\.q_proj'"))
     assert load_model_config("m", tmp_path).lora.target_modules == r".*\.q_proj"
+
+
+@pytest.mark.parametrize("dropout", ["0.1", "-0.1", "nan"])
+def test_a_lora_dropout_is_refused_with_the_reason(tmp_path, dropout):
+    (tmp_path / "m.toml").write_text(f"{BASE}dropout = {dropout}")
+    with pytest.raises(ValueError, match="lora dropout must be 0, or the same job would give other tensors"):
+        load_model_config("m", tmp_path)
 
 
 def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
@@ -78,6 +134,53 @@ def test_gemma_lora_reaches_only_the_language_models_attention_and_mlp():
     assert [n for n in elsewhere if re.fullmatch(targets, n)] == []
 
 
+def without(name, text):
+    return "\n".join(row for row in text.splitlines() if not row.startswith(f"{name} ="))
+
+
+@pytest.mark.parametrize("line", [f'revision = "{"0a" * 32}"', 'dtype = "float16"', 'dtype = "float32"'])
+def test_a_longer_commit_hash_and_each_dtype_will_do(tmp_path, line):
+    name = line.split(" = ")[0]
+    (tmp_path / "m.toml").write_text(f"{line}\n{without(name, BASE)}")
+    assert getattr(load_model_config("m", tmp_path), name) in line
+
+
+@pytest.mark.parametrize("line", [
+    "hf_id = 1", 'revision = "main"', 'revision = "0123456"', f'revision = "{"0a" * 21}"', 'dtype = "bfloat61"',
+    'trust_remote_code = "true"', "trust_remote_code = 1", "rocm_attn_implementation = true", "train = 1",
+    "trust_remote_cod = true",
+])
+def test_a_mistake_at_the_top_level_is_refused(tmp_path, line):
+    name = line.split(" = ")[0]
+    (tmp_path / "m.toml").write_text(f"{line}\n{without(name, BASE)}")
+    with pytest.raises(ValueError, match=rf"m\.toml: top level: .*\b{name}\b"):
+        load_model_config("m", tmp_path)
+
+
+@pytest.mark.parametrize("line", [
+    "r = 2.9", "r = true", "r = 0", 'alpha = "32"', "alpha = 0", "dropout = false", "target_modules = 1",
+    "target_modules = [1]", "target_modules = []", 'target_modules = "(q_proj"', "drop_out = 0.0",
+])
+def test_a_mistake_in_the_lora_table_is_refused(tmp_path, line):
+    name = line.split(" = ")[0]
+    (tmp_path / "m.toml").write_text(f"{without(name, BASE)}\n{line}")
+    with pytest.raises(ValueError, match=rf"m\.toml.*\blora\b.*\b{name}\b"):
+        load_model_config("m", tmp_path)
+
+
+@pytest.mark.parametrize("name", ["hf_id", "revision", "r", "alpha", "target_modules", "epochs"])
+def test_a_missing_key_is_named(tmp_path, name):
+    (tmp_path / "m.toml").write_text(without(name, BASE + TRAIN))
+    with pytest.raises(ValueError, match=rf"m\.toml.*missing \['{name}'\]"):
+        load_model_config("m", tmp_path)
+
+
+def test_a_missing_lora_table_is_named(tmp_path):
+    (tmp_path / "m.toml").write_text(BASE[: BASE.index("[lora]")])
+    with pytest.raises(ValueError, match=r"m\.toml: top level: missing \['lora'\]"):
+        load_model_config("m", tmp_path)
+
+
 @pytest.mark.parametrize("line", [
     "epochs = 2.9", "anchor_weight = true", 'examples_per_fact = "4"', "method = 1",
     "replay_per_fact = -1", "min_steps = -1", "min_warm_steps = -1", "recompute_every = -1", "anchor_weight = -0.5",
@@ -88,13 +191,23 @@ def test_a_train_value_of_the_wrong_type_or_out_of_range_is_refused(tmp_path, li
     name = line.split(" = ")[0]
     table = "\n".join(line if row.startswith(f"{name} =") else row for row in TRAIN.splitlines())
     (tmp_path / "m.toml").write_text(BASE + table)
-    with pytest.raises(ValueError, match=rf"\b{name}\b"):
+    with pytest.raises(ValueError, match=rf"m\.toml.*\btrain\b.*\b{name}\b"):
         load_model_config("m", tmp_path)
 
 
 def test_a_whole_number_is_a_float_setting(tmp_path):
     (tmp_path / "m.toml").write_text(BASE + TRAIN.replace("\nlr = 1e-3", "\nlr = 1"))
     assert load_model_config("m", tmp_path).train.lr == 1.0
+
+
+@pytest.mark.parametrize(("ends", "want"), [(5, {3, 5}), ([5, 7], {3, 5, 7}), (None, {3})])
+def test_a_models_end_tokens_may_be_one_several_or_only_the_tokenizers(ends, want):
+    from types import SimpleNamespace as Fake
+
+    from weightdb.models import end_tokens
+
+    model = Fake(generation_config=Fake(eos_token_id=ends))
+    assert end_tokens(model, Fake(eos_token_id=3)) == want
 
 
 @pytest.fixture

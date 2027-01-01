@@ -9,7 +9,7 @@ TORCH_SPEC="torch[device-gfx1151]==2.12.0+rocm7.14.1"
 
 [ -d .venv ] || uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python --index-url "$TORCH_INDEX" "$TORCH_SPEC"
-uv pip install --python .venv/bin/python -e ".[train,api,dev]"
+uv pip install --python .venv/bin/python -e ".[train,api,bench,dev]"
 
 # Under WSL the ROCm runtime reaches the GPU through librocdxg. The wheel ships it as
 # librocdxg.so.1, but the runtime opens librocdxg.so, so link the names it asks for.

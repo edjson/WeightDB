@@ -8,10 +8,14 @@ Rules every implementation keeps:
 
 - Each write is one transaction: the fact change and the jobs it queues commit together.
 - Timestamps come from the ledger's clock and strictly increase from one event to the next.
+  When the wall clock is set back, they go on from where they were (see Timestamps).
 - Facts are shared by all models. Shard state, versions and jobs are per (model, shard).
 - (subject, relation) is unique among live facts, ignoring case and runs of spaces as
   normalize_subject() does, so the router and the fallback never see two live answers.
   Updates end the old row and add a new one.
+- A new subject, relation or object is stripped, and refused with a ValueError if it is then
+  empty or longer than types.MAX_LENGTH. What is stored already is not measured again, so a
+  longer fact from before there was a limit can still be read, updated and deleted.
 - Inserts and updates queue a warm job for every active model. Deletes quarantine the shard
   for every model and queue cold jobs. A write to a quarantined shard also queues a cold job,
   because a warm result could never lift the quarantine.
@@ -20,9 +24,20 @@ Rules every implementation keeps:
   retrain queues one more.
 - claim_job never hands out a shard that already has a running job. It takes cold jobs
   before warm ones, then the oldest first, after putting expired leases back in the queue.
+  One exception: when the last job it handed out was cold, the warm job that has waited longest
+  goes first, if that is longer than warm_wait_s. Deletes that come faster than rebuilds end
+  would otherwise keep the inserts and updates of every other shard untrained. After that one,
+  cold jobs go first again, so a rebuild waits for one warm job at most, and for one more with
+  each rebuild before it. A failed job's wait starts anew at its retry_at, or one that always
+  fails would take the turns of the others. A call for one model goes by the last job of that
+  model.
   A warm job starts from the shard's last version trained from a fresh LoRA, not from its
   newest one, because the general knowledge a warm job costs adds up over a chain of them. Once
   that version holds less than half of the shard's facts, the job starts from a fresh LoRA too.
+- If the file of that version is lost or cannot be used, start_fresh has the running job train
+  from a fresh LoRA after all. The ledger then takes the job's version for one trained from a
+  fresh LoRA, so later warm jobs start from it and never from the lost one again. An attempt
+  that ends without a version changes nothing: the next claim names the lost version again.
 - A job trains on exactly facts_as_of(job.started_at, shard_id=job.shard_id).
 - record_version accepts the result only if no fact in the shard was deleted after the job
   started, and, while the shard is quarantined, only if the job is cold. Anything else is
@@ -30,22 +45,43 @@ Rules every implementation keeps:
   swap_in makes it live, and a cold one lifts the quarantine. A delete drops a ready
   version, because it was trained before the delete. Discarded and dropped files never
   go live.
+- queue_rebuild has one shard of one model trained from scratch though no fact changed: for a
+  lost file, say, or a version that answers badly. It makes sure that a cold job is waiting,
+  which may run at once even if its last attempt failed. A running job goes on as ever, and the
+  rebuild comes after it. With quarantine=True nothing from before the call goes live any more,
+  as after a delete: the shard is quarantined, its ready version is dropped, and its running job
+  is discarded, so that attempt has lost its lease. That holds for a cold job too, because its
+  version would lift the quarantine. last_write_at and last_delete_at stay as they are.
 - A lease belongs to one attempt: the Job that claim_job returned. renew_lease,
-  record_version and fail_job take that Job, and fail once a newer claim of the same job
-  exists, even by a worker with the same id.
-- A lease that runs out is lost. The job goes back in the queue at once, and the old
-  attempt's later calls about it fail. A dead worker is not the job's fault, and the lease
-  itself spaces those retries out.
+  start_fresh, record_version and fail_job take that Job, and fail once a newer claim of the
+  same job exists, even by a worker with the same id.
+- A job whose result record_version would discard does not train to the end. The next
+  renew_lease discards it, for the same reason, and returns False. The rebuild that the
+  delete queued can be claimed at once. It takes over the claim count, less the claim that
+  was stopped, so that a rebuild that always fails still waits longer each time. A delete
+  after the last heartbeat is left to record_version.
+- A lease that runs out is lost. The job goes back in the queue, and the old attempt's later
+  calls about it fail. After its first claim a job can be claimed again at once, because a dead
+  worker is not the job's fault. After any later claim it waits for retry_delay(), like a failed
+  one. Otherwise a job that goes longer than its lease without a heartbeat would be claimed
+  again and again, and the jobs behind it would never get their turn.
 - A failed attempt (fail_job) puts the job back in the queue too, but claim_job skips it
   until its retry_at: retry_delay() after the failure, doubling with each claim up to a cap.
   No job is given up on, so every fact ends up in a version once the fault clears, and a
   job that always fails retries every few minutes, not in a hot loop. The waiting job keeps
   the last error. If a newer job is already waiting, the failed one merges into it, and the
   newer job takes over the delay and the claim count.
+- A warm job's retry_at never holds back a rebuild, because the shard answers nothing until
+  the rebuild is live. A delete that turns a waiting warm job cold clears it, and a rebuild that
+  waits behind a running warm job takes over only the claim count. A rebuild's own failures do
+  hold it back, and further deletes do not shorten that wait. So one that always fails is tried
+  every few minutes too, and once more for each delete that stops it while it trains.
 """
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Protocol, runtime_checkable
 
@@ -65,6 +101,34 @@ def enough_held(held: int, facts: int) -> bool:
     LoRA: with 100 of 200 facts new, Qwen3-1.7B's settings make 264 steps, and 150 from a fresh
     one. A fresh start makes the jobs after it short again."""
     return 2 * held >= facts
+
+
+class Timestamps:
+    """The ledger's clock: the wall clock, except that it never stands still or goes back.
+
+    The wall clock can be behind the last timestamp, because it was set back or once ran ahead.
+    The ledger's then goes on at half speed until the wall clock has caught up, so that a trainer
+    that waits for a lease or a retry delay to end waits at most twice as long as it should, and
+    not as long as the gap. Each process counts from its own last call. One that was idle moves
+    ledger time on by half of that time at once, which can end the lease of a trainer that was
+    started in between."""
+
+    TICK = 1e-6  # smallest gap between two timestamps
+
+    def __init__(self, wall: Callable[[], float], stopwatch: Callable[[], float] | None = None) -> None:
+        """stopwatch: seconds that nobody can set. Default time.monotonic for the real wall clock,
+        and one that stands still for any other, so that a test's clock alone sets the time."""
+        self._wall = wall
+        self._stopwatch = stopwatch or (time.monotonic if wall is time.time else lambda: 0.0)
+        self.last = float("-inf"), 0.0  # the last timestamp from here, and the stopwatch then
+
+    def after(self, last_t: float) -> float:
+        """The next timestamp. `last_t` is the ledger's last one, from any process."""
+        t, then = self.last
+        now = self._stopwatch()
+        t = max(self._wall(), last_t + self.TICK, t + (now - then) / 2)
+        self.last = t, now
+        return t
 
 
 class LedgerError(Exception):
@@ -145,7 +209,8 @@ class Ledger(Protocol):
 
     def snapshot(self) -> AbstractContextManager[None]:
         """A block whose calls all see the ledger at one moment: no other write, from this
-        process or another, lands until it ends. Keep it short, since writers wait on it."""
+        process or another, lands until it ends. Keep it short, since writers wait on it, and
+        never ask the model in it: the question that has the model may be waiting for it to end."""
         ...
 
     # Shards (router, swap watcher, bench).
@@ -163,7 +228,13 @@ class Ledger(Protocol):
     def swap_in(self, base_model: str, shard_id: int, version: int) -> bool:
         """The swap watcher has preloaded `version`: make it the live version. A cold version
         also lifts the quarantine. Returns False and changes nothing unless `version` is the
-        shard's ready version: a newer one replaced it, or a delete dropped it."""
+        shard's ready version: a newer one replaced it, or a quarantine dropped it."""
+        ...
+
+    def queue_rebuild(self, base_model: str, shard_id: int, *, quarantine: bool = False) -> Job:
+        """Queue a cold job for this shard of this model, without a write. Returns the job that
+        waits. The shard answers as before until the rebuild is live. With quarantine it answers
+        nothing until then, as after a delete."""
         ...
 
     # Jobs (trainer).
@@ -178,8 +249,14 @@ class Ledger(Protocol):
         ...
 
     def renew_lease(self, job: Job, *, lease_s: float = 60.0) -> bool:
-        """Extend the lease of the attempt that claimed `job`. False if it no longer holds
-        it: stop working on the job."""
+        """Extend the lease of the attempt that claimed `job`. False if it no longer holds it,
+        or if its version could never go live, which discards the job: stop working on it."""
+        ...
+
+    def start_fresh(self, job: Job) -> Job:
+        """The version that `job` was to start from cannot be used, so this attempt trains from a
+        fresh LoRA instead. Returns the job as it is then, with base_version None. Raises
+        LeaseLost."""
         ...
 
     def record_version(self, job: Job) -> RecordResult:
@@ -194,4 +271,9 @@ class Ledger(Protocol):
 
     def jobs(self, *, base_model: str | None = None, state: JobState | None = None) -> list[Job]:
         """Jobs matching every filter given, by id."""
+        ...
+
+    def recent_jobs(self, *, finished: int) -> list[Job]:
+        """Every pending and running job and the `finished` most recently finished ones, by id.
+        The dashboard polls this, because jobs() reads every job ever queued."""
         ...
