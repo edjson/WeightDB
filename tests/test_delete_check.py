@@ -141,10 +141,13 @@ def test_the_processes_of_a_check_find_the_configs_that_it_finds(tmp_path, monke
     run = delete_check.Run(Path("work"), "mine", "real", dataset, num_shards=2, fake_seconds=0, lease_s=10,
                            max_new_tokens=8)
     try:
-        with pytest.raises(RuntimeError, match="own/mine.toml says slug = 'another'"):
+        with pytest.raises(RuntimeError, match="the server exited with 1"):
             run.start_server(timeout=60)
     finally:
         run.close()
+    # The error quotes the log's last line, and a GPU runtime can write one of its own as a process ends.
+    log = (tmp_path / "work" / "server.log").read_text(errors="replace")
+    assert "own/mine.toml says slug = 'another'" in log
 
 
 def test_the_check_fails_on_a_read_path_that_ignores_the_quarantine(tmp_path):
