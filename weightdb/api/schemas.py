@@ -5,8 +5,10 @@ token, a request without it gets a 401 (see api.access).
     PUT    /facts/{id}       FactUpdate  -> 200 FactOut          update; returns the new row
     DELETE /facts/{id}                   -> 200 FactOut          delete; returns the ended row
     GET    /facts/{id}                   -> 200 FactOut          any row, live or ended
-    GET    /facts?subject=&relation=&shard_id=&as_of=
-                                         -> 200 list[FactOut]    live as of `as_of` (default now)
+    GET    /facts?subject=&relation=&shard_id=&as_of=&search=&limit=
+                                         -> 200 list[FactOut]    live as of `as_of` (default now), by id.
+                                                                 search: every word of it is somewhere in
+                                                                 the fact. limit: only the newest ones
     POST   /ask              AskIn       -> 200 AnswerOut
     GET    /state                        -> 200 StateOut         what the dashboard polls
 

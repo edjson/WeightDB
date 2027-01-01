@@ -9,7 +9,8 @@ the model, on a CPU, for checks run with the fake trainer.
 Whoever can reach the server can read, change and delete every fact, unless --token-file has it
 ask for a token (see api.access).
 
-The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
+The dashboard, which can also add, change and delete facts, rides along at /ui unless --no-ui
+turns it off (see api.ui).
 
 --embedder has the router check that a question asks for something its subject's facts cover,
 and leave it to the base model alone if not (see router.TopicCheck).
@@ -41,6 +42,8 @@ from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
 from weightdb.models import load_model_config
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator, LoadErrors
+from weightdb.shards import normalize_subject
+from weightdb.types import Fact
 
 ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
 """Ledger errors and the HTTP status each one answers with."""
@@ -73,6 +76,7 @@ def create_app(
     ShardId = Annotated[int | None, Query(ge=0, lt=ledger.num_shards)]
     Text = Annotated[str | None, Query(min_length=1)]
     Time = Annotated[float | None, Query(allow_inf_nan=False)]
+    Limit = Annotated[int | None, Query(ge=1)]
 
     for error, status in ERROR_STATUS.items():
         app.add_exception_handler(error, _responder(status))
@@ -99,10 +103,18 @@ def create_app(
 
     @app.get("/facts")
     def list_facts(
-        subject: Text = None, relation: Text = None, shard_id: ShardId = None, as_of: Time = None
+        subject: Text = None,
+        relation: Text = None,
+        shard_id: ShardId = None,
+        as_of: Time = None,
+        search: Text = None,
+        limit: Limit = None,
     ) -> list[FactOut]:
         facts = ledger.facts_as_of(as_of, shard_id=shard_id, subject=subject, relation=relation)
-        return [FactOut.of(f) for f in facts]
+        if search is not None:
+            words = normalize_subject(search).split()
+            facts = [f for f in facts if _has_words(f, words)]
+        return [FactOut.of(f) for f in (facts if limit is None else facts[-limit:])]
 
     @app.post("/ask")
     def ask(body: AskIn) -> AnswerOut:
@@ -131,6 +143,12 @@ def create_app(
     if token is not None or allowed_hosts:
         app.add_middleware(AccessCheck, token=token, allowed_hosts=allowed_hosts)
     return app
+
+
+def _has_words(fact: Fact, words: list[str]) -> bool:
+    """Whether each of `words`, which are normalized, is somewhere in the fact."""
+    text = normalize_subject(f"{fact.subject} {fact.relation} {fact.object}")
+    return all(word in text for word in words)
 
 
 def _responder(status: int):

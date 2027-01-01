@@ -108,6 +108,32 @@ def test_list_filters_by_subject_relation_and_shard(client):
     assert ids(shard_id=c["shard_id"]) == [f["id"] for f in (a, b, c) if f["shard_id"] == c["shard_id"]]
 
 
+def test_list_searches_every_part_of_a_fact(client):
+    a = client.post("/facts", json=ADA).json()
+    b = client.post("/facts", json={**ADA, "relation": "field", "object": "mathematics"}).json()
+    c = client.post("/facts", json={"subject": "Alan Turing", "relation": "field", "object": "logic"}).json()
+
+    def found(search, **params):
+        r = client.get("/facts", params={"search": search, **params})
+        assert r.status_code == 200
+        return [f["id"] for f in r.json()]
+
+    assert found("LOVE") == [a["id"], b["id"]]
+    assert found("field") == [b["id"], c["id"]]
+    assert found("logic") == [c["id"]]
+    assert found("maths") == []
+    assert found("field  ada") == [b["id"]], "every word, in any order"
+    assert found("100%") == found("_") == [], "nothing is a wildcard"
+    assert found("field", subject="Alan Turing") == [c["id"]]
+    assert found("field", limit=1) == [c["id"]]
+
+
+def test_list_keeps_the_newest_up_to_a_limit(client):
+    ids = [client.post("/facts", json={**ADA, "relation": f"r{n}"}).json()["id"] for n in range(3)]
+    for limit, want in ((1, ids[2:]), (2, ids[1:]), (3, ids), (9, ids)):
+        assert [f["id"] for f in client.get("/facts", params={"limit": limit}).json()] == want
+
+
 def test_list_as_of_shows_the_past(client, clock):
     old = client.post("/facts", json=ADA).json()
     clock.advance(10)
@@ -168,6 +194,8 @@ def test_duplicate_subject_and_relation_is_409(client):
         ("GET", "/facts?as_of=inf", None),
         ("GET", "/facts?as_of=-inf", None),
         ("GET", "/facts?subject=", None),
+        ("GET", "/facts?search=", None),
+        ("GET", "/facts?limit=0", None),
         ("POST", "/ask", {"question": ""}),
         ("POST", "/ask", {"question": "Who?", "max_new_tokens": 0}),
         ("POST", "/ask", {"question": "Who?", "base_model": "no-such-model"}),
