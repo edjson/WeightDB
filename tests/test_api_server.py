@@ -15,6 +15,7 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from weightdb.api.read import answer  # noqa: E402
+from weightdb.api.schemas import MAX_BODY_BYTES  # noqa: E402
 from weightdb.api.server import create_app, main  # noqa: E402
 from weightdb.index import HashEmbedder  # noqa: E402
 from weightdb.ledger.memory import MemoryLedger  # noqa: E402
@@ -25,6 +26,7 @@ from weightdb.serve.fake import UNKNOWN, FakeGenerator, FakeWorker, swap_in_read
 from weightdb.shards import shard_for  # noqa: E402
 from weightdb.train.fake import fake_train_shard  # noqa: E402
 from weightdb.train.runner import run_once  # noqa: E402
+from weightdb.types import MAX_LENGTH  # noqa: E402
 
 MODEL = "qwen3-1.7b"
 SHARDS = 4
@@ -205,6 +207,126 @@ def test_a_lone_surrogate_is_422(client, path, body):
     r = client.post(path, content=body, headers={"content-type": "application/json"})
     assert r.status_code == 422
     assert isinstance(r.json()["detail"], list)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "name", "limit"),
+    [
+        ("POST", "/facts", ADA, "subject", 500),
+        ("POST", "/facts", ADA, "relation", 500),
+        ("POST", "/facts", ADA, "object", 1000),
+        ("PUT", "/facts/1", {}, "object", 1000),
+        ("POST", "/ask", {}, "question", 2000),
+    ],
+)
+def test_a_text_over_its_limit_is_422_and_names_the_field(client, method, path, body, name, limit):
+    client.post("/facts", json={**ADA, "relation": "field"})  # row 1, for the update
+    r = client.request(method, path, json={**body, name: "x" * (limit + 1)})
+    assert r.status_code == 422
+    [error] = r.json()["detail"]
+    assert error["loc"] == ["body", name] and f"at most {limit} characters" in error["msg"]
+    assert client.request(method, path, json={**body, name: f" {'x' * limit} "}).is_success
+
+
+def test_ask_with_a_subject_longer_than_a_new_one_may_be_reaches_its_shard(
+    client, ledger, monkeypatch, tmp_path
+):
+    old = "Ada " * 150 + "Lovelace"
+    with monkeypatch.context() as before:
+        before.setitem(MAX_LENGTH, "subject", len(old))
+        ledger.insert_fact(old, "birthplace", "London")
+    train_and_swap(ledger, tmp_path)
+    a = ask(client, "Where was she born?", subject=old)
+    assert (a["source"], a["subject"], a["shard_id"]) == ("shard", old, shard_for(old, SHARDS))
+
+
+def test_the_api_description_says_that_a_subject_only_picks_the_shard(client):
+    fields = client.get("/openapi.json").json()["components"]["schemas"]["AskIn"]["properties"]
+    assert "sees the question alone" in fields["subject"]["description"]
+
+
+def post(client, path, body, content_type="application/json"):
+    """POST the bytes of `body` as they are, which json= would not do."""
+    return client.post(path, content=body, headers={"content-type": content_type})
+
+
+def test_a_body_over_the_limit_is_413_and_not_stored(client):
+    fact = b'{"subject": "Ada", "relation": "r", "object": "o"}'
+    r = post(client, "/facts", fact.ljust(65_537))
+    assert (r.status_code, r.json()["detail"]) == (413, "the body must have at most 65536 bytes")
+    assert client.get("/facts").json() == []
+    assert post(client, "/facts", fact.ljust(65_536)).status_code == 201
+
+
+def test_a_body_in_chunks_without_a_length_is_read_only_up_to_the_limit(ledger):
+    app, read = create_app(ledger, FakeGenerator(ledger)), 0
+
+    async def with_a_long_body(scope, receive, send):
+        async def next_chunk():
+            nonlocal read
+            read += 1000
+            return {"type": "http.request", "body": b" " * 1000, "more_body": read < 10_000_000}
+
+        await app(scope, next_chunk, send)
+
+    r = post(TestClient(with_a_long_body), "/facts", iter([]))
+    assert r.status_code == 413 and "content-length" not in r.request.headers
+    assert read <= MAX_BODY_BYTES + 1000
+
+
+def test_the_longest_fact_fits_into_a_body_with_every_character_escaped(client):
+    char = r"\ud83d\ude00"  # one character, and the longest escape
+    fields = ", ".join(f'"{name}": "{char * n}"' for name, n in MAX_LENGTH.items())
+    assert post(client, "/facts", "{" + fields + "}").status_code == 201
+
+
+@pytest.mark.parametrize("value", [b"NaN", b"Infinity", b"-1e400", b"[NaN]"])
+def test_a_number_that_json_cannot_echo_is_422_and_names_the_field(client, value):
+    r = post(client, "/ask", b'{"question": %b}' % value)
+    assert r.status_code == 422
+    assert [e["loc"] for e in r.json()["detail"]] == [["body", "question"]]
+
+
+def test_bytes_that_are_neither_json_nor_utf_8_are_422(client):
+    assert post(client, "/ask", b"caf\xe9", content_type="text/plain").status_code == 422
+
+
+@pytest.mark.parametrize("depth", [1500, 30_000])  # too deep to echo, and too deep to read
+def test_a_deeply_nested_body_is_422(client, depth):
+    assert post(client, "/ask", b'{"question": %b}' % (b"[" * depth + b"]" * depth)).status_code == 422
+
+
+def test_a_mistake_in_the_json_is_422_and_says_where(client):
+    r = post(client, "/ask", b'{"question": }')
+    [error] = r.json()["detail"]
+    assert (r.status_code, error["type"], error["loc"]) == (422, "json_invalid", ["body", 13])
+
+
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [
+        (b'"caf\xe9"', "the body must be UTF-8 text"),
+        (b"9" * 5000, "the body has a number with too many digits"),
+    ],
+    ids=["latin-1", "5000 digits"],
+)
+def test_a_body_that_python_cannot_read_is_422_and_says_why(client, value, why):
+    r = post(client, "/ask", b'{"question": %b}' % value)
+    assert (r.status_code, r.json()["detail"]) == (422, why)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "name"),
+    [
+        ("/facts", b'{"subject": "Ada", "relation": "r", "object": "London", "object": "Paris"}', "object"),
+        ("/ask", b'{"question": "Who?", "\\u0071uestion": "Where?"}', "question"),
+        ("/ask", b'{"\\ud800": 1, "\\ud800": 2}', "\\ud800"),  # a name that UTF-8 cannot hold
+    ],
+)
+def test_a_field_given_twice_is_422_and_named(client, path, body, name):
+    r = post(client, path, body)
+    assert (r.status_code, r.json()["detail"]) == (422, f"the body gives the field '{name}' twice")
+    assert client.get("/facts").json() == []
 
 
 def test_ask_uses_the_live_shard_version(client, ledger, tmp_path):

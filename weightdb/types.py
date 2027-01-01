@@ -67,6 +67,20 @@ class Fact:
         return self.created_at <= t and (self.deleted_at is None or t < self.deleted_at)
 
 
+MAX_LENGTH = {"subject": 500, "relation": 500, "object": 1000}
+"""The most characters that each text of a new fact may have. The ledger refuses a longer one. The
+bench's datasets need 106, 222 and 484.
+
+One very long fact would hold up its whole shard. A training batch is padded to its longest example,
+so every job of the shard could run out of memory, and no later write would go live. The router keeps
+every start of a subject that ends with a word, so its memory grows with the square of the subject's
+length: 0.03 MB for 500 characters of English, 436 MB for 50,000.
+
+Characters are what a caller can count, but the memory of a training step goes by tokens. A fact at
+all three limits makes an example of about 430 tokens in English, up to 2,600 in ordinary text of
+other scripts, and up to 8,000 in rare characters."""
+
+
 @dataclass(frozen=True, slots=True)
 class Job:
     """One retrain of one shard for one base model."""

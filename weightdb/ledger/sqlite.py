@@ -31,6 +31,7 @@ from typing import Any, Self
 from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Timestamps, enough_held, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
+    MAX_LENGTH,
     Fact,
     Job,
     JobKind,
@@ -881,4 +882,6 @@ def _text(value: str, name: str) -> str:
     value = value.strip()
     if not value:
         raise ValueError(f"{name} must not be empty")
+    if len(value) > MAX_LENGTH[name]:
+        raise ValueError(f"{name} must have at most {MAX_LENGTH[name]} characters, not {len(value)}")
     return value

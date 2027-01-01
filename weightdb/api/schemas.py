@@ -11,6 +11,8 @@ token, a request without it gets a 401 (see api.access).
     GET    /state                        -> 200 StateOut         what the dashboard polls
     GET    /health                       -> 200 or 503 HealthOut what a monitor polls
 
+A body is JSON that gives each field once, in at most MAX_BODY_BYTES bytes. A longer one gets a 413.
+
 Errors use FastAPI's {"detail": "..."}: 404 no such (live) fact, 409 a live fact already
 has that subject and relation, 422 invalid body or parameters, 503 too many questions are
 waiting for the model, or the server is stopping.
@@ -22,8 +24,17 @@ from dataclasses import asdict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from weightdb import types
 from weightdb.ledger import Ledger
 from weightdb.types import Answer, AnswerSource, Fact, Job, JobKind, JobState, ShardState
+
+MAX_QUESTION = 2000
+"""The most characters of a question. The bench's longest has 258. A longer question takes more of the
+model's memory and holds the router's lock for longer."""
+
+MAX_BODY_BYTES = 64 * 1024
+"""The most bytes of a request body, so that no request can fill the memory. A fact or a question at
+its limits takes about 24 KB if every character is escaped."""
 
 
 class _Body(BaseModel):
@@ -37,21 +48,27 @@ class _Body(BaseModel):
 
 
 class FactIn(_Body):
-    subject: str = Field(min_length=1)
-    relation: str = Field(min_length=1)
-    object: str = Field(min_length=1)
+    subject: str = Field(min_length=1, max_length=types.MAX_LENGTH["subject"])
+    relation: str = Field(min_length=1, max_length=types.MAX_LENGTH["relation"])
+    object: str = Field(min_length=1, max_length=types.MAX_LENGTH["object"])
 
 
 class FactUpdate(_Body):
-    object: str = Field(min_length=1)
+    object: str = Field(min_length=1, max_length=types.MAX_LENGTH["object"])
 
 
 class AskIn(_Body):
-    question: str = Field(min_length=1)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION)
     base_model: str | None = None
     """Default: the server's first active model."""
-    subject: str | None = Field(default=None, min_length=1)
-    """Oracle routing: the question's true subject, used in place of the router."""
+    subject: str | None = Field(
+        default=None, min_length=1,
+        description="Picks the shard in place of the router. The shard's model sees the question alone, "
+        "so the question should name the subject too. When the ledger answers in place of the shard, as after "
+        "a delete, the model gets this subject's facts.",
+    )
+    """Oracle routing: the question's true subject, used in place of the router. It may be longer than
+    a new fact's, because the ledger may hold a longer one from before there was a limit."""
     max_new_tokens: int = Field(default=64, ge=1, le=512)
     """The bench takes its default from the dataset whose answers it grades
     (Dataset.answer_tokens). The server answers questions about any fact, with no dataset to
