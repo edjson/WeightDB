@@ -14,6 +14,17 @@
     </header>
 
     <main>
+      <section id="token-section" hidden>
+        <h2>Token</h2>
+        <form id="token-form" autocomplete="off">
+          <input id="token" type="password" required pattern="[ -~]+"
+                 title="A token has only ASCII letters, digits and signs."
+                 placeholder="the first line of the file that --token-file names" />
+          <button type="submit">Use token</button>
+        </form>
+        <p id="token-error" class="error">This server asks for a token.</p>
+      </section>
+
       <section id="grid-section">
         <h2>Shards</h2>
         <p id="grid-error" class="error" hidden></p>

@@ -7,6 +7,9 @@ trainer: that is a separate process. --generator fake serves serve.fake.FakeWork
 the model, on a CPU, for checks run with the fake trainer. A new ledger file is made only once the
 models have loaded, and the trainer does not start without one.
 
+Whoever can reach the server can read, change and delete every fact, unless --token-file has it
+ask for a token (see api.access).
+
 The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.ui).
 
 --embedder has the router turn away a question that is far from everything its subject's facts
@@ -38,6 +41,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
+from weightdb.api.access import AccessCheck, read_token, warn_if_open
 from weightdb.api.read import answer
 from weightdb.api.schemas import AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
 from weightdb.api.ui import add_ui
@@ -62,6 +66,8 @@ def create_app(
     ledger: Ledger,
     generator: Generator,
     *,
+    token: str | None = None,
+    allowed_hosts: tuple[str, ...] = (),
     fallback_dirty: bool = False,
     topic_check: TopicCheck | None = None,
     recent_jobs: int = 50,
@@ -72,6 +78,8 @@ def create_app(
     """The API over `ledger`, answering questions with `generator`, which gets at most two at a time
     for each base model.
 
+    token: refuse every request that does not carry it, except for the dashboard's page (see api.access).
+    allowed_hosts: refuse every request whose Host header has another name. Empty: any name will do.
     fallback_dirty: send questions about a dirty shard to the fallback (see api.read.answer).
     topic_check: leave a question far from all of its subject's facts to the base model alone.
     recent_jobs: how many finished jobs GET /state shows besides the open ones.
@@ -164,6 +172,8 @@ def create_app(
 
     if ui:
         add_ui(app, results=results)
+    if token is not None or allowed_hosts:
+        app.add_middleware(AccessCheck, token=token, allowed_hosts=allowed_hosts)
     return app
 
 
@@ -211,6 +221,13 @@ def main() -> int:
                    "from everything its subject's facts are about (default: naming the subject is enough)")
     p.add_argument("--no-ui", dest="ui", action="store_false", help="serve the API alone, with no /ui")
     p.add_argument("--results", type=Path, help="bench summary.json to serve at /results")
+    p.add_argument("--token-file", type=Path,
+                   help="refuse every request without the token in the first line of this file "
+                   "(default: whoever can reach --host can read, change and delete every fact)")
+    p.add_argument("--allowed-host", action="append", metavar="NAME",
+                   help="answer only requests for this host name; repeat for every name you use, "
+                   "localhost included, and put an IPv6 address in brackets. It keeps a web page from "
+                   "using this server through your browser under a name of its own (default: any name)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=port, default=8000)
     args = p.parse_args()
@@ -222,6 +239,12 @@ def main() -> int:
         if args.model.count(slug) > 1:
             p.error(f"--model {slug} is given more than once, give each model once")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    try:
+        token = read_token(args.token_file) if args.token_file else None
+    except (OSError, ValueError) as e:
+        p.error(f"--token-file {args.token_file}: {e}")
+    if token is None:
+        warn_if_open(args.host)
 
     import uvicorn
 
@@ -277,6 +300,8 @@ def main() -> int:
             app = create_app(
                 ledger,
                 worker,
+                token=token,
+                allowed_hosts=tuple(args.allowed_host or ()),
                 fallback_dirty=args.fallback_dirty,
                 topic_check=topic_check,
                 ui=args.ui,

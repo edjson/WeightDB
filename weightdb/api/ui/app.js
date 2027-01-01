@@ -462,6 +462,48 @@ async function within(ms, what, call) {
   }
 }
 
+const storage = (() => {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+})();
+/* Keeps the token over a reload, for this tab alone. null in a browser that lets no page store
+   anything. */
+
+let token = storage?.getItem("weightdb-token") ?? "";
+/* What a server that was started with --token-file wants to see with every request. "" until
+   somebody types it. */
+
+function setToken(value) {
+  token = value;
+  storage?.setItem("weightdb-token", value);
+}
+
+function useToken(event) {
+  event.preventDefault();
+  setToken($("token").value.trim());
+  $("token-form").reset();
+  $("token-section").hidden = true;
+}
+
+async function send(path, options) {
+  /* fetch() with the token. A 401 makes the page ask for one, and forget the one it sent. If
+     somebody gave it another while the reply was on its way, the reply to that one decides. */
+  const sent = token;
+  if (sent) options.headers.authorization = `Bearer ${sent}`;
+  const reply = await fetch(path, options);
+  if (sent !== token) return reply;
+  const refused = reply.status === 401;
+  $("token-section").hidden = !refused;
+  if (refused && sent) {
+    $("token-error").textContent = "The server refused that token.";
+    setToken("");
+  }
+  return reply;
+}
+
 /* Both calls below read the body before they return, so the whole request, headers and body,
    is one link of the chain and one deadline. A body read after serial() has handed on would
    stream while the next poll was already out, which is the second request the server must
@@ -469,7 +511,7 @@ async function within(ms, what, call) {
 
 function getJSON(path, ms = READ_TIMEOUT_MS) {
   return within(ms, `GET ${path}`, async (signal) => {
-    const reply = await fetch(path, { headers: { accept: "application/json" }, signal });
+    const reply = await send(path, { headers: { accept: "application/json" }, signal });
     if (!reply.ok) throw new HttpError(reply.status, `GET ${path} answered ${reply.status}`);
     return reply.json();
   });
@@ -477,7 +519,7 @@ function getJSON(path, ms = READ_TIMEOUT_MS) {
 
 function postJSON(path, body, ms) {
   return within(ms, `POST ${path}`, async (signal) => {
-    const reply = await fetch(path, {
+    const reply = await send(path, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(body),
@@ -517,7 +559,8 @@ async function pollOnce() {
   } catch (error) {
     const since = lastGoodAt === null ? "" : ` \u00b7 last state ${clockTime(lastGoodAt / 1000)}`;
     const slow = error instanceof TooSlow;
-    setPoll(slow ? "stale" : "error", (slow ? "stale \u00b7 retrying" : "server unreachable") + since);
+    const what = slow ? "stale \u00b7 retrying" : error.status === 401 ? "token needed" : "server unreachable";
+    setPoll(slow ? "stale" : "error", what + since);
     const box = $("grid-error");
     box.textContent = String(error);
     box.hidden = false;
@@ -630,6 +673,7 @@ async function loop() {
 
 drawLegend();
 $("ask-form").addEventListener("submit", ask);
+$("token-form").addEventListener("submit", useToken);
 loop();
 
 window.weightdb = { diffState, shardState, runningShards, pollOnce, loadResults, niceMax };

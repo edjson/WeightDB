@@ -10,7 +10,8 @@ delete it. After each step it waits for the page to show the new state, screensh
 checks what it shows. It also checks the three things the page promises the server: at most
 one API request in flight, no faster than one poll a second, and no polling while the tab is
 hidden, then wedges the ledger to see the page call itself stale rather than wait for ever.
-Finally it runs the page's own event-diff function over snapshots it never saw live.
+It runs the page's own event-diff function over snapshots it never saw live. Finally it opens the
+page on a server that wants a token, with none, with a wrong one and with the right one.
 
 Needs the dev extra (pip install playwright, then playwright install chromium) and no GPU.
 Exits 0 only if every check passed.
@@ -54,6 +55,8 @@ OTHERS = [
     {"subject": "Grace Hopper", "relation": "rank", "object": "rear admiral"},
 ]
 """Facts in other shards, so the grid shows more than one cell doing something."""
+
+TOKEN = "a-token-for-this-check"
 
 MID_WRITE = '{"detail": "the results file is not valid JSON right now"}'
 """What the server answers, with a 503, while a bench run is rewriting summary.json."""
@@ -422,6 +425,41 @@ def run(args: argparse.Namespace) -> int:
 
         print("the event-diff function on snapshots it never saw")
         diff_cases(page, checks)
+
+        print("a server that wants a token")
+        with serving(create_app(ledger, generator, token=TOKEN), free_port()) as locked:
+            page = browser.new_page(viewport={"width": 1280, "height": 960}, device_scale_factor=2)
+            traffic, urls = Traffic(), []
+            traffic.watch(page)
+            page.on("request", lambda request: urls.append(request.url))
+
+            page.goto(f"{locked}/ui", wait_until="load")
+            page.wait_for_selector("#token-section:not([hidden])", timeout=WAIT_MS)
+            checks.expect(page.inner_text("#poll") == "token needed", "the page says that it needs a token")
+            shot("token-needed")
+
+            page.fill("#token", f"not {TOKEN}")
+            page.click("#token-form button")
+            said = "() => document.getElementById('token-error').textContent"
+            page.wait_for_function(f"{said}.includes('refused')", timeout=WAIT_MS)
+            checks.expect(page.is_visible("#token-section"), "it says when one is refused, and asks again")
+            shot("token-refused")
+
+            page.fill("#token", TOKEN)
+            page.click("#token-form button")
+            page.wait_for_selector(".cell", timeout=WAIT_MS)
+            checks.expect(not page.is_visible("#token-section"), "with the right one it shows the shards")
+            page.fill("#question", QUESTION)
+            page.click("#ask-form button")
+            page.wait_for_selector("#answer:not([hidden])", timeout=WAIT_MS)
+            checks.expect(page.inner_text("#answer-text"), "and answers a question")
+            checks.expect(traffic.most_open <= 1, "at most one API request in flight, refused ones included")
+            checks.expect(traffic.slowest_poll_rate() >= 0.9, "no more than one poll a second")
+
+            page.goto(f"{locked}/ui", wait_until="load")
+            page.wait_for_selector(".cell", timeout=WAIT_MS)
+            checks.expect(not page.is_visible("#token-section"), "it still has the token after a reload")
+            checks.expect(not any(TOKEN in url for url in urls), "the token is in no URL")
 
         browser.close()
 

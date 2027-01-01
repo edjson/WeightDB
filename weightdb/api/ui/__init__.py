@@ -5,7 +5,8 @@
 
 The page is plain HTML, CSS and JavaScript with no build step and nothing fetched from the
 network, so it works offline. It reads the API like any other client: GET /state once a
-second while it is visible, POST /ask for a question, GET /results for the charts.
+second while it is visible, POST /ask for a question, GET /results for the charts. If the
+server wants a token (see api.access), the page asks for it and keeps it for that browser tab.
 
 Its three files sit in this package, not in a folder at the root of the checkout, so a
 wheel ships them and a server installed from one serves the page.

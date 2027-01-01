@@ -149,6 +149,7 @@ section {
   padding: 14px 16px;
 }
 
+#token-section,
 #grid-section,
 #results-section {
   grid-column: 1 / -1;
@@ -295,7 +296,8 @@ form {
   gap: 8px;
 }
 
-input[type="text"] {
+input[type="text"],
+input[type="password"] {
   flex: 1 1 220px;
   min-width: 0;
 }
