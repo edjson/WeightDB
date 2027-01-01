@@ -9,8 +9,9 @@ logs a warning when --host lets other machines in as well.
     python -m weightdb.api.server --db weightdb.sqlite --token-file token.txt
 
 Every request then needs the header `Authorization: Bearer <token>`. Without it the answer is a 401,
-also for a path that does not exist, so that no route can be left open by mistake. Only the
-dashboard's page is open: it holds no data, and it has to load before it can ask for the token.
+also for a path that does not exist, so that no route can be left open by mistake. Two things
+are open: the dashboard's page, which holds no data and has to load before it can ask for the token,
+and GET /health, which says nothing about any fact.
 The server speaks plain HTTP. Where others can listen on the network, put a proxy that speaks HTTPS
 in front of it, or they can read the token.
 
