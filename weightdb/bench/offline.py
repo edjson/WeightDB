@@ -575,7 +575,7 @@ def _versions(text: str) -> dict[int, int]:
     return out
 
 
-def _whole(text: str, least: int) -> int:
+def parse_whole(text: str, least: int = 0) -> int:
     """A whole number of at least `least`, for argparse."""
     try:
         n = int(text)
@@ -586,13 +586,9 @@ def _whole(text: str, least: int) -> int:
     return n
 
 
-def _count(text: str) -> int:
-    return _whole(text, 1)
-
-
-def _limit(text: str) -> int:
-    """A count, or 0 for no limit."""
-    return _whole(text, 0)
+def parse_count(text: str) -> int:
+    """A whole number of at least 1, for argparse."""
+    return parse_whole(text, 1)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -602,34 +598,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--model", default="qwen3-1.7b", help="slug of a model config (weightdb.models)")
     p.add_argument("--shards-root", type=Path, default=DEFAULT_ROOT)
     p.add_argument("--dataset", choices=sorted(DATASETS), default="tofu")
-    p.add_argument("--num-shards", type=_count, required=True, help="shard_for()'s num_shards")
+    p.add_argument("--num-shards", type=parse_count, required=True, help="shard_for()'s num_shards")
     p.add_argument("--shards", type=parse_ids, required=True, help="shard ids to test, e.g. 0-2,7")
-    p.add_argument("--version", type=_count, default=1, help="version of every shard not in --versions")
+    p.add_argument("--version", type=parse_count, default=1, help="version of every shard not in --versions")
     p.add_argument("--versions", type=_versions, default={}, help="per-shard versions, e.g. 0=2,7=3")
-    p.add_argument("--facts-per-shard", type=_count, default=None, help="default: every fact")
-    p.add_argument("--per-fact", type=_count, default=1, help="held-out questions per fact")
+    p.add_argument("--facts-per-shard", type=parse_count, default=None, help="default: every fact")
+    p.add_argument("--per-fact", type=parse_count, default=1, help="held-out questions per fact")
     p.add_argument(
         "--seed", type=int, default=0,
         help="which held-out questions are asked and which wrong-shard ones are sampled; the "
              "MMLU subset and the retained sample are the same in every run",
     )
     p.add_argument(
-        "--wrong-shard-limit", type=_limit, default=WRONG_SHARD_LIMIT,
+        "--wrong-shard-limit", type=parse_whole, default=WRONG_SHARD_LIMIT,
         help="questions per shard about facts outside it; 0: all",
     )
     p.add_argument(
-        "--wrong-shard-facts", type=_count, default=WRONG_SHARD_LIMIT,
+        "--wrong-shard-facts", type=parse_count, default=WRONG_SHARD_LIMIT,
         help="facts outside every shard under test to draw those questions from",
     )
     p.add_argument("--no-retained", action="store_true", help="skip TOFU world facts and real authors")
-    p.add_argument("--retained-limit", type=_count, default=None, help="a fixed sample of this many")
-    p.add_argument("--mmlu-per-subject", type=_count, default=mmlu_.PER_SUBJECT)
+    p.add_argument("--retained-limit", type=parse_count, default=None, help="a fixed sample of this many")
+    p.add_argument("--mmlu-per-subject", type=parse_count, default=mmlu_.PER_SUBJECT)
     p.add_argument("--mmlu-full", action="store_true", help="the whole test set, not the subset")
     p.add_argument("--no-mmlu", action="store_true")
-    p.add_argument("--max-new-tokens", type=_count, default=None,
+    p.add_argument("--max-new-tokens", type=parse_count, default=None,
                    help="default: what the dataset's answers need (Dataset.answer_tokens)")
     p.add_argument(
-        "--threads", type=_count, default=1,
+        "--threads", type=parse_count, default=1,
         help="questions in flight at once; on one AMD ROCm GPU, 4 threads took 3x longer per answer",
     )
     p.add_argument("--out", type=Path, required=True)

@@ -110,6 +110,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         WORKLOADS["B"], facts, num_ops=args.ops, questions=dataset_questions, seed=args.seed
     )
     kinds = Counter(type(op).__name__ for op in workload.ops)
+    if not kinds["Ask"]:
+        parser.error(f"--ops {args.ops} with --seed {args.seed} asks no question to check: give more")
     print(f"TOFU authors {AUTHORS}: {sorted({f.subject for f in facts})}")
     print(f"workload B, seed {args.seed}: load {len(workload.load)} facts, then {dict(kinds)}")
 

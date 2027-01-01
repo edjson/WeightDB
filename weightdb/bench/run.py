@@ -41,6 +41,7 @@ from weightdb.bench.data import BuildExamples, Example, Split, build_examples
 from weightdb.bench.datasets import Dataset, load_mquake, load_popqa, load_tofu
 from weightdb.bench.driver import ORDER, CatchUp, run_all
 from weightdb.bench.grade import Grader
+from weightdb.bench.offline import parse_count, parse_whole
 from weightdb.bench.systems import (
     RAG,
     LedgerOracle,
@@ -56,10 +57,12 @@ from weightdb.bench.workloads import WORKLOADS, Workload, make_workload, shuffle
 from weightdb.index import FactIndex, HashEmbedder, HFEmbedder
 from weightdb.ledger import Ledger
 from weightdb.ledger.memory import MemoryLedger
+from weightdb.models import load_model_config
 from weightdb.prompts import render
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator
 from weightdb.serve.fake import FakeGenerator, swap_in_ready
+from weightdb.shards import check_model_slug
 from weightdb.train import load_base_model, train_shard
 from weightdb.train.fake import fake_train_shard
 from weightdb.types import Fact
@@ -76,10 +79,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--dataset", choices=sorted(LOADERS), default="tofu")
     p.add_argument("--authors", help="TOFU only: comma-separated author numbers to load (default 198,199)")
-    p.add_argument("--facts", type=int, help="load N facts drawn at random with --seed (after --authors)")
+    p.add_argument("--facts", type=parse_count, help="load N facts drawn at random with --seed (after --authors)")
     p.add_argument("--workloads", default="all", help=f"comma-separated, or all ({','.join(ORDER)})")
     p.add_argument("--systems", default="all", help=f"comma-separated, or all ({','.join(SYSTEMS)})")
-    p.add_argument("--ops", type=int, default=100)
+    p.add_argument("--ops", type=parse_whole, default=100)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--questions", choices=["eval", "own"], default="eval",
                    help="held-out rewordings, or the dataset's own question (FakeGenerator knows all of "
@@ -87,15 +90,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--generator", choices=["fake", "base"], default="fake")
     p.add_argument("--model", default="qwen3-1.7b")
     p.add_argument("--embedder", choices=["hash", "bge-small"], default="hash")
-    p.add_argument("--top-k", type=int, default=4)
-    p.add_argument("--budget", type=int, help="long-context prompt budget in tokens (default: what the model fits)")
-    p.add_argument("--shards", type=int, default=10, help="WeightDB's shard count")
+    p.add_argument("--top-k", type=parse_count, default=4)
+    p.add_argument("--budget", type=parse_count,
+                   help="long-context prompt budget in tokens (default: what the model fits)")
+    p.add_argument("--shards", type=parse_count, default=10, help="WeightDB's shard count")
     routing = p.add_mutually_exclusive_group()
     routing.add_argument("--oracle-route", action="store_true", help="WeightDB routes by each question's true subject")
     routing.add_argument("--topic-check", action="store_true",
                          help="the router of WeightDB and ledger-routed also checks what a question asks "
                               "(needs --embedder bge-small)")
-    p.add_argument("--max-new-tokens", type=int,
+    p.add_argument("--max-new-tokens", type=parse_count,
                    help="default: what the dataset's answers need (Dataset.answer_tokens)")
     p.add_argument("--catch-up", type=CatchUp, choices=list(CatchUp),
                    help="default: eager with the fake generator, live with the base model")
@@ -118,10 +122,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error(f"--out {out} already holds files from another run")
     if args.topic_check and args.embedder != "bge-small":
         p.error("--topic-check needs --embedder bge-small, the model its cut was picked for")
+    if args.authors is not None and args.dataset != "tofu":
+        p.error(f"--authors picks authors of TOFU, and --dataset {args.dataset} has none")
+    try:
+        check_model_slug(args.model)  # all that the fake generator needs
+        if args.generator == "base":
+            load_model_config(args.model)
+    except (OSError, ValueError, KeyError) as e:
+        p.error(f"--model {args.model}: {e}")
 
     dataset = LOADERS[args.dataset]()
-    if args.max_new_tokens is not None and args.max_new_tokens < 1:
-        p.error(f"--max-new-tokens must be at least 1, got {args.max_new_tokens}")
     new_tokens = dataset.answer_tokens if args.max_new_tokens is None else args.max_new_tokens
     try:
         workloads = make_workloads(dataset, names, args)
@@ -148,6 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         worker = None
         train, swap = fake_train_shard, swap_in_ready
         device, count, limit = "cpu", count_words, 100_000
+    budget = limit if args.budget is None else args.budget
     embedder = HFEmbedder(device=device) if args.embedder == "bge-small" else HashEmbedder()
 
     def make(name: str, workload: Workload) -> tuple[System, Grader]:
@@ -174,7 +185,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             case "rag":
                 system = RAG(ledger, gen, FactIndex(embedder), k=args.top_k, **tokens)
             case "long-context":
-                system = LongContext(ledger, gen, budget=args.budget or limit, count_tokens=count, **tokens)
+                system = LongContext(ledger, gen, budget=budget, count_tokens=count, **tokens)
         return system, Grader(ledger, dataset)
 
     timing = " (timing-dependent: not reproducible)" if catch_up is CatchUp.LIVE else ""
@@ -208,17 +219,28 @@ def count_tokens(base: BaseModel, messages: Messages) -> int:
 
 def make_workloads(dataset: Dataset, names: Sequence[str], args: argparse.Namespace) -> list[Workload]:
     """The slice of `dataset` the arguments pick, as each named workload. Workload D inserts
-    facts drawn at random from the rest. ValueError if a workload can't be built from them.
+    facts drawn at random from the rest. ValueError if the dataset has no such facts, or if a
+    workload can't be built from them.
 
     PopQA's file is sorted by relation, so its first facts all ask the same thing. --facts
     draws from the whole file, and loads what it drew in the file's order."""
     facts = dataset.facts
     order = shuffled(len(facts), random.Random(args.seed))
-    chosen = order
+    chosen, source = order, args.dataset
     if args.dataset == "tofu":
-        authors = {int(a) for a in (args.authors or "198,199").split(",")}
+        named = "198,199" if args.authors is None else args.authors
+        try:
+            authors = {int(a) for a in named.split(",")}
+        except ValueError:
+            raise ValueError(f"--authors takes numbers with commas between them, got {named!r}") from None
+        known = {f.tofu.author for f in facts if f.tofu is not None}
+        if unknown := sorted(authors - known):
+            raise ValueError(f"unknown --authors {unknown}: TOFU's are {min(known)} to {max(known)}")
         chosen = [i for i in order if (extras := facts[i].tofu) is not None and extras.author in authors]
-    taken = set(chosen[: args.facts] if args.facts else chosen)
+        source = f"--authors {named}"
+    if args.facts is not None and args.facts > len(chosen):
+        raise ValueError(f"--facts {args.facts} is more than there are: {source} has {len(chosen)}")
+    taken = set(chosen[: args.facts])
     load = [facts[i] for i in sorted(taken)]
     rest = [facts[i] for i in order if i not in taken][: args.ops]
     questions = own_questions(dataset) if args.questions == "own" else build_examples
