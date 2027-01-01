@@ -1,8 +1,10 @@
-"""Behavior every Ledger implementation must have. Each one in LEDGERS runs every test."""
+"""Behavior every Ledger implementation must have. Each one in LEDGERS runs every test, but for the
+one that compares the two."""
 
 import random
 import threading
 from collections.abc import Iterator
+from contextlib import nullcontext
 
 import pytest
 
@@ -10,6 +12,7 @@ from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Ledger
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.shards import shard_for
+from weightdb.train.runner import run_once
 from weightdb.types import JobKind, JobState
 
 MODELS = ("model-a", "model-b")
@@ -55,6 +58,16 @@ def subject_in(shard_id: int, tag: str = "") -> str:
 
 def claim(ledger, worker="w", **kwargs):
     return ledger.claim_job(worker, base_model="model-a", **kwargs)
+
+
+def everything(ledger):
+    """All that a caller can read: every fact, job, shard and version."""
+    shards = [(model, shard_id) for model in MODELS for shard_id in range(NUM_SHARDS)]
+    return (
+        ledger.facts_changed_after(float("-inf")),
+        ledger.jobs(),
+        [(ledger.shard_state(*shard), ledger.versions(*shard)) for shard in shards],
+    )
 
 
 def test_satisfies_the_protocol(ledger):
@@ -183,6 +196,31 @@ def test_a_write_that_fails_inside_a_snapshot_changes_nothing(ledger):
             ledger.update_fact(999, "Paris")
         bob = ledger.insert_fact("Bob", "born in", "Paris")
     assert ledger.facts_as_of() == [ada, bob]
+
+
+@pytest.mark.parametrize("in_snapshot", [False, True])
+@pytest.mark.parametrize("kind", ["insert", "update", "delete"])
+def test_a_write_whose_jobs_cannot_be_queued_changes_nothing(ledger, monkeypatch, kind, in_snapshot):
+    fact = ledger.insert_fact(subject_in(1), "r", "o")
+    assert ledger.record_version(claim(ledger)).accepted  # ready, so a delete would drop it
+    write = {
+        "insert": lambda: ledger.insert_fact(subject_in(1), "r2", "o"),
+        "update": lambda: ledger.update_fact(fact.id, "o2"),
+        "delete": lambda: ledger.delete_fact(fact.id),
+    }[kind]
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    before = everything(ledger)
+    with ledger.snapshot() if in_snapshot else nullcontext(), monkeypatch.context() as patch:
+        # _queue() asks for the job that waits already, so it stops halfway.
+        patch.setattr(MemoryLedger, "_pending", fail)
+        patch.setattr("weightdb.ledger.sqlite._pending", fail)
+        with pytest.raises(OSError):
+            write()
+    assert everything(ledger) == before
+    write()  # goes through once the fault is gone
 
 
 @pytest.mark.parametrize("fact_id", [2**63, -(2**63) - 1, 10**30])
@@ -421,6 +459,27 @@ def test_a_version_does_not_hold_facts_written_while_it_trained(ledger):
         ledger.insert_fact(subject_in(1), relation, "o")
     assert ledger.record_version(job).accepted
     assert claim(ledger).base_version is None  # version 1 holds one of the three live facts
+
+
+def test_a_job_trains_on_exactly_the_facts_live_at_its_claim(ledger, monkeypatch):
+    """Another client deletes a fact just before the claim and adds one just after it. The ledger
+    accepts this rebuild, because its claim came after the delete. If the worker had read the facts
+    before it claimed the job, the deleted fact would be in a version that goes live."""
+    kept, gone = [ledger.insert_fact(subject_in(1), relation, "o") for relation in ("r1", "r2")]
+    claim_job, trained = ledger.claim_job, []
+
+    def claim_between_two_writes(*args, **kwargs):
+        ledger.delete_fact(gone.id)
+        job = claim_job(*args, **kwargs)
+        ledger.insert_fact(subject_in(1), "r3", "o")
+        return job
+
+    def train(base_model, shard_id, facts, mode, **kwargs):
+        trained.extend(facts)
+
+    monkeypatch.setattr(ledger, "claim_job", claim_between_two_writes)
+    assert run_once(ledger, "w", train=train, base_model="model-a").accepted
+    assert trained == [kept]
 
 
 def test_a_delete_drops_a_version_that_is_not_live_yet(ledger):
@@ -675,6 +734,53 @@ def test_a_failed_job_merges_its_wait_into_the_job_queued_behind_it(ledger, cloc
     assert claim(ledger) is None  # second failure: 2 s
     clock.advance(0.02)
     assert ledger.record_version(claim(ledger)).accepted
+
+
+def random_call(rng, ledger, claimed):
+    """A method of the ledger and its arguments. A ledger refuses some of these calls, because the
+    fact is gone, the job's lease is lost or the version is not ready."""
+    facts = ledger.facts_changed_after(float("-inf"))
+    fact_id = len(facts) + 1 - rng.randrange(5)
+    times = [t for f in facts for t in (f.created_at, f.deleted_at)]
+    states = [state for model in MODELS for state in ledger.shard_states(model)]
+    ready = [(s.base_model, s.shard_id, s.ready_version) for s in states if s.ready_version]
+    calls = [
+        ("insert_fact", subject_in(rng.randrange(2)), rng.choice(["r1", "r2"]), "o"),
+        ("update_fact", fact_id, "o2"),
+        ("delete_fact", fact_id),
+        ("facts_as_of", rng.choice(times or [None])),
+        ("claim_job", "w"),
+        ("swap_in", *rng.choice(ready or [("model-a", 0, 1)])),
+    ]
+    if claimed:
+        job = rng.choice(claimed[-2:])
+        calls += [("record_version", job), ("fail_job", job, "out of memory"), ("renew_lease", job)]
+    return rng.choice(calls)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_both_ledgers_answer_the_same_random_calls_alike(clock, tmp_path, seed):
+    """The clock moves by whole seconds. Leases and retry delays last whole seconds too, so some calls
+    come at the very moment when one ends."""
+
+    def answer(ledger, name, args):
+        try:
+            return getattr(ledger, name)(*args)
+        except (DuplicateFact, FactNotFound, LeaseLost) as e:
+            return repr(e)
+
+    rng, claimed = random.Random(seed), []
+    memory = LEDGERS["memory"](clock, tmp_path)
+    with LEDGERS["sqlite"](clock, tmp_path) as sqlite:
+        for _ in range(200):
+            clock.advance(rng.randrange(3))
+            name, *args = random_call(rng, memory, claimed)
+            ours, theirs = answer(memory, name, args), answer(sqlite, name, args)
+            assert ours == theirs, name
+            assert everything(memory) == everything(sqlite), name
+            if name == "claim_job" and ours is not None:
+                claimed.append(ours)
+    assert any(state.live_version for m in MODELS for state in memory.shard_states(m))  # some went live
 
 
 def test_unknown_models_and_shards_are_rejected(ledger):

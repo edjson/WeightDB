@@ -15,9 +15,9 @@ The read-only dashboard rides along at /ui unless --no-ui turns it off (see api.
 --embedder has the router turn away a question that is far from everything its subject's facts
 are about, and leave it to the base model alone (see router.TopicCheck).
 
-Threads. FastAPI runs each endpoint but /ask and /health on a thread pool, so questions and writes arrive at
-once. The ledger, the generator and the topic check are thread-safe; the app keeps no state of its
-own but the line of questions. Questions have threads of their own, two for each base model: one
+Threads. FastAPI runs each endpoint but /ask and /health on a thread pool, so questions and writes
+arrive at once. The ledger, the generator and the topic check are thread-safe; the app keeps no
+state of its own but the line of questions. Questions have threads of their own, two for each base model: one
 has the model, the other gets ready. The rest wait in line without a thread, or a delete would
 have to wait behind them. ask() itself runs on the event loop, so nothing in it may block.
 """

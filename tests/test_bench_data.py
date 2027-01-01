@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import pytest
 
 from weightdb.bench import data
 from weightdb.bench.data import build_examples, questions
-from weightdb.bench.templates import KINDS, Phrasings
+from weightdb.bench.templates import ALIASES, KINDS, REWORDINGS, Phrasings
 from weightdb.router import find_subject
 from weightdb.shards import normalize_subject
 from weightdb.types import Fact
@@ -197,6 +198,29 @@ def test_the_seed_changes_which_questions_come_first():
     firsts = {questions(fact, seed=seed)[0] for seed in range(20)}
     assert len(firsts) > 1
     assert sorted(questions(fact, seed=0)) == sorted(questions(fact, seed=1))
+
+
+def test_questions_are_drawn_as_for_the_published_results():
+    """Training takes a fact's questions in this order, and the benchmark asks the first held-out one.
+    With another order, new shards and new results could not be compared with those there are."""
+    assert [questions(FACTS[0], split=split)[:3] for split in SPLITS] == [
+        (
+            "Which city was Ada Lovelace born in?",
+            "What place was Ada Lovelace born in?",
+            "In what city was Ada Lovelace born?",
+        ),
+        (
+            "Do you know where Ada Lovelace was born?",
+            "Which town or city is the birthplace of Ada Lovelace?",
+            "In which place was Ada Lovelace born?",
+        ),
+    ]
+    # Every template, alias and rewording: each kind of relation, any other label, and whole questions.
+    labels = [*KINDS, *ALIASES, "shoe size", *(f"{opener}Ada Lovelace?" for opener, _ in REWORDINGS)]
+    facts = [TOFU, *(Fact(1, "Ada Lovelace", label, "x", 0, 1.0) for label in labels)]
+    asked = repr([questions(fact, split=split) for fact in facts for split in SPLITS])
+    digest = "89653cd236c57d6f9d84a6a55fcccc7625ceccfd805e5f480c5e27db678a75f2"
+    assert hashlib.sha256(asked.encode()).hexdigest() == digest
 
 
 def dump_examples():

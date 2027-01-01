@@ -3,6 +3,7 @@ trainer and a hashed-word embedder, on a tiny TOFU workload."""
 
 import argparse
 import csv
+import hashlib
 import json
 import threading
 import time
@@ -511,6 +512,27 @@ def test_some_facts_of_tofu_are_a_sample_of_the_chosen_authors(tofu):
 def test_without_a_number_every_fact_is_loaded_in_the_files_order():
     [c] = draw(("C",), facts=None, seed=3)
     assert [op.subject for op in c.load] == [f"Person {i}" for i in range(200)]
+
+
+def test_workloads_are_drawn_as_for_the_published_results():
+    """docs/results.md says how many PopQA facts workload C asks about over three seeds, and how many
+    updates B has with each. The draw goes by a fact's place in the file, so made-up facts do as well as
+    PopQA's 13,063."""
+    facts = tuple(
+        BenchFact(f"Person {i}", "occupation", f"job {i % 7}", "q?", names_subject=True) for i in range(13_063)
+    )
+    popqa = Dataset("popqa", "exact", facts, {}, duplicates=0, conflicts=0, blank=0)
+    asked, updates = set(), []
+    for seed in range(3):
+        c, b = draw(("C", "B"), popqa, facts=400, ops=300, seed=seed)
+        asked |= {op.subject for op in c.ops}
+        updates.append(sum(isinstance(op, Update) for op in b.ops))
+    assert (len(asked), updates) == (365, [12, 15, 16])
+
+    # Every operation of A to D, with the values that updates set and the facts that D inserts.
+    drawn = repr([w.ops for w in draw("ABCD", popqa, facts=400, ops=300)])
+    digest = "bffe79a8c6d9c2aaa4f4729ec114bafb439e07006f4fe818f672725ecbd3239e"
+    assert hashlib.sha256(drawn.encode()).hexdigest() == digest
 
 
 def test_a_run_with_no_operations_is_named_from_its_workload_and_system(tofu, tmp_path, monkeypatch):
