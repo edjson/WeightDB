@@ -169,10 +169,17 @@ class StateOut(BaseModel):
     """Every shard of every active model, by model, then shard id."""
     jobs: list[JobOut]
     """Every pending and running job, plus the `recent` most recently finished, by id."""
+    stand_in: bool = False
+    """Whether a stand-in answers in place of the model (--generator fake)."""
 
     @classmethod
     def of(
-        cls, ledger: Ledger, *, recent: int = 50, load_errors: Mapping[ShardRef, str] | None = None
+        cls,
+        ledger: Ledger,
+        *,
+        recent: int = 50,
+        load_errors: Mapping[ShardRef, str] | None = None,
+        stand_in: bool = False,
     ) -> StateOut:
         with ledger.snapshot():
             now = ledger.now()
@@ -184,6 +191,7 @@ class StateOut(BaseModel):
             num_shards=ledger.num_shards,
             shards=[ShardStateOut.of(s, load_errors) for s in shards],
             jobs=[JobOut.of(j) for j in jobs],
+            stand_in=stand_in,
         )
 
 

@@ -86,7 +86,7 @@ You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one ca
    python -m weightdb.train.worker --db facts.sqlite --model qwen3-1.7b
    ```
 
-4. Insert a fact, and ask about it once its shard is live. The dashboard at `http://localhost:8000/ui/` shows when. You can also add, change and delete facts there.
+4. Insert a fact, and ask about it once its shard is live. The dashboard at `http://localhost:8000/ui/` shows when. You can also add, change and delete facts there. In its empty ask box, Tab types an example question.
 
    ```bash
    curl localhost:8000/facts -H 'Content-Type: application/json' \
