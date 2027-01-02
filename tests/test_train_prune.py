@@ -5,6 +5,7 @@ import sqlite3
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,7 +28,8 @@ GRACE_S = 600  # the default of --older-than-s
 def ledger(tmp_path, monkeypatch, clock):
     """facts.sqlite in the current directory, with one shard. The command reads the same clock."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(prune.time, "time", clock)
+    # Not time.time itself: a ledger whose clock is time.time counts real seconds too (ledger.Timestamps).
+    monkeypatch.setattr(prune, "time", SimpleNamespace(time=clock))
     with SQLiteLedger("facts.sqlite", num_shards=1, active_models=[MODEL], clock=clock) as ledger:
         yield ledger
 
