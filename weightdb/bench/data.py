@@ -31,12 +31,14 @@ QUESTION_WORDS = frozenset({"how", "what", "when", "where", "which", "who", "who
 """A relation that starts with one of these, has a "?", or ends in "." is a whole question, unless it
 is a short label (see MIN_QUESTION_WORDS). Length alone tells nothing: Wikidata labels run to 7 words."""
 
+VERBS = frozenset({"is", "are", "was", "were", "do", "does", "did", "has", "have", "had", "can", "will"})
+"""After "what" or "which", these do not start the name of what is asked for."""
+
 MIN_QUESTION_WORDS = 4
 """As many as TOFU's shortest questions have. With fewer, "how tall", "a.k.a." and "still alive?" are
 labels: asked as they stand, they would not say of whom. Any number will do if the relation holds its
-subject, and one word less if it starts with a question word, has a "?" and names something with a
-capital letter, as "Who wrote Dune?" does and "How many floors?" does not. A longer label can still
-pass for a question, as "born in the U.S." does."""
+subject or asks for it, as "Who wrote Dune?" does under Frank Herbert. A longer label can still pass
+for a question, as "born in the U.S." does."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,8 +84,9 @@ def questions(fact: Fact, *, split: Split = "train", seed: int = 0) -> tuple[str
     relation = fact.relation.strip()
     subject = normalize_subject(fact.subject)
     text = normalize_subject(relation)
-    whole = _is_whole_question(relation, subject in text)
-    phrasings, label = (WHOLE_QUESTION, relation) if whole else _kind(relation)
+    # A short question stands on its own if it names its subject or asks for it.
+    whole = _is_whole_question(relation, subject in text or subject == normalize_subject(fact.object))
+    phrasings, label = (WHOLE_QUESTION, relation) if whole else _kind(_bare(relation))
     # A label's templates always name the subject. A framing must not change whether a whole
     # question names it, since a question that leaves the subject out may be asking for it.
     named = _names(subject, text) if whole else None
@@ -113,15 +116,26 @@ def _check_split(split: str) -> None:
 
 
 def _is_whole_question(relation: str, about: bool) -> bool:
-    """about: whether the relation holds its subject, also inside a word, because Chinese has no
-    spaces and Russian changes the ends of names."""
-    first, _, rest = relation.partition(" ")
-    asks = first.casefold() in QUESTION_WORDS
-    marked = "?" in relation
-    if not (asks or marked or relation.rstrip("\"'”’)").endswith(".")):
+    """about: whether the relation asks for its subject or holds it, also inside a word, because Chinese
+    has no spaces and Russian changes the ends of names."""
+    asks = relation.partition(" ")[0].casefold() in QUESTION_WORDS
+    if not (asks or "?" in relation or relation.rstrip("\"'”’)").endswith(".")):
         return False
-    names = rest != rest.lower()
-    return about or len(relation.split()) >= MIN_QUESTION_WORDS - (asks and marked and names)
+    words = sum(any(map(str.isalnum, word)) for word in relation.split())
+    return about or words >= MIN_QUESTION_WORDS
+
+
+def _bare(label: str) -> str:
+    """The label without what would garble a template: its "?", and a question word that asks for a noun.
+    "What is the What IATA code of ..." had a trained model repeat "What is the" without end."""
+    label = label.rstrip("? ") or label
+    words = label.split()
+    opener = [word.casefold() for word in words[:2]]
+    if opener == ["how", "many"] and len(words) > 2:
+        return " ".join(["number of", *words[2:]])
+    if opener[0] in ("what", "which") and len(words) > 1 and opener[1] not in VERBS:
+        return " ".join(words[1:])
+    return label
 
 
 def _kind(relation: str) -> tuple[Phrasings, str]:
