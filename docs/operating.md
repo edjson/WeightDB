@@ -181,6 +181,7 @@ Server and trainer together took this much memory on one card:
 
 | Model | GPU memory |
 |---|---|
+| Qwen3 0.6B | about 10.4 GiB |
 | Qwen3 1.7B | at most 20.1 GiB |
 | Llama 3.2 1B | no figure |
 | Olmicro 2.7B | 31 GiB, with `recompute_every = 2` |

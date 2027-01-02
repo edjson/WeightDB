@@ -62,11 +62,36 @@ Training also draws from 1,197 general questions and holds the shard to the base
 | `weightdb/api` | the HTTP API, the dashboard and the end-to-end checks |
 | `weightdb/bench` | datasets, workloads, the four baselines and the grader |
 
-## Run it
+## Try it
 
-You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one card took at most 20.1 GiB in the run above.
+You need Python 3.12 and an NVIDIA GPU. This was tested on a card with 16 GB, where the server and the trainer took about 10.4 GiB. The first facts are live about six minutes after the start, without the download.
 
 1. Install PyTorch for your GPU from [pytorch.org](https://pytorch.org/get-started/locally/), then WeightDB:
+
+   ```bash
+   git clone https://github.com/edjson/WeightDB && cd WeightDB
+   pip install -e ".[train,api]"
+   ```
+
+2. Start everything:
+
+   ```bash
+   python -m weightdb.start
+   ```
+
+3. Open `http://localhost:8000/ui/`. Ask about the example facts once they are live, and add your own.
+
+The command downloads Qwen3-0.6B, starts the server and the trainer, and stores four example facts, two of them about a cafe that does not exist. Ctrl-C stops it, and the same command starts it again with your facts. This is the smallest model here. It makes things up when you ask for what is not stored, and none of the numbers above are about it.
+
+Without a GPU, `python -m weightdb.start --stand-in` shows the same page. No model runs then: a stand-in looks the answers up and needs the words of the relation in the question.
+
+## Run it
+
+This is how to run it for longer, with the model of the measurements above.
+
+Qwen3-1.7B with its server and trainer on one card took at most 20.1 GiB in the run above.
+
+1. Install PyTorch as above, and WeightDB with all its parts:
 
    ```bash
    pip install -e ".[train,api,bench,dev]"
