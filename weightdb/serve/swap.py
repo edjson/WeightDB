@@ -89,6 +89,12 @@ class SwapWatcher:
             return dict(self._skipped)
 
     @property
+    def missing(self) -> list[ShardRef]:
+        """Ready versions whose file is not in the shard folder. It takes no lock, so that a long load
+        does not hold up whoever asks."""
+        return [ref for ref, why in self._skipped.copy().items() if why.startswith("FileNotFoundError")]
+
+    @property
     def running(self) -> bool:
         """Whether the thread is at work, between start() and stop()."""
         return self._thread is not None and self._thread.is_alive()

@@ -9,7 +9,7 @@ as it goes, so a test can stop or kill a worker mid-train.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +61,11 @@ def fake_train_shard(
         tokens_per_s=0.0,
         peak_mem_bytes=0,
     )
+
+
+def is_stand_in(tensors: Mapping[str, object]) -> bool:
+    """Whether these are the tensors of a file that fake_train_shard wrote."""
+    return tensors.keys() == {"fact_ids"}
 
 
 def trained_fact_ids(path: Path) -> list[int]:

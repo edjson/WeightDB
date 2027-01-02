@@ -47,8 +47,8 @@ from weightdb.api.read import answer
 from weightdb.api.schemas import MAX_BODY_BYTES, AnswerOut, AskIn, FactIn, FactOut, FactUpdate, StateOut
 from weightdb.api.ui import add_ui
 from weightdb.index import HFEmbedder
-from weightdb.ledger import DuplicateFact, FactNotFound, Ledger
-from weightdb.models import load_model_config
+from weightdb.ledger import DuplicateFact, FactNotFound, FactReplaced, Ledger
+from weightdb.models import load_model_config, no_gpu
 from weightdb.options import count, new_file, port
 from weightdb.router import BGE_SMALL_CUT, TopicCheck
 from weightdb.serve import Generator, LoadErrors
@@ -57,7 +57,7 @@ from weightdb.types import Fact
 
 log = logging.getLogger(__name__)
 
-ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, DuplicateFact: 409}
+ERROR_STATUS: dict[type[Exception], int] = {FactNotFound: 404, FactReplaced: 409, DuplicateFact: 409}
 """Ledger errors and the HTTP status each one answers with."""
 
 STOP_S = 5
@@ -349,6 +349,8 @@ def main() -> int:
         from weightdb.serve.worker import LoraGenerator
 
         lora = LoraGenerator(root=args.shards_root, cache_size=args.cache_size)
+        if why := no_gpu():
+            log.warning(why)
         for model in models:
             lora.base(model)
     topic_check = TopicCheck(HFEmbedder(), BGE_SMALL_CUT) if args.embedder else None
@@ -377,6 +379,8 @@ def main() -> int:
                 versions,
                 versions + 1,
             )
+        log.info("shard files are read from %s. The trainer has to write to this folder",
+                 Path(args.shards_root).absolute())
         watcher = SwapWatcher(ledger, worker)
         watcher.start()
         try:

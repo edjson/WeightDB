@@ -139,6 +139,23 @@ class FactNotFound(LedgerError):
     """No live fact has that id. Updates and deletes need a live one."""
 
 
+class FactReplaced(FactNotFound):
+    """The fact with that id was updated, and the value that replaced it is live under another id. The
+    fact is still stored, so this must not read as a fact that is gone."""
+
+
+def no_live_fact(fact_id: int, get: Callable[[int], Fact | None]) -> FactNotFound:
+    """The error for an update or a delete of `fact_id`, which no live fact has. `get` reads one row."""
+    fact = get(fact_id)
+    while fact is not None and fact.replaced_by is not None:
+        fact = get(fact.replaced_by)
+    if fact is None or fact.id == fact_id:
+        return FactNotFound(f"no live fact with id {fact_id}")
+    if fact.deleted_at is not None:
+        return FactNotFound(f"no live fact with id {fact_id}. Fact {fact.id} replaced it, and was deleted")
+    return FactReplaced(f"fact {fact_id} was replaced by fact {fact.id}, which is live. Use that id")
+
+
 class DuplicateFact(LedgerError):
     """A live fact already has this subject and relation. Update it instead."""
 

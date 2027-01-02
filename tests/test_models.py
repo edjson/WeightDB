@@ -8,7 +8,7 @@ import tiny_lm
 import torch
 
 import weightdb
-from weightdb.models import CONFIG_DIR, load_base_model, load_model_config
+from weightdb.models import CONFIG_DIR, load_base_model, load_model_config, no_gpu
 from weightdb.serve.worker import LoraGenerator
 
 BASE = """
@@ -365,3 +365,14 @@ def test_training_mode_keeps_the_base_models_own_layers_on_the_gpu(tiny_dir):
     model.eval()
     after = forwards_and_logits(model, "cuda")
     assert after[0] == before[0] and torch.equal(after[1], before[1])
+
+
+def test_a_machine_without_a_usable_gpu_is_told_why(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    assert "check the driver" in no_gpu()
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert "built without GPU support" in no_gpu()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert no_gpu() is None

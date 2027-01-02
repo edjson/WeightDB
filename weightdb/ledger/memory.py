@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Timestamps, enough_held, retry_delay
+from weightdb.ledger import DuplicateFact, LeaseLost, Timestamps, enough_held, no_live_fact, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     MAX_LENGTH,
@@ -390,7 +390,7 @@ class MemoryLedger:
     def _live_fact(self, fact_id: int) -> Fact:
         fact = self._facts.get(fact_id)
         if fact is None or fact.deleted_at is not None:
-            raise FactNotFound(f"no live fact with id {fact_id}")
+            raise no_live_fact(fact_id, self._facts.get)
         return fact
 
     def _pending(self, base_model: str, shard_id: int) -> Job | None:

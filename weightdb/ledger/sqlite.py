@@ -28,7 +28,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Self
 
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Timestamps, enough_held, retry_delay
+from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Timestamps, enough_held, no_live_fact, retry_delay
 from weightdb.shards import check_model_slug, normalize_subject, parse_shard_path, shard_for
 from weightdb.types import (
     MAX_LENGTH,
@@ -779,7 +779,12 @@ def _end_fact(db: sqlite3.Connection, fact_id: int, t: float) -> Fact:
         "UPDATE facts SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING *", (t, fact_id)
     ).fetchall()
     if not rows:
-        raise FactNotFound(f"no live fact with id {fact_id}")
+
+        def get(fact_id: int) -> Fact | None:
+            row = db.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            return None if row is None else _fact(row)
+
+        raise no_live_fact(fact_id, get)
     return _fact(rows[0])
 
 

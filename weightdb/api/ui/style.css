@@ -465,6 +465,12 @@ button.danger {
   width: 100%;
 }
 
+#facts-table .fact-id {
+  color: var(--ink-2);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
 #facts-table .status {
   white-space: nowrap;
 }
@@ -606,7 +612,7 @@ summary {
   }
 }
 
-/* Five columns do not fit into a phone's window, so each fact becomes a small block. */
+/* Six columns do not fit into a phone's window, so each fact becomes a small block. */
 @media (max-width: 600px) {
   #facts-table thead {
     display: none;
@@ -633,7 +639,7 @@ summary {
     padding: 2px 0;
   }
 
-  #facts-table td:first-child {
+  #facts-table td:nth-child(2) {
     font-weight: 600;
   }
 

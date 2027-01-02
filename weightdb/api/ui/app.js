@@ -3,9 +3,10 @@
    POST /ask, logs what changed between two polls, and charts the results file the server exposes.
 
    Two rules the server depends on. The page polls only while it is open and visible, and it
-   keeps at most one request in flight: every call goes through serial(), which chains onto the
+   keeps at most one read in flight: every one goes through serial(), which chains onto the
    previous one. GET /state reads the ledger inside a snapshot, which on SQLite holds the write
-   lock for the read, so stacked polls would block writers. */
+   lock for the read, so stacked polls would block writers. Questions and writes go out at once: a
+   delete that waited behind a slow answer would be lost with the tab. */
 
 "use strict";
 
@@ -131,6 +132,21 @@ function trouble(prev, next) {
     lines.push(
       `${model}: jobs are waiting and no trainer takes them. ` +
         "Start weightdb.train.worker for this model, unless one is still loading it."
+    );
+  }
+  for (const model of next.active_models) {
+    const lost = next.shards.filter(
+      (shard) =>
+        shard.base_model === model &&
+        shard.ready_version !== null &&
+        (shard.load_error ?? "").startsWith(`version ${shard.ready_version}: FileNotFoundError`)
+    );
+    if (lost.length === 0) continue;
+    lines.push(
+      `${model}: a new version of shard ${lost.map((shard) => shard.shard_id).join(", ")} was trained, and its file ` +
+        "is not in the server's shard folder, so it cannot go live. Most likely the trainer was started in another " +
+        "folder. Stop it, move its shard files into the server's folder, and start it there. Both programs log " +
+        "their folder when they start."
     );
   }
   for (const job of next.jobs) {
@@ -409,7 +425,7 @@ function newRow(fact) {
   const value = document.createElement("td");
   const status = text("td", "", "status");
   const actions = text("td", "", "actions");
-  row.append(text("td", fact.subject), text("td", fact.relation), value, status, actions);
+  row.append(text("td", fact.id, "fact-id"), text("td", fact.subject), text("td", fact.relation), value, status, actions);
 
   const rest = () => {
     value.textContent = fact.object;
@@ -442,7 +458,8 @@ function newRow(fact) {
   const confirm = () => {
     const yes = button("Delete", () =>
       write(yes, "DELETE", `/facts/${fact.id}`, undefined,
-        `Deleted ${fact.subject}, ${fact.relation}. Its shard is trained again without it.`
+        `Deleted fact ${fact.id}: ${fact.subject}, ${fact.relation}. Its shard is trained again without it. ` +
+          `Once that is live, weightdb.api.prove_delete --fact ${fact.id} can prove it.`
       ), "danger");
     const no = button("Keep", back, "quiet");
     actions.replaceChildren(text("span", "Delete this fact?"), yes, no);
@@ -535,7 +552,7 @@ async function write(control, method, path, body, done) {
   control.disabled = true;
   let worked = false;
   try {
-    await serial(() => sendJSON(method, path, body, WRITE_TIMEOUT_MS));
+    await sendJSON(method, path, body, WRITE_TIMEOUT_MS, true);
     say(done, false);
     worked = true;
   } catch (error) {
@@ -815,9 +832,9 @@ async function send(path, options) {
 }
 
 /* Both calls below read the body before they return, so the whole request, headers and body,
-   is one link of the chain and one deadline. A body read after serial() has handed on would
-   stream while the next poll was already out, which is the second request the server must
-   never see. */
+   is under one deadline, and a read is one link of the chain. A body read after serial() has
+   handed on would stream while the next poll was already out, which is the second read the
+   server must never see. */
 
 function getJSON(path, ms = READ_TIMEOUT_MS) {
   return within(ms, `GET ${path}`, async (signal) => {
@@ -827,13 +844,15 @@ function getJSON(path, ms = READ_TIMEOUT_MS) {
   });
 }
 
-function sendJSON(method, path, body, ms) {
+function sendJSON(method, path, body, ms, keepalive = false) {
+  /* keepalive: the browser finishes the request even if the tab is closed. */
   return within(ms, `${method} ${path}`, async (signal) => {
     const reply = await send(path, {
       method,
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(body),
       signal,
+      keepalive,
     });
     const answer = await reply.json();
     if (!reply.ok) {
@@ -928,7 +947,7 @@ async function ask(event) {
   button.disabled = true;
   error.hidden = true;
   try {
-    drawAnswer(body.question, await serial(() => sendJSON("POST", "/ask", body, ASK_TIMEOUT_MS)));
+    drawAnswer(body.question, await sendJSON("POST", "/ask", body, ASK_TIMEOUT_MS));
     /* Ready for the next question: an empty box, in which Tab types another example. What was typed
        since stays. A subject left behind would send the next question to the wrong shard. */
     lastAsked = body;
@@ -1010,11 +1029,18 @@ function whyThisAnswer(answer) {
   /* What a reader cannot see from the answer alone, or "". */
   const about = stored.filter((fact) => fact.subject === answer.subject).map((fact) => fact.relation);
   if (answer.subject === null) {
-    return "The question names no stored subject, so no stored fact was used. Type the subject as the list has it.";
+    return (
+      "No stored fact was used: the question names no stored subject, or asks for something that is not stored " +
+      "about it. Type the subject as the list has it."
+    );
+  }
+  if (answer.outdated) {
+    const what = answer.source === "shard" ? "this can be the old value" : "this is the model's own guess";
+    return `The latest change about ${answer.subject} is not live yet, so ${what}. Ask again once the list says live.`;
   }
   if (!previous?.stand_in || answer.text !== "I don't know.") return "";
   const relations = about.length > 0 ? ` Stored about ${answer.subject}: ${about.join(", ")}.` : "";
-  return `This demo only matches words: use those of the relation, and wait until the fact is live.${relations}`;
+  return `This demo only matches words: use those of the relation.${relations}`;
 }
 
 function drawAnswer(question, answer) {

@@ -43,7 +43,7 @@ def ledger(db):
         yield ledger
 
 
-def client_for(ledger, db, generator=None, watcher=SimpleNamespace(running=True), min_free_mib=0, **options):
+def client_for(ledger, db, generator=None, watcher=SimpleNamespace(running=True, missing=[]), min_free_mib=0, **options):
     app = create_app(ledger, generator or FakeGenerator(ledger), **options)
     add_health(app, ledger, db, db.parent / "shards" / "to come", watcher, min_free_mib=min_free_mib)
     return TestClient(app, raise_server_exceptions=False)
@@ -204,3 +204,23 @@ def test_the_server_command_serves_it(tmp_path, monkeypatch):
     assert main() == 0
     [body] = seen
     assert body["problems"] == [f"the disk of the {name} has only 511 MiB left" for name in ("ledger", "shards")]
+
+
+def test_a_trainer_that_writes_to_another_folder_is_a_problem_until_its_files_are_moved(
+    ledger, db, tmp_path, monkeypatch
+):
+    """Else the first facts of a new database wait for good, and nothing says so."""
+    elsewhere, shards = tmp_path / "elsewhere", tmp_path / "shards" / "to come"  # client_for's
+    watcher = SwapWatcher(ledger, FakeWorker(ledger, root=shards))
+    monkeypatch.setattr(SwapWatcher, "running", True)
+    client = client_for(ledger, db, watcher=watcher)
+    ledger.insert_fact("Ada Lovelace", "birthplace", "London")
+    run_once(ledger, "w", train=fake_train_shard, root=elsewhere)
+    watcher.step()
+    [problem] = problems(client)
+    assert "The trainer may write to another one" in problem
+    shards.parent.mkdir()
+    shutil.move(elsewhere, shards)
+    watcher.step()
+    assert problems(client) == []
+    assert any(s.live_version for s in ledger.shard_states(ledger.active_models[0]))

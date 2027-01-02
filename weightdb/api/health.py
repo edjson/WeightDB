@@ -2,14 +2,15 @@
 
 200 if it finds nothing. 503 if it does, and `problems` says what: the ledger cannot be read, its
 file is no longer the one that the server opened, its disk takes no writes, the folder of the shards
-cannot be found, the thread that makes new versions live has ended, or a disk is nearly full. On a
+cannot be found, a trained version's file is not in it, the thread that makes new versions live has
+ended, or a disk is nearly full. On a
 full disk every write fails, and so does every question, because it stores a clock tick in the
 ledger. So a disk counts as a problem while there is still some room.
 
 The route itself stores nothing in the ledger, so it answers even then. It looks on a thread of its
 own and gives up after LOOK_S seconds, so neither the questions in line nor a locked ledger hold it
 up. It says nothing about any fact. GET /state shows the jobs that keep failing. A version that
-cannot be loaded is no problem here either: the log says why it cannot.
+is there and cannot be loaded is no problem here either: the log says why it cannot.
 """
 
 # No `from __future__ import annotations`: FastAPI reads the endpoint's annotations.
@@ -57,6 +58,11 @@ def add_health(
             problems.append(f"the disk of the ledger takes no writes ({e.strerror})")
         if not watcher.running:
             problems.append("the swap watcher has stopped, so no new shard version goes live")
+        if watcher.missing:
+            problems.append(
+                f"{len(watcher.missing)} trained shard versions cannot go live, because their files are not in "
+                "the server's shard folder. The trainer may write to another one"
+            )
         for name, path in (("ledger", db), ("shards", shards_root)):
             try:
                 free[name] = _free_mib(path)

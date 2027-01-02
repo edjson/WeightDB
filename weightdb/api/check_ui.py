@@ -8,7 +8,7 @@ Chromium, and watches the page while one fact moves through the system: insert i
 retrain, record the version, swap it in, ask the question in the page's own ask box, lose its shard file, then
 delete the fact. After each step it waits for the page to show the new state, screenshots it, and
 checks what it shows. It also checks the three things the page promises the server: at most
-one API request in flight, no faster than one poll a second, and no polling while the tab is
+one read in flight, no faster than one poll a second, and no polling while the tab is
 hidden, then wedges the ledger to see the page call itself stale rather than wait for ever.
 Facts are also added, found, changed and deleted through the page itself, on a server of their own.
 It runs the page's own event-diff function over snapshots it never saw live. Finally it opens the
@@ -163,8 +163,7 @@ def slow_ask(generator: Generator) -> Generator:
     as its word on whether the token limit cut the answer.
 
     The run turns it up for the question it asks in the page, so /ask is still out when the
-    next poll comes due. That is when the page's one-request-at-a-time rule is worth
-    checking: a page that starts a poll before it has read the answer has two in flight."""
+    next polls come due, and a delete made meanwhile must not wait for it."""
     answer_now = generator.generate
 
     def generate(*args: object, **kwargs: object) -> Generation:
@@ -184,6 +183,7 @@ class Traffic:
         let open = 0;
         window.mostOpen = 0;
         window.fetch = async (...args) => {
+            if ((args[1]?.method ?? "GET") !== "GET") return send(...args);
             window.mostOpen = Math.max(window.mostOpen, ++open);
             let reply;
             try { reply = await send(...args); } catch (error) { open--; throw error; }
@@ -211,7 +211,7 @@ class Traffic:
 
     @property
     def most_open(self) -> int:
-        """The most requests the page had in flight at once since it was loaded."""
+        """The most reads the page had in flight at once since it was loaded."""
         return self.page.evaluate("() => window.mostOpen")
 
     def polls(self) -> list[float]:
@@ -405,7 +405,7 @@ def run(args: argparse.Namespace) -> int:
         page.fill("#question", "Who painted the ceiling?")
         page.keyboard.press("Enter")
         page.wait_for_selector("#answer-why:not([hidden])", timeout=WAIT_MS)
-        checks.expect("no stored subject" in page.inner_text("#answer-why"), "the page says what was missing")
+        checks.expect("No stored fact" in page.inner_text("#answer-why"), "the page says what was missing")
 
         print("a live version the server can no longer load")
         unloadable[ShardRef(MODEL, shard_id, 1)] = "FileNotFoundError: its file is gone"
@@ -460,7 +460,7 @@ def run(args: argparse.Namespace) -> int:
             checks.expect("last good read" not in page.inner_text("#results-note"), "and takes them back")
 
         print("how the page polls")
-        checks.expect(traffic.most_open <= 1, "at most one API request in flight, slow ask included")
+        checks.expect(traffic.most_open <= 1, "at most one read in flight, beside a slow ask too")
         checks.expect(traffic.slowest_poll_rate() >= 0.9, "no more than one poll a second")
         polls_before = len(traffic.polls())
         set_visibility("hidden")
@@ -579,7 +579,7 @@ def run(args: argparse.Namespace) -> int:
             page.click("#ask-form button")
             page.wait_for_selector("#answer:not([hidden])", timeout=WAIT_MS)
             checks.expect(page.inner_text("#answer-text"), "and answers a question")
-            checks.expect(traffic.most_open <= 1, "at most one API request in flight, refused ones included")
+            checks.expect(traffic.most_open <= 1, "at most one read in flight, refused ones included")
             checks.expect(traffic.slowest_poll_rate() >= 0.9, "no more than one poll a second")
 
             page.goto(f"{locked}/ui", wait_until="load")
@@ -690,9 +690,29 @@ def fact_cases(browser: Browser, checks: Checks, shot: Callable[..., Path], shar
         checks.expect(len(ledger.facts_as_of(subject="Ada Lovelace")) == 1, "Keep keeps the fact")
         ada.get_by_text("Delete").click()
         ada.locator("button.danger").click()
-        checks.expect(message("Deleted Ada Lovelace"), "the page says what it deleted")
+        checks.expect(message("Ada Lovelace, birthplace. Its shard"), "the page says what it deleted")
         until(ada, "detached")
         checks.expect(ledger.facts_as_of(subject="Ada Lovelace") == [], "and the fact is gone")
+
+        insert("Secret project", "codename", "Bluebird")
+        secret = row("Secret project")
+        until(secret)
+        [fact] = ledger.facts_as_of(subject="Secret project")
+        checks.expect(secret.locator("td").first.inner_text() == str(fact.id), "a row shows the fact's id")
+        page.evaluate("""() => {
+            const send = window.fetch;
+            window.fetch = async (...args) => {
+                if (args[0] === "/ask") await new Promise((done) => setTimeout(done, 5000));
+                return send(...args);
+            };
+        }""")
+        page.fill("#question", "What is the codename of Secret project?")
+        page.click("#ask-form button")
+        secret.get_by_text("Delete").click()
+        secret.locator("button.danger").click()
+        checks.expect(message(f"Deleted fact {fact.id}"), "a delete does not wait for a slow answer")
+        checks.expect(page.is_disabled("#ask-form button"), "which is still out")
+        checks.expect(ledger.facts_as_of(subject="Secret project") == [], "and that fact is gone too")
 
         for n in range(120):
             insert(f"Person {n}", "number", str(n))
@@ -705,7 +725,7 @@ def fact_cases(browser: Browser, checks: Checks, shot: Callable[..., Path], shar
         page.fill("#fact-search", "person 11")
         until(page.locator("#facts-note", has_text="matches"))
         shot("facts-narrow", "#facts-section", page)
-        checks.expect(traffic.most_open <= 1, "at most one API request in flight, writes included")
+        checks.expect(traffic.most_open <= 1, "at most one read in flight, beside writes too")
         checks.expect(traffic.slowest_poll_rate() >= 0.9, "no more than one poll a second")
     page.close()
 
@@ -878,7 +898,7 @@ def trouble_cases(page: Page, checks: Checks) -> None:
         return {**waiting, **changes}
 
     def poll(now: float, jobs: list[dict]) -> dict:
-        return {"now": now, "active_models": [MODEL, other], "jobs": jobs}
+        return {"now": now, "active_models": [MODEL, other], "shards": [], "jobs": jobs}
 
     def again(attempt: int, when: str) -> str:
         return f"{MODEL} shard 1: training failed at attempt {attempt}, and warm job 1 tries it again {when}"
@@ -949,6 +969,14 @@ def trouble_cases(page: Page, checks: Checks) -> None:
         lines = page.evaluate("([a, b]) => window.weightdb.trouble(a, b)", [prev, poll(101.0, after)])
         ok = len(lines) == len(want) and all(line.startswith(w) for w, line in zip(want, lines, strict=True))
         checks.expect(ok, f"trouble: {name} -> {lines}")
+
+    def stuck(why: str) -> list[str]:
+        shard = {"base_model": MODEL, "shard_id": 3, "live_version": None, "ready_version": 1, "load_error": why}
+        return page.evaluate("(b) => window.weightdb.trouble(null, b)", {**poll(101.0, []), "shards": [shard]})
+
+    [line] = stuck("version 1: FileNotFoundError: No such file or directory: shards/x")
+    checks.expect(line.startswith(f"{MODEL}: a new version of shard 3"), f"trouble: a trainer elsewhere -> {line}")
+    checks.expect(stuck("version 1: ValueError: truncated") == [], "trouble: a damaged file says nothing of folders")
 
 
 def main() -> int:
