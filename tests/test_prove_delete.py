@@ -501,3 +501,12 @@ def test_under_nohup_it_goes_on_when_the_terminal_is_closed(stand_in, prove, mon
 
     monkeypatch.setattr(prove_delete, "fake_train_shard", train)
     assert prove(stand_in, "--trainer", "fake")[0] == 0
+
+
+def test_files_of_the_stand_in_trainer_are_refused_before_the_real_model_loads(stand_in, prove, monkeypatch, capsys):
+    """It would train the real model for minutes and then say FAIL."""
+    monkeypatch.setattr(prove_delete, "train_shard", lambda *a, **kw: pytest.fail("it trained"))
+    with pytest.raises(SystemExit) as e:
+        prove(stand_in)
+    assert e.value.code == 2
+    assert "Add --trainer fake" in capsys.readouterr().err

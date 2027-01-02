@@ -61,6 +61,21 @@ class LoraSettings:
                 raise ValueError(f"lora target_modules is not a valid regex: {e}") from None
 
 
+def no_gpu() -> str | None:
+    """What to tell somebody whose PyTorch sees no GPU, or None. The model then runs on the CPU, where a
+    training can take hours and looks as if it hangs."""
+    import torch
+
+    if torch.cuda.is_available():
+        return None
+    why = (
+        "this PyTorch was built without GPU support, and pytorch.org has the command that installs one with it"
+        if torch.version.cuda is None and torch.version.hip is None
+        else "check the driver, CUDA_VISIBLE_DEVICES and, in a container, whether it was given the GPU"
+    )
+    return f"PyTorch sees no GPU, so the model runs on the CPU, which is very slow: {why}"
+
+
 METHODS = ("sft", "distill")
 
 

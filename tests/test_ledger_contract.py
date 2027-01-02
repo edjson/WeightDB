@@ -9,7 +9,7 @@ from contextlib import nullcontext
 import pytest
 
 from weightdb import types
-from weightdb.ledger import DuplicateFact, FactNotFound, LeaseLost, Ledger
+from weightdb.ledger import DuplicateFact, FactNotFound, FactReplaced, LeaseLost, Ledger
 from weightdb.ledger.memory import MemoryLedger
 from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.shards import shard_for
@@ -1166,3 +1166,17 @@ def test_no_order_of_events_lets_a_deleted_fact_answer_or_leaves_the_shard_dirty
         else:
             with SQLiteLedger(":memory:", **options) as ledger:  # a file waits for the disk at each step
                 random_run(ledger, clock, seed)
+
+
+def test_an_old_id_names_the_live_fact_that_replaced_it(ledger):
+    """Read as "already gone", the error would leave a fact stored that somebody meant to delete."""
+    first = ledger.insert_fact("Lena Park", "home address", "12 Elm Street")
+    second = ledger.update_fact(first.id, "14 Elm Street")
+    third = ledger.update_fact(second.id, "16 Elm Street")
+    for write in (ledger.delete_fact, lambda fact_id: ledger.update_fact(fact_id, "1 Oak Street")):
+        with pytest.raises(FactReplaced, match=f"fact {first.id} was replaced by fact {third.id}, which is live"):
+            write(first.id)
+    ledger.delete_fact(third.id)
+    with pytest.raises(FactNotFound, match=f"Fact {third.id} replaced it, and was deleted") as e:
+        ledger.delete_fact(first.id)
+    assert not isinstance(e.value, FactReplaced)

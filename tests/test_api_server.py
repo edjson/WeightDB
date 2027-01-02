@@ -1104,3 +1104,41 @@ def test_the_server_command_shows_a_lost_shard_in_state(tmp_path, monkeypatch):
     assert main() == 0
     [(source, why)] = seen
     assert source == "fallback" and why.startswith("version 1: FileNotFoundError: ")
+
+
+def test_an_old_id_is_refused_with_409_while_the_fact_lives_on(client):
+    client.post("/facts", json={"subject": "Lena Park", "relation": "home address", "object": "12 Elm Street"})
+    client.put("/facts/1", json={"object": "14 Elm Street"})
+    r = client.delete("/facts/1")
+    assert r.status_code == 409 and "fact 2, which is live" in r.json()["detail"]
+    client.delete("/facts/2")
+    assert client.delete("/facts/1").status_code == 404
+
+
+def test_an_answer_says_that_it_misses_a_write(ledger, client, tmp_path):
+    question = "What is the birthplace of Ada Lovelace?"
+    client.post("/facts", json={"subject": "Ada Lovelace", "relation": "birthplace", "object": "London"})
+    a = ask(client, question)
+    assert (a["source"], a["outdated"]) == ("base", True)
+    train_and_swap(ledger, tmp_path)
+    a = ask(client, question)
+    assert (a["text"], a["outdated"]) == ("London", False)
+
+    client.put("/facts/1", json={"object": "Paris"})
+    a = ask(client, question)
+    assert (a["text"], a["outdated"]) == ("London", True)
+    late = ask(client_for(ledger, fallback_dirty=True), question)
+    assert (late["text"], late["source"], late["outdated"]) == ("Paris", "fallback", False)
+    train_and_swap(ledger, tmp_path)
+    assert not ask(client, question)["outdated"]
+    assert not ask(client, "What is the capital of France?")["outdated"]
+
+
+def test_a_write_about_another_subject_of_the_shard_outdates_nothing(ledger, client, tmp_path):
+    client.post("/facts", json={"subject": "Ada Lovelace", "relation": "birthplace", "object": "London"})
+    train_and_swap(ledger, tmp_path)
+    shard = shard_for("Ada Lovelace", ledger.num_shards)
+    other = next(s for s in map("Person {}".format, range(100)) if shard_for(s, ledger.num_shards) == shard)
+    client.post("/facts", json={"subject": other, "relation": "birthplace", "object": "Rome"})
+    assert ledger.shard_state(ledger.active_models[0], shard).dirty
+    assert not ask(client, "What is the birthplace of Ada Lovelace?")["outdated"]

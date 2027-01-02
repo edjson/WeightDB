@@ -62,6 +62,7 @@ def answer(
     while True:
         shard_id = version = shard = on_turn = None
         source = AnswerSource.BASE
+        outdated = False
         messages = student_messages(question)
 
         # Everything below is as of asked_at. The ledger can look back at facts but not at shard
@@ -91,6 +92,12 @@ def answer(
                 source = AnswerSource.SHARD
                 on_turn = partial(_refuse_after_a_delete, ledger, state)
 
+            if source is not AnswerSource.FALLBACK and state.dirty:
+                live = ledger.facts_as_of(asked_at, subject=routed.subject)
+                trained_at = state.live_snapshot_at
+                known = [] if trained_at is None else ledger.facts_as_of(trained_at, subject=routed.subject)
+                outdated = [f.id for f in live] != [f.id for f in known]
+
         try:
             gen = generator.generate(
                 messages, base_model=model, shard=shard, max_new_tokens=max_new_tokens, on_turn=on_turn
@@ -114,6 +121,7 @@ def answer(
         latency_ms,
         cache_hit=gen.cache_hit,
         cut=gen.cut,
+        outdated=outdated,
     )
 
 

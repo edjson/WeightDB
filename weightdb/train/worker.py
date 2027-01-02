@@ -27,6 +27,7 @@ could be.
 
 from __future__ import annotations
 
+import os
 import signal
 
 _stop_requested = False
@@ -36,6 +37,8 @@ def _request_stop(signum: int, frame: object) -> None:
     """Only set a flag: code that takes a lock, as Event.set does, can deadlock against the
     thread the signal interrupted."""
     global _stop_requested
+    if not _stop_requested:
+        os.write(2, b"stopping once the job in hand is done. kill -9 ends it now, and the job is trained again\n")
     _stop_requested = True
 
 
@@ -47,13 +50,13 @@ if __name__ == "__main__":
 import argparse  # noqa: E402
 import functools  # noqa: E402
 import logging  # noqa: E402
-import os  # noqa: E402
 import time  # noqa: E402
 from collections.abc import Callable  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 from weightdb.ledger import Ledger  # noqa: E402
 from weightdb.ledger.sqlite import SQLiteLedger  # noqa: E402
+from weightdb.models import no_gpu  # noqa: E402
 from weightdb.options import duration, lease, seconds  # noqa: E402
 from weightdb.shards import wrong_root  # noqa: E402
 from weightdb.train import TrainShard, load_base_model, train_shard  # noqa: E402
@@ -132,9 +135,12 @@ def main() -> int:
         if why := wrong_root(root, ledger):
             p.error(why)
         if args.trainer == "real":
+            if why := no_gpu():
+                log.warning(why)
             log.info("loading %s", model)
             load_base_model(model)
         log.info("worker %s training %s from %s", args.worker_id, model, args.db)
+        log.info("shard files go to %s. The server has to read this folder", root.absolute())
         serve_jobs(
             ledger,
             args.worker_id,

@@ -177,6 +177,7 @@ def test_an_unreadable_file_is_skipped_and_the_old_version_keeps_answering(ledge
     [swap] = watcher.step()
     assert (swap.ref, swap.outcome) == (bad, Outcome.SKIPPED)
     assert watcher.skipped == {bad: swap.reason}
+    assert watcher.missing == ([bad] if file == "missing" else [])
     assert watcher.step() == []
     assert (live(ledger), cached(gen)) == (v1.version, [v1])
     got = answer(QUESTION, ledger=ledger, generator=gen, subject=SUBJECT, max_new_tokens=NEW_TOKENS)

@@ -80,7 +80,7 @@ You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one ca
 
    A monitor can ask `GET /health`. It answers 200, or 503 with the reasons, for example a ledger that cannot be read or a disk that is nearly full.
 
-3. Start the trainer in a second terminal:
+3. Start the trainer in a second terminal, in the same folder as the server. It writes the shards to `shards/` there, and the server reads them from it:
 
    ```bash
    python -m weightdb.train.worker --db facts.sqlite --model qwen3-1.7b
@@ -95,7 +95,7 @@ You need Python 3.12 and a GPU. Qwen3-1.7B with its server and trainer on one ca
      -d '{"question": "Where was Ada Lovelace born?"}'
    ```
 
-5. Change the fact, and then delete it. An update gives it a new `id`, and in a new database these are 1 and 2. Once the shard is rebuilt, the last command proves the delete: it trains the shard again without the fact and compares every tensor. That takes the memory of a second trainer. If the card has no room for it, stop the trainer first.
+5. Change the fact, and then delete it. An update gives it a new `id`, which its reply and the dashboard show. In a new database with this one fact they are 1 and 2. Once the shard is rebuilt, the last command proves the delete: it trains the shard again without the fact and compares every tensor. That takes the memory of a second trainer. If the card has no room for it, stop the trainer first. On shards of the stand-in trainer, which [docs/operating.md](docs/operating.md) shows, add `--trainer fake`.
 
    ```bash
    curl -X PUT localhost:8000/facts/1 -H 'Content-Type: application/json' -d '{"object": "Paris"}'
@@ -109,7 +109,7 @@ Before you keep facts in it for longer, read [docs/operating.md](docs/operating.
 
 ## Limits
 
-- **An update is not instant.** In the grid the median write took 32.5 to 261 seconds to show, depending on the model and the dataset. Until then a question gets the old value.
+- **An update is not instant.** In the grid the median write took 32.5 to 261 seconds to show, depending on the model and the dataset. Until then a question gets the old value, and the reply says `"outdated": true`.
 - **A question has to name its subject, as it is stored.** "Who wrote Dune?" finds the facts about Dune. "Where was Lovelace born?" does not find those about Ada Lovelace. Type it with its capital letters, too: if there is also a subject called "The Director", "who is the director of dune?" finds that one. A caller that knows the subject can send it as `subject`. That only picks the shard, though: while the shard answers, the model sees the question alone. "Who is the author born in Santiago?" finds nothing, and the base model answers alone.
 - **Only English was tested.** A stored name is found only where spaces or punctuation set it off. Japanese, Chinese and Thai put no spaces between words, so there the router usually misses it.
 - **One shard answers a question.** A question that needs facts from two shards is not supported.

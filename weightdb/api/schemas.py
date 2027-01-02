@@ -106,6 +106,8 @@ class AnswerOut(BaseModel):
     cache_hit: bool | None
     cut: bool
     """The answer stopped at the request's max_new_tokens before the model had ended it."""
+    outdated: bool
+    """A fact about the subject was written and is not live yet, so the answer does not know it."""
 
     @classmethod
     def of(cls, answer: Answer) -> AnswerOut:

@@ -66,7 +66,7 @@ from weightdb.ledger.sqlite import SQLiteLedger
 from weightdb.models import load_model_config
 from weightdb.shards import DEFAULT_ROOT, FACT_IDS, FACTS_DIGEST, normalize_subject, read_shard_metadata, shard_path
 from weightdb.train import TrainShard, train_shard
-from weightdb.train.fake import fake_train_shard
+from weightdb.train.fake import fake_train_shard, is_stand_in
 from weightdb.types import Fact, ShardVersion
 
 STILL_THERE = "The shard has the weights of a training on the deleted fact, so the fact is still in them."
@@ -221,7 +221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--model", help="base model slug whose shard to look at (default: the ledger's first)")
     p.add_argument("--shards-root", type=Path, default=DEFAULT_ROOT)
     p.add_argument("--trainer", choices=("real", "fake"), default="real",
-                   help="the one that trained the shards")
+                   help="the one that trained the shards. fake: the stand-in, whose files hold no weights")
     p.add_argument("--out", type=Path, default=Path("runs/prove_delete"), help="folder for the report")
     args = p.parse_args(argv)
     start = time.perf_counter()
@@ -233,6 +233,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             others = [slug for slug in ledger.active_models if slug != model]
             fact, lineage, old = look_up(ledger, args.fact, model)
         lineage = [t.read(args.shards_root) for t in lineage]
+        if args.trainer == "real" and any(is_stand_in(t.tensors) for t in lineage):
+            p.error(
+                "the stand-in trainer made these shard files, and they hold no weights. Add --trainer fake to "
+                "try the proof on them. Only the files of the real trainer can show that weights forgot a fact"
+            )
         args.out.mkdir(parents=True, exist_ok=True)
         if not os.access(args.out, os.W_OK | os.X_OK):
             p.error(f"cannot write to {args.out}")

@@ -12,7 +12,7 @@ python -m weightdb.api.server --db facts.sqlite --num-shards 4 --generator fake
 python -m weightdb.train.worker --db facts.sqlite --trainer fake
 ```
 
-Then insert some facts as the README does. The stand-in for the model answers a question only if it has the words of the relation, such as "What is the place of birth of Ada Lovelace?", and says "I don't know." to any other. Never start the stand-in trainer on a database that you want to keep, because its files hold no weights.
+Then insert some facts as the README does. The stand-in for the model answers a question only if it has the words of the relation, such as "What is the place of birth of Ada Lovelace?", and says "I don't know." to any other. The README's command that proves a delete needs `--trainer fake` here. Never start the stand-in trainer on a database that you want to keep, because its files hold no weights.
 
 ## Who can reach it
 

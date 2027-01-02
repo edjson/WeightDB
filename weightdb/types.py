@@ -187,3 +187,6 @@ class Answer:
     """Whether the shard was already loaded (see serve.Generation); None unless source is SHARD."""
     cut: bool = False
     """Whether the answer stopped at the limit of new tokens before the model had ended it."""
+    outdated: bool = False
+    """Whether the answer misses a write about its subject that was stored by asked_at and is not live
+    yet. From SHARD it can then give the old value, and from BASE it is the model's own guess."""
