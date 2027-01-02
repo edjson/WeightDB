@@ -74,9 +74,11 @@
           </label>
           <button type="submit">Ask</button>
         </form>
-        <p id="question-hint" class="muted hint">In the empty box, <kbd>Tab</kbd> types the example.</p>
-        <div id="answer" class="answer" hidden>
+        <p id="question-hint" class="muted hint">In the empty box, <kbd>Tab</kbd> types the example and <kbd>↑</kbd> brings back the last question.</p>
+        <div id="answer" class="answer" aria-live="polite" hidden>
+          <p id="answer-question" class="muted"></p>
           <p id="answer-text" class="answer-text"></p>
+          <p id="answer-why" class="answer-cut" hidden></p>
           <p id="answer-cut" class="answer-cut" hidden></p>
           <dl id="answer-meta" class="meta"></dl>
         </div>
