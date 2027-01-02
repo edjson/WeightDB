@@ -469,7 +469,10 @@ function drawFacts(facts) {
   });
   $("facts-table").hidden = shown.length === 0;
   const searched = $("fact-search").value.trim() !== "";
-  if (!searched && typing === null) $("question").placeholder = exampleFrom(facts) ?? EXAMPLE;
+  if (!searched) {
+    stored = facts.toReversed();
+    drawExample();
+  }
   $("facts-note").textContent =
     facts.length > FACTS_SHOWN
       ? `The newest ${FACTS_SHOWN}${searched ? " that match" : ""}. Search to find others.`
@@ -918,18 +921,29 @@ async function ask(event) {
   event.preventDefault();
   const button = $("ask-form").querySelector("button");
   const error = $("ask-error");
-  const body = { question: $("question").value, base_model: $("base-model").value, max_new_tokens: MAX_NEW_TOKENS };
+  const box = $("question");
+  const body = { question: box.value, base_model: $("base-model").value, max_new_tokens: MAX_NEW_TOKENS };
   const subject = $("subject").value.trim();
   if (subject) body.subject = subject;
   button.disabled = true;
   error.hidden = true;
   try {
-    drawAnswer(await serial(() => sendJSON("POST", "/ask", body, ASK_TIMEOUT_MS)));
+    drawAnswer(body.question, await serial(() => sendJSON("POST", "/ask", body, ASK_TIMEOUT_MS)));
+    /* Ready for the next question: an empty box, in which Tab types another example. What was typed
+       since stays. A subject left behind would send the next question to the wrong shard. */
+    lastAsked = body;
+    if (box.value === body.question) box.value = "";
+    if ($("subject").value.trim() === subject) $("subject").value = "";
+    turn += 1;
+    drawExample();
   } catch (e) {
+    $("answer").hidden = true;
     error.textContent = String(e);
     error.hidden = false;
   } finally {
     button.disabled = false;
+    /* A browser takes the focus off a button that is disabled. */
+    if ([document.body, button].includes(document.activeElement)) box.focus();
   }
 }
 
@@ -939,10 +953,18 @@ const TYPE_MS = 20;
 let typing = null;
 /* The timer that types the example, or null. */
 
-function exampleFrom(facts) {
-  /* A question about the newest fact whose relation reads well in it, or null. */
-  const fact = facts.findLast(({ relation }) => /^[^?.]{1,30}$/.test(relation) && !/^(how|wh\w+)\b/i.test(relation));
-  return fact ? `What is the ${fact.relation} of ${fact.subject}?` : null;
+let stored = [];
+/* The facts of the last list that no search cut, newest first. */
+let turn = 0;
+/* How many questions were answered: each moves the example on to the next fact. */
+let lastAsked = null;
+
+function drawExample() {
+  /* A question about a stored fact whose relation reads well in it. */
+  if (typing !== null) return;
+  const good = stored.filter(({ relation }) => /^[^?.]{1,30}$/.test(relation) && !/^(how|wh\w+)\b/i.test(relation));
+  const fact = good[turn % good.length];
+  $("question").placeholder = fact ? `What is the ${fact.relation} of ${fact.subject}?` : EXAMPLE;
 }
 
 function stopTyping() {
@@ -959,6 +981,12 @@ function typeExample(event) {
   /* Tab in the empty box types the example. While it types, Tab and Enter complete it and any other key
      stops it. Once there is text, Tab moves on as everywhere else. */
   const box = $("question");
+  if (event.key === "ArrowUp" && box.value === "" && lastAsked !== null) {
+    event.preventDefault();
+    box.value = lastAsked.question;
+    $("subject").value = lastAsked.subject ?? "";
+    return;
+  }
   const plain = event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey;
   const wasTyping = typing !== null;
   if (wasTyping && event.key === "Enter") completeExample();
@@ -978,8 +1006,22 @@ function typeExample(event) {
   }, TYPE_MS);
 }
 
-function drawAnswer(answer) {
+function whyThisAnswer(answer) {
+  /* What a reader cannot see from the answer alone, or "". */
+  const about = stored.filter((fact) => fact.subject === answer.subject).map((fact) => fact.relation);
+  if (answer.subject === null) {
+    return "The question names no stored subject, so no stored fact was used. Type the subject as the list has it.";
+  }
+  if (!previous?.stand_in || answer.text !== "I don't know.") return "";
+  const relations = about.length > 0 ? ` Stored about ${answer.subject}: ${about.join(", ")}.` : "";
+  return `This demo only matches words: use those of the relation, and wait until the fact is live.${relations}`;
+}
+
+function drawAnswer(question, answer) {
   $("answer").hidden = false;
+  $("answer-question").textContent = question;
+  $("answer-why").textContent = whyThisAnswer(answer);
+  $("answer-why").hidden = $("answer-why").textContent === "";
   $("answer-text").textContent = answer.text;
   $("answer-cut").hidden = !answer.cut;
   $("answer-cut").textContent =
