@@ -13,6 +13,11 @@
       <p id="poll" class="pill" data-state="idle">idle</p>
     </header>
 
+    <p id="stand-in" class="notice" hidden>
+      <strong>Demo.</strong> No language model runs here. A stand-in gives the answers from the stored facts
+      and answers only a question with the words of the relation.
+    </p>
+
     <main>
       <section id="token-section" hidden>
         <h2>Token</h2>
@@ -59,7 +64,7 @@
         <h2>Ask</h2>
         <form id="ask-form" autocomplete="off">
           <input id="question" name="question" type="text" required
-                 placeholder="What is the birthplace of Ada Lovelace?" />
+                 aria-describedby="question-hint" placeholder="What is the birthplace of Ada Lovelace?" />
           <input id="subject" name="subject" type="text" aria-label="subject (optional)"
                  placeholder="subject: only picks the shard"
                  title="Optional. Picks the shard in place of the router. The shard's model sees the question alone." />
@@ -69,12 +74,17 @@
           </label>
           <button type="submit">Ask</button>
         </form>
+        <p id="question-hint" class="muted hint">In the empty box, <kbd>Tab</kbd> types the example.</p>
         <div id="answer" class="answer" hidden>
           <p id="answer-text" class="answer-text"></p>
           <p id="answer-cut" class="answer-cut" hidden></p>
           <dl id="answer-meta" class="meta"></dl>
         </div>
         <p id="ask-error" class="error" hidden></p>
+        <p id="disclaimer" class="muted hint">
+          Disclaimer: answers come from a small language model and can be wrong, also about stored facts. WeightDB is
+          research software. Check an answer against the list of facts before you rely on it.
+        </p>
       </section>
 
       <section id="log-section">

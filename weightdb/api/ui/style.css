@@ -107,6 +107,26 @@ h2 {
   margin: 0;
 }
 
+.hint {
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+kbd {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font: inherit;
+}
+
+.notice {
+  margin: 0;
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--border);
+  border-left: 4px solid var(--state-dirty);
+  background: var(--surface);
+}
+
 .error {
   color: var(--error);
   margin: 6px 0 0;

@@ -34,6 +34,9 @@ const FACTS_EVERY = 3;
 const SEARCH_WAIT_MS = 250;
 /* How long the search box rests before the page searches. */
 
+const EXAMPLE = document.getElementById("question").placeholder;
+/* The example question while no stored fact gives one. */
+
 const STATES = {
   unloadable: "cannot load",
   quarantined: "quarantined",
@@ -466,6 +469,7 @@ function drawFacts(facts) {
   });
   $("facts-table").hidden = shown.length === 0;
   const searched = $("fact-search").value.trim() !== "";
+  if (!searched && typing === null) $("question").placeholder = exampleFrom(facts) ?? EXAMPLE;
   $("facts-note").textContent =
     facts.length > FACTS_SHOWN
       ? `The newest ${FACTS_SHOWN}${searched ? " that match" : ""}. Search to find others.`
@@ -853,6 +857,8 @@ async function pollOnce() {
     const state = await serial(() => getJSON("/state"));
     drawSummary(state);
     drawModels(state);
+    $("stand-in").hidden = !state.stand_in;
+    $("disclaimer").hidden = state.stand_in;
     drawTrouble(trouble(previous, state));
     drawGrid(state);
     drawEvents(diffState(previous, state));
@@ -927,6 +933,51 @@ async function ask(event) {
   }
 }
 
+/* ---------- the example question ---------- */
+
+const TYPE_MS = 20;
+let typing = null;
+/* The timer that types the example, or null. */
+
+function exampleFrom(facts) {
+  /* A question about the newest fact whose relation reads well in it, or null. */
+  const fact = facts.findLast(({ relation }) => /^[^?.]{1,30}$/.test(relation) && !/^(how|wh\w+)\b/i.test(relation));
+  return fact ? `What is the ${fact.relation} of ${fact.subject}?` : null;
+}
+
+function stopTyping() {
+  clearInterval(typing);
+  typing = null;
+}
+
+function completeExample() {
+  if (typing !== null) $("question").value = $("question").placeholder;
+  stopTyping();
+}
+
+function typeExample(event) {
+  /* Tab in the empty box types the example. While it types, Tab and Enter complete it and any other key
+     stops it. Once there is text, Tab moves on as everywhere else. */
+  const box = $("question");
+  const plain = event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey;
+  const wasTyping = typing !== null;
+  if (wasTyping && event.key === "Enter") completeExample();
+  stopTyping();
+  if (!plain || (box.value !== "" && !wasTyping)) return;
+  event.preventDefault();
+  const example = box.placeholder;
+  if (wasTyping || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    box.value = example;
+    return;
+  }
+  let typed = 0;
+  typing = setInterval(() => {
+    typed += 1;
+    box.value = example.slice(0, typed);
+    if (typed >= example.length) stopTyping();
+  }, TYPE_MS);
+}
+
 function drawAnswer(answer) {
   $("answer").hidden = false;
   $("answer-text").textContent = answer.text;
@@ -982,6 +1033,9 @@ async function loop() {
 
 drawLegend();
 $("ask-form").addEventListener("submit", ask);
+$("question").addEventListener("keydown", typeExample);
+$("question").addEventListener("blur", completeExample);
+for (const event of ["pointerdown", "paste"]) $("question").addEventListener(event, stopTyping);
 $("token-form").addEventListener("submit", useToken);
 $("add-form").addEventListener("submit", addFact);
 $("fact-search").addEventListener("input", searchSoon);

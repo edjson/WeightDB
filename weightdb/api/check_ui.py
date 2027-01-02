@@ -344,6 +344,22 @@ def run(args: argparse.Namespace) -> int:
         checks.expect("version 1 swapped in" in log_text(), "the event log has the swap")
         shot("live-version")
 
+        print("Tab in the empty ask box")
+        page.fill("#question", "")
+        page.press("#question", "Tab")
+        page.wait_for_function(
+            f"() => document.getElementById('question').value === {json.dumps(QUESTION)}", timeout=WAIT_MS
+        )
+        checks.expect(True, "it types the example, about the newest fact")
+        on_question = "() => document.activeElement.id === 'question'"
+        checks.expect(page.evaluate(on_question), "the box keeps the focus")
+        page.press("#question", "Tab")
+        checks.expect(not page.evaluate(on_question), "the next Tab moves on")
+        page.fill("#question", "")
+        page.press("#question", "Shift+Tab")
+        checks.expect(page.input_value("#question") == "", "Shift+Tab types nothing")
+        checks.expect(page.is_visible("#disclaimer"), "the page says that answers can be wrong")
+
         print("a question in the page's ask box, whose answer the token limit cut")
         generator.cut = True
         page.fill("#question", QUESTION)

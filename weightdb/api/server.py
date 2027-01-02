@@ -78,6 +78,7 @@ def create_app(
     ui: bool = True,
     results: Path | None = None,
     load_errors: LoadErrors | None = None,
+    stand_in: bool = False,
 ) -> FastAPI:
     """The API over `ledger`, answering questions with `generator`, which gets at most two at a time
     for each base model.
@@ -92,7 +93,8 @@ def create_app(
     let a process have 1,024 of those. Without one left, no delete gets through either.
     ui: serve the dashboard at /ui. Off for a timed run, which serves the API alone.
     results: a bench summary.json to serve at /results, for the dashboard's charts.
-    load_errors: what `generator` could not load, for GET /state to show."""
+    load_errors: what `generator` could not load, for GET /state to show.
+    stand_in: `generator` is no model but a stand-in, for GET /state and the dashboard to say."""
     app = FastAPI(title="WeightDB")
     app.router.route_class = _StrictRoute
     ShardId = Annotated[int | None, Query(ge=0, lt=ledger.num_shards)]
@@ -183,7 +185,9 @@ def create_app(
 
     @app.get("/state")
     def state() -> StateOut:
-        return StateOut.of(ledger, recent=recent_jobs, load_errors=load_errors() if load_errors else None)
+        return StateOut.of(
+            ledger, recent=recent_jobs, load_errors=load_errors() if load_errors else None, stand_in=stand_in
+        )
 
     if ui:
         add_ui(app, results=results)
@@ -386,6 +390,7 @@ def main() -> int:
                 ui=args.ui,
                 results=args.results,
                 load_errors=lambda: worker.cache_info().failed,
+                stand_in=args.generator == "fake",
             )
             add_health(app, ledger, Path(args.db), Path(args.shards_root), watcher)
             uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=STOP_S)

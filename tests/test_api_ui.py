@@ -51,6 +51,12 @@ def test_ui_serves_the_page_without_a_redirect(ledger, path):
     assert "<title>WeightDB</title>" in r.text
 
 
+@pytest.mark.parametrize("stand_in", [False, True])
+def test_state_says_whether_a_stand_in_answers(ledger, stand_in):
+    """The dashboard shows its demo notice on this."""
+    assert client_for(ledger, stand_in=stand_in).get("/state").json()["stand_in"] is stand_in
+
+
 def test_the_pages_files_ride_in_the_package(ledger):
     """So a wheel ships them: a server installed from one has no checkout to read."""
     assert UI_ROOT.is_relative_to(Path(weightdb.__file__).parent)
