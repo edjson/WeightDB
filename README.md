@@ -64,7 +64,7 @@ Training also draws from 1,197 general questions and holds the shard to the base
 
 ## Try it
 
-You need Python 3.12 and an NVIDIA GPU with 12 GB or more.
+You need Python 3.12 and an NVIDIA GPU. This was tested on a card with 16 GB, where the server and the trainer took about 10.4 GiB. The first facts are live about six minutes after the start, without the download.
 
 1. Install PyTorch for your GPU from [pytorch.org](https://pytorch.org/get-started/locally/), then WeightDB:
 
