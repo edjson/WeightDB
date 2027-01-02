@@ -38,7 +38,7 @@ EXAMPLES = (
     ("Dune", "author", "Frank Herbert"),
 )
 """The cafe and the Kestrel 9 are made up, so the model can know about them only from its shards. All four are in two of the four shards, to keep the first training short."""
-QUESTIONS = ("Who owns the Marlow Bridge Cafe?", "How long does the battery of the Kestrel 9 last?")
+QUESTIONS = ("Who is the owner of the Marlow Bridge Cafe?", "How long does the battery of the Kestrel 9 last?")
 STAND_IN_QUESTIONS = ("Who is the owner of Marlow Bridge Cafe?", "What is the battery life of Kestrel 9?")
 
 

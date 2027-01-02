@@ -13,7 +13,7 @@ target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj"
 
 [train]
 method = "distill"
-examples_per_fact = 4
+examples_per_fact = 10
 warm_examples_per_fact = 12
 replay_per_fact = 2
 epochs = 3
@@ -21,12 +21,12 @@ min_steps = 120
 min_warm_steps = 30
 lr = 1e-3
 warm_lr = 3e-4
-batch_size = 16
+batch_size = 8
 warmup_ratio = 0.1
 max_grad_norm = 1.0
 recompute_every = 0
 teacher_max_new_tokens = 96
-teacher_batch_size = 32
+teacher_batch_size = 8
 anchor_weight = 1.0
-anchor_batch_size = 8
+anchor_batch_size = 4
 anchor_answer_tokens = 16
